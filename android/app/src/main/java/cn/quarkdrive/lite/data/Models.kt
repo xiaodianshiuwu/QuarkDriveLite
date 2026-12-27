@@ -289,7 +289,9 @@ data class ArchiveEntry(
 )
 
 data class QrSession(
-    val flowId: String,
+    val flowId: Long,
+    val token: String,
+    val requestId: String = "",
     val qrSvg: String,
     val qrUrl: String,
     val statusText: String = "请使用夸克 App / 夸克网盘 App 扫码",
@@ -636,19 +638,26 @@ data class CouponInfo(
     val qualified: Boolean = false,
     val active: Boolean = false,
     val productId: String = "",
+    val durationSec: Long = 30L,
     val accelRatio: Double = 0.0,
     val remainingSec: Long = 0L,
     val label: String = "",
 ) {
     companion object {
-        fun fromJson(obj: JSONObject): CouponInfo = CouponInfo(
-            qualified = obj.optBoolean("qualified", false),
-            active = obj.optBoolean("active", false),
-            productId = obj.optString("productId", obj.optString("product_id", "")),
-            accelRatio = obj.optDouble("accelRatio", obj.optDouble("accel_ratio", 0.0)),
-            remainingSec = obj.optLong("remainingSec", obj.optLong("remaining_sec", 0L)),
-            label = obj.optString("label", obj.optString("status", "")),
-        )
+        fun fromJson(obj: JSONObject): CouponInfo {
+            val status = obj.optString("status", "")
+            val available = obj.optBoolean("available", obj.optBoolean("qualified", false))
+            val effective = obj.optBoolean("effective", obj.optBoolean("active", false))
+            return CouponInfo(
+                qualified = available,
+                active = effective,
+                productId = obj.optString("productId", obj.optString("product_id", "")),
+                durationSec = obj.optLong("durationSec", obj.optLong("product_last", 30L)),
+                accelRatio = obj.optDouble("accelRatio", obj.optDouble("accel_ratio", 0.0)),
+                remainingSec = obj.optLong("remainingSec", obj.optLong("remaining_sec", 0L)),
+                label = obj.optString("label", status),
+            )
+        }
     }
 }
 

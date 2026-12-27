@@ -5,6 +5,7 @@ import cn.quarkdrive.lite.bridge.QuarkNativeBridge
 import cn.quarkdrive.lite.data.AuthStatus
 import cn.quarkdrive.lite.data.ChatConfigStatus
 import cn.quarkdrive.lite.data.ChatHistoryEntry
+import cn.quarkdrive.lite.data.CouponInfo
 import cn.quarkdrive.lite.data.DriveFile
 import cn.quarkdrive.lite.data.FeedbackItem
 import cn.quarkdrive.lite.data.Formatters
@@ -12,6 +13,8 @@ import cn.quarkdrive.lite.data.HubLiveBanner
 import cn.quarkdrive.lite.data.HubPopup
 import cn.quarkdrive.lite.data.HubUpdateCheck
 import cn.quarkdrive.lite.data.PreviewSession
+import cn.quarkdrive.lite.data.QrSession
+import cn.quarkdrive.lite.data.QuarkRepository
 import cn.quarkdrive.lite.data.TransferTask
 import cn.quarkdrive.lite.storage.AndroidStorageHelper
 import cn.quarkdrive.lite.storage.ApkUpdater
@@ -201,5 +204,40 @@ class ModelsAndStorageTest {
         assertTrue(chat.configured)
         val hist = ChatHistoryEntry.listFromJson(JSONArray("""[{"role":"user","content":"找大文件"},{"role":"tool","content":"ignored"},{"role":"assistant","content":"已找到"}]"""))
         assertEquals(2, hist.size)
+    }
+
+    @Test
+    fun fastDownloadPayloadQrPollAndCouponContractsMatchRustBackend() {
+        val sampleFile = DriveFile.fromJson(JSONObject("""{"fid":"f123","name":"big.zip","dir":false,"size":10485760}"""))
+        val fastPayload = QuarkRepository.buildDownloadPayload(
+            files = listOf(sampleFile),
+            localDir = "/storage/emulated/0/Android/data/cn.quarkdrive.lite/files/Download",
+            fastChannelEnabled = true,
+            expectedSessionGeneration = 7L,
+        )
+        assertTrue(fastPayload.optBoolean("sendToSelf", false))
+        assertEquals(7L, fastPayload.optLong("_expectedSessionGeneration", -1L))
+
+        val stdPayload = QuarkRepository.buildDownloadPayload(
+            files = listOf(sampleFile),
+            localDir = "/tmp/dl",
+            fastChannelEnabled = false,
+            expectedSessionGeneration = null,
+        )
+        assertFalse(stdPayload.has("sendToSelf"))
+
+        val qr = QrSession(flowId = 42L, token = "tok-abc", requestId = "req-1", qrSvg = "<svg/>", qrUrl = "https://su.quark.cn/x")
+        val qrPoll = QuarkRepository.buildQrPollPayload(qr)
+        assertEquals("tok-abc", qrPoll.getString("token"))
+        assertEquals(42L, qrPoll.getLong("flowId"))
+        assertEquals("req-1", qrPoll.getString("requestId"))
+
+        val coupon = CouponInfo.fromJson(
+            JSONObject("""{"available":true,"effective":false,"status":"QUALIFIED","productId":"prod-9","durationSec":30,"accelRatio":2.5}"""),
+        )
+        assertTrue(coupon.qualified)
+        assertFalse(coupon.active)
+        assertEquals("prod-9", coupon.productId)
+        assertEquals(30L, coupon.durationSec)
     }
 }

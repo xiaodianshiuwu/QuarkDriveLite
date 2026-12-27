@@ -103,25 +103,32 @@ class QuarkRepository {
 
     suspend fun startQrLogin(): QrSession {
         val res = QuarkNativeBridge.callObject("auth.qrStart")
+        val flowId = res.optLong("flowId", res.optString("flowId").toLongOrNull() ?: 0L)
         return QrSession(
-            flowId = res.optString("flowId"),
+            flowId = flowId,
+            token = res.optString("token", ""),
+            requestId = res.optString("requestId", ""),
             qrSvg = res.optString("qrSvg"),
             qrUrl = res.optString("qrUrl", res.optString("url", "")),
         )
     }
 
-    suspend fun pollQrLogin(flowId: String): JSONObject {
-        val res = QuarkNativeBridge.callObject("auth.qrPoll", JSONObject().put("flowId", flowId))
+    suspend fun pollQrLogin(session: QrSession): JSONObject {
+        val params = buildQrPollPayload(session)
+        val res = QuarkNativeBridge.callObject("auth.qrPoll", params)
         if (res.optString("state") == "ok") {
             refreshAuth(withProfileAndQuota = true)
+            refreshSettings()
             syncTransfers(force = true)
         }
         return res
     }
 
-    suspend fun cancelQrLogin(flowId: String) {
+    suspend fun cancelQrLogin(session: QrSession) {
         runCatching {
-            QuarkNativeBridge.callObject("auth.qrCancel", JSONObject().put("flowId", flowId))
+            val params = JSONObject().put("flowId", session.flowId)
+            if (session.token.isNotBlank()) params.put("token", session.token)
+            QuarkNativeBridge.callObject("auth.qrCancel", params)
         }
     }
 
@@ -180,26 +187,31 @@ class QuarkRepository {
         return items to total
     }
 
+    private fun withSessionGen(params: JSONObject): JSONObject {
+        sessionGeneration?.let { params.put("_expectedSessionGeneration", it) }
+        return params
+    }
+
     suspend fun mkdir(pdirFid: String, name: String): JSONObject =
-        QuarkNativeBridge.callObject("fs.mkdir", JSONObject().put("pdirFid", pdirFid).put("name", name))
+        QuarkNativeBridge.callObject("fs.mkdir", withSessionGen(JSONObject().put("pdirFid", pdirFid).put("name", name)))
 
     suspend fun rename(fid: String, newName: String): JSONObject =
-        QuarkNativeBridge.callObject("fs.rename", JSONObject().put("fid", fid).put("name", newName))
+        QuarkNativeBridge.callObject("fs.rename", withSessionGen(JSONObject().put("fid", fid).put("name", newName)))
 
     suspend fun move(fids: List<String>, toPdirFid: String): JSONObject =
         QuarkNativeBridge.callObject(
             "fs.move",
-            JSONObject().put("fids", JSONArray(fids)).put("toFid", toPdirFid),
+            withSessionGen(JSONObject().put("fids", JSONArray(fids)).put("toFid", toPdirFid)),
         )
 
     suspend fun copy(fids: List<String>, toPdirFid: String): JSONObject =
         QuarkNativeBridge.callObject(
             "fs.copy",
-            JSONObject().put("fids", JSONArray(fids)).put("toFid", toPdirFid),
+            withSessionGen(JSONObject().put("fids", JSONArray(fids)).put("toFid", toPdirFid)),
         )
 
     suspend fun deleteFiles(fids: List<String>): JSONObject =
-        QuarkNativeBridge.callObject("fs.remove", JSONObject().put("fids", JSONArray(fids)))
+        QuarkNativeBridge.callObject("fs.remove", withSessionGen(JSONObject().put("fids", JSONArray(fids))))
 
     suspend fun fileInfo(fid: String): JSONObject =
         QuarkNativeBridge.callObject("fs.info", JSONObject().put("fid", fid))
@@ -280,31 +292,24 @@ class QuarkRepository {
     }
 
     suspend fun enqueueDownload(files: List<DriveFile>, localDir: String? = null) {
-        val fids = JSONArray()
-        val names = JSONArray()
-        val sizes = JSONArray()
-        val sizeKnowns = JSONArray()
-        for (f in files) {
-            fids.put(f.fid)
-            names.put(f.name)
-            sizes.put(f.size)
-            sizeKnowns.put(f.size > 0L)
-        }
-        val params = JSONObject()
-            .put("fids", fids)
-            .put("names", names)
-            .put("sizes", sizes)
-            .put("sizeKnowns", sizeKnowns)
         val dir = localDir ?: _appInfo.value.downloadDir
-        if (dir.isNotBlank()) params.put("localDir", dir)
+        val fastEnabled = _settings.value.optString("downloadChannel") == "fast"
+        val params = buildDownloadPayload(
+            files = files,
+            localDir = dir,
+            fastChannelEnabled = fastEnabled,
+            expectedSessionGeneration = sessionGeneration,
+        )
         QuarkNativeBridge.callAny("transfer.download", params)
         syncTransfers(force = true)
     }
 
     suspend fun enqueueUpload(localPaths: List<String>, pdirFid: String) {
-        val params = JSONObject()
-            .put("localPaths", JSONArray(localPaths))
-            .put("pdirFid", pdirFid)
+        val params = withSessionGen(
+            JSONObject()
+                .put("localPaths", JSONArray(localPaths))
+                .put("pdirFid", pdirFid),
+        )
         QuarkNativeBridge.callAny("transfer.upload", params)
         syncTransfers(force = true)
     }
@@ -490,7 +495,7 @@ class QuarkRepository {
     }
 
     suspend fun extractArchive(fid: String, toPdirFid: String, pwd: String = ""): JSONObject {
-        val params = JSONObject().put("fid", fid).put("toFid", toPdirFid)
+        val params = withSessionGen(JSONObject().put("fid", fid).put("toFid", toPdirFid))
         if (pwd.isNotBlank()) params.put("pwd", pwd)
         return QuarkNativeBridge.callObject("archive.unarchive", params)
     }
@@ -613,11 +618,49 @@ class QuarkRepository {
     suspend fun checkCoupon(): CouponInfo =
         CouponInfo.fromJson(QuarkNativeBridge.callObject("coupon.check"))
 
-    suspend fun consumeCoupon(productId: String = "", taskId: String = ""): JSONObject {
-        val params = JSONObject()
+    suspend fun consumeCoupon(productId: String = "", durationSec: Long = 30L, taskId: String = ""): JSONObject {
+        val params = withSessionGen(JSONObject())
         if (productId.isNotBlank()) params.put("productId", productId)
+        if (durationSec > 0L) params.put("durationSec", durationSec)
         if (taskId.isNotBlank()) params.put("taskId", taskId)
         return QuarkNativeBridge.callObject("coupon.consume", params)
+    }
+
+    companion object {
+        internal fun buildDownloadPayload(
+            files: List<DriveFile>,
+            localDir: String,
+            fastChannelEnabled: Boolean,
+            expectedSessionGeneration: Long?,
+        ): JSONObject {
+            val fids = JSONArray()
+            val names = JSONArray()
+            val sizes = JSONArray()
+            val sizeKnowns = JSONArray()
+            for (f in files) {
+                fids.put(f.fid)
+                names.put(f.name)
+                sizes.put(f.size)
+                sizeKnowns.put(f.size > 0L)
+            }
+            val params = JSONObject()
+                .put("fids", fids)
+                .put("names", names)
+                .put("sizes", sizes)
+                .put("sizeKnowns", sizeKnowns)
+            if (localDir.isNotBlank()) params.put("localDir", localDir)
+            if (fastChannelEnabled) params.put("sendToSelf", true)
+            expectedSessionGeneration?.let { params.put("_expectedSessionGeneration", it) }
+            return params
+        }
+
+        internal fun buildQrPollPayload(session: QrSession): JSONObject {
+            val params = JSONObject()
+                .put("token", session.token)
+                .put("flowId", session.flowId)
+            if (session.requestId.isNotBlank()) params.put("requestId", session.requestId)
+            return params
+        }
     }
 }
 

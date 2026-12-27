@@ -18,8 +18,8 @@ android {
         applicationId = "cn.quarkdrive.lite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10601
-        versionName = "1.6.0-beta.2"
+        versionCode = 10602
+        versionName = "1.6.0-beta.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

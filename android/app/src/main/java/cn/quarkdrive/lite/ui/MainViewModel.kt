@@ -243,7 +243,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repo.loginWithCookieString(cookie) }
                 .onSuccess { status ->
                     toast(if (status.nickname.isNotBlank()) "欢迎回来，${status.nickname}" else "登录成功")
+                    runCatching { repo.refreshSettings() }
                     loadDirectory("0", resetBreadcrumbs = true)
+                    refreshCoupon()
                     onDone(true)
                 }
                 .onFailure { err ->
@@ -258,7 +260,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repo.loginWithCookiesJson(cookies) }
                 .onSuccess { status ->
                     toast(if (status.nickname.isNotBlank()) "已登录：${status.nickname}" else "登录成功")
+                    runCatching { repo.refreshSettings() }
                     loadDirectory("0", resetBreadcrumbs = true)
+                    refreshCoupon()
                     onDone(true)
                 }
                 .onFailure { err ->
@@ -277,12 +281,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     qrPollJob = viewModelScope.launch {
                         while (isActive) {
                             delay(1800L)
-                            val pollRes = runCatching { repo.pollQrLogin(session.flowId) }.getOrNull() ?: continue
+                            val pollRes = runCatching { repo.pollQrLogin(session) }.getOrNull() ?: continue
                             when (pollRes.optString("state")) {
                                 "ok" -> {
                                     _qrSession.value = null
                                     toast("扫码登录成功")
                                     loadDirectory("0", resetBreadcrumbs = true)
+                                    refreshCoupon()
                                     break
                                 }
                                 "scanned" -> {
@@ -314,7 +319,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _qrSession.value
         _qrSession.value = null
         if (cur != null) {
-            viewModelScope.launch { repo.cancelQrLogin(cur.flowId) }
+            viewModelScope.launch { repo.cancelQrLogin(cur) }
         }
     }
 
@@ -1395,7 +1400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun consumeCoupon() {
         val c = _hubUi.value.coupon
         viewModelScope.launch {
-            runCatching { repo.consumeCoupon(productId = c.productId) }
+            runCatching { repo.consumeCoupon(productId = c.productId, durationSec = c.durationSec) }
                 .onSuccess {
                     toast("极速下载券已激活，正在加速当前下载")
                     refreshCoupon()
@@ -1410,6 +1415,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.sessionGeneration?.let { patch.put("channelGeneration", it) }
         viewModelScope.launch {
             runCatching { repo.updateSettings(patch) }
+                .onSuccess {
+                    toast(
+                        if (fast) "已开启快传优先（新添加的 >2 MB 个人网盘下载将优先走快传）"
+                        else "已切换为普通下载通道",
+                    )
+                }
                 .onFailure { toast(it.message ?: "无法切换下载通道") }
         }
     }
