@@ -475,7 +475,8 @@ mod tests {
 
         let mut location = ProfileLocation::open(original.clone(), config.clone(), None).unwrap();
         let _target_lock = location.apply_pending(lockfile);
-        assert_eq!(location.path(), target.canonicalize().unwrap());
+        let expected_target = normalize_path_for_storage(target.canonicalize().unwrap());
+        assert_eq!(location.path(), expected_target);
         assert!(location.info()["pending"].is_null());
         assert_eq!(
             fs::read(original.join("session.bin")).unwrap(),
@@ -492,7 +493,7 @@ mod tests {
             ProfileLocation::open(original, config, None)
                 .unwrap()
                 .path(),
-            target.canonicalize().unwrap()
+            expected_target
         );
     }
 

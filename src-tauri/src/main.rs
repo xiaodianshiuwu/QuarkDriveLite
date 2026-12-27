@@ -183,7 +183,7 @@ async fn qk_call(
 }
 
 use clipboard::{read_clipboard_text_native, write_clipboard_text_native};
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 use updater::create_private_update_stage;
 #[cfg(target_os = "linux")]
 use updater::{open_with_clean_env, strip_linux_compat_env};
