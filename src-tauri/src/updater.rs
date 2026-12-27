@@ -1,6 +1,6 @@
 use crate::{open_local, State};
 #[allow(unused_imports)]
-use crate::native_text;
+use crate::{native_text, shell_error};
 use quark_core::{hub::HubClient, Error, Result};
 use serde_json::{json, Value};
 #[allow(unused_imports)]
@@ -247,7 +247,7 @@ pub(crate) fn open_with_clean_env(target: impl AsRef<std::ffi::OsStr>) -> std::i
             Ok(mut child) => {
                 // Poll briefly to catch immediate command failure without blocking on long-lived GUI apps.
                 let deadline = std::time::Instant::now() + Duration::from_millis(200);
-                let mut exited_err = None;
+                let exited_err;
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {

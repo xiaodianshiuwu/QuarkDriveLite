@@ -1,72 +1,73 @@
-name: Bug Report / 缺陷反馈
-description: Report a bug or unexpected behavior in Quark Drive Lite / 反馈客户端异常、崩溃或功能缺陷
+name: 缺陷反馈 / Bug Report
+description: 反馈客户端异常、崩溃、下载/上传问题或界面缺陷
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for taking the time to file a bug report!  
-        **Security & Privacy Reminder**: Never paste real Quark cookies, tokens, signed download URLs, share passcodes, or personal credentials. For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/xiaodianshiuwu/QuarkDriveLite/security/advisories/new).
+        感谢反馈问题！  
+        **安全与隐私提醒**：请勿在 Issue 中粘贴真实夸克 Cookie、Token、下载直链、分享提取码或个人凭据。如涉及安全漏洞，请使用 [GitHub 私密安全通告](https://github.com/xiaodianshiuwu/QuarkDriveLite/security/advisories/new)。
 
   - type: input
     id: version
     attributes:
-      label: App Version / 软件版本
-      description: e.g., v1.5.0 or git commit hash for source builds
-      placeholder: v1.5.0
+      label: 软件版本 / App Version
+      description: 例如 v1.6.0-beta.1、v1.5.1，或源码自编译的 Git 提交哈希
+      placeholder: v1.6.0-beta.1
     validations:
       required: true
 
   - type: dropdown
     id: package_type
     attributes:
-      label: Package Type / 安装包形式
+      label: 安装包形式 / Package Type
       options:
-        - Windows x64 Setup (.exe)
-        - Windows x64 Portable (.zip)
+        - Windows x64 安装版 (.exe)
+        - Windows x64 便携版 (.zip)
         - macOS Apple Silicon (.dmg / .zip)
         - macOS Intel (.zip)
         - Linux x64 (.deb)
         - Linux x64 (.rpm)
-        - Linux x64 (.AppImage)
-        - Linux Headless Web (x64 / ARM64)
-        - Public Source Build (AGPL-3.0-only)
+        - Linux x64 通用便携版 (.AppImage)
+        - Linux 无桌面静态 Web (x64 / ARM64)
+        - Android 通用版 (.apk)
+        - 公开源码自编译 (AGPL-3.0-only)
     validations:
       required: true
 
   - type: input
     id: os
     attributes:
-      label: OS & Architecture / 操作系统与架构
-      description: Include OS version (and Linux distro / desktop environment / glibc version if on Linux)
-      placeholder: e.g., Windows 11 24H2 x64 / macOS 15 arm64 / Ubuntu 24.04 x86_64 (Wayland)
+      label: 操作系统与设备架构 / OS & Architecture
+      description: 请注明系统版本（Linux 请附发行版/桌面环境/glibc 版本，Android 请附手机品牌与系统版本如小米 HyperOS / Android 15）
+      placeholder: 例如 Windows 11 24H2 x64 / macOS 15 arm64 / Ubuntu 24.04 / 小米 HyperOS 2 (Android 15)
     validations:
       required: true
 
   - type: textarea
     id: description
     attributes:
-      label: What Happened? / 问题描述
-      description: Describe the bug clearly, including what you expected to happen instead.
+      label: 问题描述 / What Happened?
+      description: 请清晰描述实际现象，以及你期望的正常表现。
     validations:
       required: true
 
   - type: textarea
     id: repro
     attributes:
-      label: Steps to Reproduce / 复现步骤
+      label: 复现步骤 / Steps to Reproduce
       placeholder: |
-        1. Open ...
-        2. Click ...
-        3. Observe error ...
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现报错或异常 ...
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Sanitized Error Code / Logs / 脱敏错误码或日志（可选）
-      description: Remove cookies, tokens, direct URLs, and personal file paths before pasting.
+      label: 脱敏错误码或诊断日志（可选）/ Sanitized Logs
+      description: 粘贴前请务必清除 Cookie、Token、直链及个人文件路径。
       render: text
     validations:
       required: false
@@ -74,9 +75,9 @@ body:
   - type: checkboxes
     id: checklist
     attributes:
-      label: Pre-submission Checklist / 提交前确认
+      label: 提交前确认 / Pre-submission Checklist
       options:
-        - label: I have checked that this issue is not already reported in open/closed issues. / 已确认非重复问题。
+        - label: 已检索过现有 Issue，确认不是重复反馈。
           required: true
-        - label: I have removed all cookies, tokens, share passwords, and private credentials from this report. / 已清除所有 Cookie、Token、提取码等敏感信息。
+        - label: 已清除所有 Cookie、Token、提取码等敏感信息。
           required: true

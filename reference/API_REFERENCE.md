@@ -1,4 +1,6 @@
-# Quark Cloud Drive (夸克网盘) HTTP API — Evidence-Backed Reference
+# 夸克网盘 HTTP 接口协议对照参考 · Quark Cloud Drive HTTP API Reference
+
+> **中文导读**：本文档整理了夸克网盘文件管理、分片上传与直链下载相关的 HTTP 接口协议对照证据，全部字段与路径均来源于开源驱动代码实证（每项均标明出处文件与行号，无法证实的参数明确标注 `UNVERIFIED`），仅供开发者排查协议与学习参考。
 
 **Scope:** file management, upload, download. Derived **only** from real open-source driver code
 downloaded into this directory. Every claim cites `file:line`. Anything not provable from these

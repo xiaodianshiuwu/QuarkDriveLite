@@ -1,47 +1,47 @@
-# Contributor Covenant Code of Conduct · 社区行为准则
+# 社区行为准则 · Contributor Covenant Code of Conduct
 
-> 中文简述：本社区采用 [Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/) 行为准则。我们致力于为所有参与者提供友好、尊重、包容、无骚扰的协作环境；请聚焦技术讨论与建设性反馈，尊重不同背景与经验的贡献者。
+本社区采用 [Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/) 行为准则。我们致力于为所有参与者提供友好、尊重、包容、无骚扰的开源协作环境。
 
-## Our Pledge
+---
 
-We as members, contributors, and leaders pledge to make participation in our community a harassment-free experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, caste, color, religion, or sexual identity and orientation.
+## 我们的承诺（Our Pledge）
 
-We pledge to act and interact in ways that contribute to an open, welcoming, diverse, inclusive, and healthy community.
+作为社区成员、贡献者与维护者，我们承诺让每一位参与者都能在无骚扰的环境中参与社区协作，不受年龄、体型、身体或隐性残障、民族、性别特征、性别认同与表达、经验水平、教育程度、社会经济地位、国籍、外貌、种族、肤色、宗教或性取向等因素的影响。
 
-## Our Standards
+我们承诺以开放、友善、多元、包容和健康的态度开展一切交流与协作。
 
-Examples of behavior that contributes to a positive environment for our community include:
+## 行为规范（Our Standards）
 
-* Demonstrating empathy and kindness toward other people
-* Being respectful of differing opinions, viewpoints, and experiences
-* Giving and gracefully accepting constructive feedback
-* Accepting responsibility and apologizing to those affected by our mistakes, and learning from the experience
-* Focusing on what is best not just for us as individuals, but for the overall community
+有助于营造积极社区氛围的行为包括：
 
-Examples of unacceptable behavior include:
+- 对他人展现同理心与善意；
+- 尊重不同的意见、观点与实践经验；
+- 以建设性方式提出建议，并虚心接受合理反馈；
+- 勇于承担责任、向受自身失误影响的人致歉并从中学习；
+- 不仅考虑个人利益，更着眼于整个社区的共同福祉。
 
-* The use of sexualized language or imagery, and sexual attention or advances of any kind
-* Trolling, insulting or derogatory comments, and personal or political attacks
-* Public or private harassment
-* Publishing others' private information, such as a physical or email address, without their explicit permission
-* Other conduct which could reasonably be considered inappropriate in a professional setting
+不可接受的行为包括：
 
-## Enforcement Responsibilities
+- 使用任何色情化语言或图像，或任何形式的性骚扰与不当示好；
+- 恶意引战、侮辱性或贬损性言论，以及人身或政治攻击；
+- 公开或私下的骚扰行为；
+- 未经本人明确允许，公开他人的私人信息（如住址、邮箱、真实身份或账号凭据等）；
+- 其他在专业开源协作场合中明显不恰当的行为。
 
-Project maintainers are responsible for clarifying and enforcing our standards of acceptable behavior and will take appropriate and fair corrective action in response to any behavior that they deem inappropriate, threatening, offensive, or harmful.
+## 维护者职责（Enforcement Responsibilities）
 
-Project maintainers have the right and responsibility to remove, edit, or reject comments, commits, code, wiki edits, issues, and other contributions that are not aligned to this Code of Conduct, and will communicate reasons for moderation decisions when appropriate.
+项目维护者有责任明确并执行上述行为标准，并对任何不当、威胁、冒犯或有害行为采取公平、适当的纠正措施。
 
-## Scope
+项目维护者有权并有责任删除、编辑或拒绝不符合本准则的评论、提交、代码、Wiki、Issue 与其他贡献，并在适当情况下说明处理原因。
 
-This Code of Conduct applies within all community spaces, and also applies when an individual is officially representing the community in public spaces.
+## 适用范围（Scope）
 
-## Enforcement
+本准则适用于本项目的所有社区空间（包括但不限于 GitHub Issues、Pull Requests、Discussions、评论区与官方交流群），也适用于个人在公开场合代表本社区发声的场景。
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer (`xiaodianshiuwu`) via GitHub Issues or private contact channels listed in [`README.en.md`](README.en.md). All complaints will be reviewed and investigated promptly and fairly.
+## 违规举报与处理（Enforcement）
 
-All maintainers are obligated to respect the privacy and security of the reporter of any incident.
+如遇辱骂、骚扰或其他不可接受的行为，可通过 GitHub Issues 或 [`README.md`](README.md) 中列出的联系方式向项目维护者（`xiaodianshiuwu`）反馈。所有投诉都将得到及时、公正的核查处理，维护者将严格保护举报人的隐私与安全。
 
-## Attribution
+## 来源声明（Attribution）
 
-This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1, available at <https://www.contributor-covenant.org/version/2/1/code_of_conduct.html>.
+本行为准则改编自 [Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html)。

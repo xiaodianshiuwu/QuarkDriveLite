@@ -1,4 +1,6 @@
-# Quark Cloud Drive (夸克网盘) PC HTTP API — Evidence-Based Reference
+# 夸克网盘 PC 客户端 HTTP 接口实证参考 · PC HTTP API Reference
+
+> **中文导读**：本文档基于开源客户端协议挖掘与生产接口直连实测（无代理直连）整理，记录了夸克网盘 PC 端关键查询参数、鉴权头、上传/下载与目录管理接口行为，供开发者核对协议差异与调试参考。
 
 **Compiled:** 2026-10-11
 **Method:** Source-code mining of real open-source clients + **live HTTP probing** of the production API (no proxy, direct network).

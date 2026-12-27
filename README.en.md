@@ -24,16 +24,6 @@ Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS, Linux (DEB
 
 ---
 
-> ### Licensing & Open-Source Scope
->
-> **All client-owned code in Quark Drive Lite is publicly open-sourced under [GNU AGPL-3.0-only](LICENSE)** — including the desktop/Web UI, Tauri shell, Android native client & JNI bridge, Quark API client, encrypted local storage, cloud utilities, **full high-speed download/upload & Fast Transfer engine (`crates/quark-transfer/src/engine/`)**, headless Web runtime, and AI Lab / MCP subsystem.
->
-> **Only the author's optional private online Hub service overlay** (private `hub.rs` client overlay for optional signed updates, announcements, two-way feedback & opt-in PII-stripped diagnostics, plus private backend/anti-abuse infrastructure) remains separate and proprietary. Official prebuilt releases additionally bundle this optional Hub overlay (disabled by default in stable builds) under [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md). Building directly from this public repository gives you the complete client with the full high-speed transfer engine and zero remote author-server dependencies.
->
-> Full details: [**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md) · [**`CLA.md`**](CLA.md)
-
----
-
 ## Why Quark Drive Lite?
 
 Official cloud-drive desktop clients often ship heavy Electron runtimes, splash ads, background daemons, and limited Linux support. Quark Drive Lite replaces that with a focused **Tauri 2 + Rust** workspace designed around three principles:
@@ -254,9 +244,6 @@ Quark Drive Lite has been actively maintained since **October 2026**, with lates
 - **Security**: Report vulnerabilities privately following [`SECURITY.md`](SECURITY.md).
 - **Code of Conduct**: Participation is governed by [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 - **Community & Feedback**: Open a [GitHub Issue](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues), use in-app `Settings -> Feedback`, or join QQ Group **`1054152586`** (optional).
-- **Licensing**:
-  - Public repository project-owned code (including the complete high-speed transfer engine): **[GNU AGPL-3.0-only](LICENSE)** (details in [`LICENSING.md`](LICENSING.md) & [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)).
-  - Official prebuilt releases: **[`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)** (additionally bundles only the author's optional private online Hub service overlay).
-  - Historical `v1.3.6` and earlier public releases remain under their originally granted MIT license.
+- **License**: All client source code (Desktop, Headless Web, Native Android, and the full high-speed transfer engine) is open-source under **[GNU AGPL-3.0-only](LICENSE)**. Third-party notices are listed in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
 If you find Quark Drive Lite useful, consider starring the repository or contributing a PR! Thanks to `@JingYu520626`, `@HuskeyDev`, and everyone who filed bug reports and suggestions.

@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use crate::updater::strip_linux_compat_env;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]

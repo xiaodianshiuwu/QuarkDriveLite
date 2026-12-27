@@ -58,9 +58,11 @@ fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
 }
 
 use cli::{parse_web_cli, print_web_help, print_web_startup_banner, web_abi_label, StartupBannerInfo};
+#[cfg(unix)]
+use io_routes::enforce_dir_0700;
 use io_routes::{
-    cleanup_orphan_web_uploads_sync, download, enforce_dir_0700, ensure_private_dir_all,
-    new_secret, private_options, read_or_create_key, upload, upload_mkdir,
+    cleanup_orphan_web_uploads_sync, download, ensure_private_dir_all, new_secret,
+    private_options, read_or_create_key, upload, upload_mkdir,
 };
 
 fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {

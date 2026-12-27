@@ -1,53 +1,55 @@
-name: Feature Request / 功能建议
-description: Propose a new feature, UX improvement, or platform enhancement / 提交新功能构想或体验改进建议
+name: 功能建议 / Feature Request
+description: 提交新功能构想、交互体验改进或平台兼容建议
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        We keep Quark Drive Lite minimal by default and modular on demand. Sharing the concrete problem you're trying to solve helps us design the cleanest solution!
+        Quark Drive Lite 坚持「默认极简、按需开启」的设计理念。描述清楚你遇到的真实场景和痛点，能帮助我们做出最干净克制的方案！
 
   - type: textarea
     id: problem
     attributes:
-      label: Problem / Use Case · 想要解决的问题或使用场景
-      description: What workflow is missing, slow, or inconvenient today?
+      label: 想要解决的问题或使用场景 / Problem & Use Case
+      description: 目前哪个流程缺失、较慢或不够顺手？
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Solution · 期望的方案或交互
-      description: Describe how you envision this feature working (e.g., an opt-in Feature Manager switch, CLI flag, or Web UI enhancement).
+      label: 期望的方案或交互 / Proposed Solution
+      description: 你希望它以什么形态呈现（如「功能管理」中的按需开关、CLI 参数、Web 端增强或 Android 交互）？
     validations:
       required: true
 
   - type: dropdown
     id: scope
     attributes:
-      label: Target Platform / Scope · 涉及平台或模块
+      label: 涉及平台或模块 / Target Platform
       options:
-        - All Platforms (Desktop + Web)
-        - Desktop Only (Windows / macOS / Linux)
-        - Linux Packaging / Compatibility
-        - Headless Web (quark-web)
-        - AI Lab / MCP Gateway
-        - Documentation / Internationalization
+        - 全平台（桌面 + Web + Android）
+        - 仅桌面端（Windows / macOS / Linux）
+        - Android 原生客户端
+        - 传输引擎（下载 / 上传 / 快传）
+        - Linux 打包与旧系统兼容
+        - 无桌面 Web（quark-web）
+        - AI 实验室 / MCP 网关
+        - 文档与国际化
     validations:
       required: true
 
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives Considered · 已考虑过的替代方案（可选）
+      label: 已考虑过的替代方案（可选）/ Alternatives Considered
     validations:
       required: false
 
   - type: checkboxes
     id: contribute
     attributes:
-      label: Contribution Interest · 参与意愿（可选）
+      label: 参与意愿（可选）/ Contribution Interest
       options:
-        - label: I would be interested in submitting a Pull Request for this feature. / 我有兴趣为此提交 PR。
+        - label: 我有兴趣为此功能提交 Pull Request。
           required: false

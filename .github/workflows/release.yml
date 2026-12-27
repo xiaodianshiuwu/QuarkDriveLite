@@ -667,20 +667,21 @@ jobs:
         run: node scripts/stage-official-engine.mjs
       - name: Build Android universal APK (arm64-v8a + armeabi-v7a, API 26–35) & verify alignment
         env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
           QDL_ANDROID_KEYSTORE_PATH: ${{ secrets.QDL_ANDROID_KEYSTORE_PATH }}
           QDL_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.QDL_ANDROID_KEYSTORE_PASSWORD }}
           QDL_ANDROID_KEY_ALIAS: ${{ secrets.QDL_ANDROID_KEY_ALIAS }}
           QDL_ANDROID_KEY_PASSWORD: ${{ secrets.QDL_ANDROID_KEY_PASSWORD }}
         run: |
+          sdk_dir="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$sdk_dir" ANDROID_SDK_ROOT="$sdk_dir"
           node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a --release --test
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           apk="android/app/build/outputs/apk/release/app-release.apk"
           test -s "$apk"
-          zipalign_bin=$(ls -1 "${ANDROID_HOME}/build-tools"/*/zipalign | sort -V | tail -n 1)
+          zipalign_bin=$(ls -1 "${sdk_dir}/build-tools"/*/zipalign | sort -V | tail -n 1)
           "$zipalign_bin" -c -P 16 -v 4 "$apk" >/dev/null
-          readelf_bin=$(ls -1 "${ANDROID_HOME}/ndk"/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf | sort -V | tail -n 1)
+          readelf_bin=$(ls -1 "${sdk_dir}/ndk"/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf | sort -V | tail -n 1)
           for so in android/app/src/main/jniLibs/*/libquark_android.so; do
             if "$readelf_bin" --dyn-syms "$so" | grep -E 'LIBC_P|LIBC_Q|LIBC_R|LIBC_S|LIBC_T|LIBC_U'; then
               echo "Forbidden API >= 28 symbol found in $so"

@@ -25,16 +25,6 @@
 
 ---
 
-> ### 📄 授权与开源说明 / Licensing & Open-Source Scope
->
-> **Quark Drive Lite 客户端全部自有代码——包括完整的高速下载/上传与快传引擎（`crates/quark-transfer/src/engine/`）——现已统一采用 GNU AGPL-3.0-only 全面开源！从公开仓库源码直接编译即可获得完整高速传输与全部本地/网盘能力。仅作者私有的可选在线 Hub 服务覆盖层（官方更新、公告、反馈、脱敏诊断及服务端）保持独立分离。**
->
-> **All client-owned code in Quark Drive Lite — including the full high-speed download/upload & Fast Transfer engine (`crates/quark-transfer/src/engine/`) — is publicly open-sourced under GNU AGPL-3.0-only. Building directly from this repository gives you the complete client and full high-speed transfer engine. Only the author's optional private online Hub service overlay (official updates, announcements, feedback, diagnostics & backend) remains separate.**
->
-> 完整组件边界、官方预编译发行版授权及第三方依赖清单请参阅：[**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)
-
----
-
 ## ✨ 为什么选择 Quark Drive Lite
 
 告别臃肿 Electron 客户端、开屏广告与后台驻留进程。基于 **Tauri 2 + Rust** 打造的极简高响应夸克网盘工作台：
@@ -245,9 +235,7 @@ node scripts/build-android.mjs --abi arm64-v8a --release --test  # 构建 Androi
 
 ## 📚 文档与许可
 
-- **文档导航**：[English README](README.en.md) · [Android 原生客户端指南](docs/ANDROID.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [CLA](CLA.md)
-- **开源范围与许可**：
-  - 公开仓库全部自有代码（含完整高速传输引擎）统一遵循 **[GNU AGPL-3.0-only](LICENSE)**；组件边界与第三方清单见 [**`LICENSING.md`**](LICENSING.md) 与 [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)。
-  - 官方预编译发行版额外包含可选的作者私有在线 Hub 服务覆盖层，遵循 [**`docs/OFFICIAL_RELEASE_EULA.md`**](docs/OFFICIAL_RELEASE_EULA.md)；`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销。
+- **文档导航**：[English README](README.en.md) · [Android 原生客户端指南](docs/ANDROID.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [第三方组件清单](THIRD_PARTY_LICENSES.md)
+- **开源许可**：本项目全部客户端源码（含桌面端、无桌面 Web 端、Android 原生端与完整高速传输引擎）统一采用 **[GNU AGPL-3.0-only](LICENSE)** 开源发布。
 
 如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持！感谢 `@JingYu520626`、`@HuskeyDev` 等社区贡献者的提交与建议。
