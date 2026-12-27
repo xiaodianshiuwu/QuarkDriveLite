@@ -667,6 +667,7 @@ jobs:
         run: node scripts/stage-official-engine.mjs
       - name: Build Android universal APK (arm64-v8a + armeabi-v7a, API 26–35) & verify alignment
         env:
+          QDL_ANDROID_KEYSTORE_B64: ${{ secrets.QDL_ANDROID_KEYSTORE_B64 }}
           QDL_ANDROID_KEYSTORE_PATH: ${{ secrets.QDL_ANDROID_KEYSTORE_PATH }}
           QDL_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.QDL_ANDROID_KEYSTORE_PASSWORD }}
           QDL_ANDROID_KEY_ALIAS: ${{ secrets.QDL_ANDROID_KEY_ALIAS }}
@@ -674,6 +675,16 @@ jobs:
         run: |
           sdk_dir="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           export ANDROID_HOME="$sdk_dir" ANDROID_SDK_ROOT="$sdk_dir"
+          if [ -n "${QDL_ANDROID_KEYSTORE_B64:-}" ]; then
+            ks_file="${RUNNER_TEMP}/qdl-android-release.keystore"
+            printf '%s' "$QDL_ANDROID_KEYSTORE_B64" | base64 -d > "$ks_file"
+            chmod 600 "$ks_file"
+            export QDL_ANDROID_KEYSTORE_PATH="$ks_file"
+          fi
+          if [ ! -f "${QDL_ANDROID_KEYSTORE_PATH:-}" ]; then
+            echo "ERROR: Official Android release keystore is required (configure QDL_ANDROID_KEYSTORE_B64)."
+            exit 1
+          fi
           node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a --release --test
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
@@ -681,6 +692,13 @@ jobs:
           test -s "$apk"
           zipalign_bin=$(ls -1 "${sdk_dir}/build-tools"/*/zipalign | sort -V | tail -n 1)
           "$zipalign_bin" -c -P 16 -v 4 "$apk" >/dev/null
+          apksigner_bin=$(ls -1 "${sdk_dir}/build-tools"/*/apksigner | sort -V | tail -n 1)
+          cert_out=$("$apksigner_bin" verify --print-certs "$apk")
+          echo "$cert_out" | grep -E "certificate DN:|SHA-256 digest:" | head -n 4
+          if echo "$cert_out" | grep -q "CN=Android Debug"; then
+            echo "FAIL: Release APK was signed with an ephemeral Android Debug certificate!"
+            exit 1
+          fi
           readelf_bin=$(ls -1 "${sdk_dir}/ndk"/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf | sort -V | tail -n 1)
           for so in android/app/src/main/jniLibs/*/libquark_android.so; do
             if "$readelf_bin" --dyn-syms "$so" | grep -E 'LIBC_P|LIBC_Q|LIBC_R|LIBC_S|LIBC_T|LIBC_U'; then
@@ -691,7 +709,9 @@ jobs:
           cp "$apk" "dist-release/QuarkDriveLite-$version-Android-universal.apk"
       - name: Scrub overlay from runner workspace
         if: always()
-        run: git checkout -- crates/quark-core/src/hub.rs || true
+        run: |
+          rm -f "${RUNNER_TEMP}/qdl-android-release.keystore" || true
+          git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-android
