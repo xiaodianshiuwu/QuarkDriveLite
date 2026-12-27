@@ -41,16 +41,29 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { /* TransferForegroundService gracefully handles either outcome */ }
 
+    private val legacyStoragePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.onLegacyStoragePermissionResult(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionIfNeeded()
+        requestLegacyStoragePermissionIfNeeded()
         handleIncomingIntent(intent)
 
         setContent {
             val settings by viewModel.settings.collectAsState()
             val themeMode = settings.optString("theme", "system")
+
+            LaunchedEffect(Unit) {
+                viewModel.requestLegacyStoragePermission.collect {
+                    requestLegacyStoragePermissionIfNeeded()
+                }
+            }
 
             QuarkDriveTheme(themeMode = themeMode) {
                 LayoutProvider {
@@ -82,6 +95,18 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun requestLegacyStoragePermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
     }

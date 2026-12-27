@@ -683,7 +683,7 @@ fn preallocate_file_sync(file: &std::fs::File, total: u64) {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::io::AsRawFd;
         if let Ok(len) = libc::off_t::try_from(total) {
@@ -693,7 +693,7 @@ fn preallocate_file_sync(file: &std::fs::File, total: u64) {
             }
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = file;
     }
@@ -5598,7 +5598,23 @@ fn rename_no_replace(source: &Path, destination: &Path) -> Result<()> {
                 libc::RENAME_NOREPLACE,
             )
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        let result = {
+            // Invoke SYS_renameat2 directly so we never link Bionic's API 30+ `renameat2` symbol
+            // (preserving Android 8.0 / API 26 compatibility).
+            const RENAME_NOREPLACE_FLAG: libc::c_uint = 1;
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    source_c.as_ptr(),
+                    libc::AT_FDCWD,
+                    destination_c.as_ptr(),
+                    RENAME_NOREPLACE_FLAG,
+                ) as libc::c_int
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
         let result = -1;
         if result == 0 {
             return Ok(());
@@ -5607,10 +5623,25 @@ fn rename_no_replace(source: &Path, destination: &Path) -> Result<()> {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(err("CONFLICT", "目标文件已存在，下载没有覆盖它"));
         }
-        if e.kind() == std::io::ErrorKind::Unsupported
+        let noreplace_unsupported = e.kind() == std::io::ErrorKind::Unsupported
             || [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS]
-                .contains(&e.raw_os_error().unwrap_or_default())
+                .contains(&e.raw_os_error().unwrap_or_default());
+        // Android external storage (FUSE / sdcardfs / exFAT) often rejects both `link(2)` and
+        // `renameat2(RENAME_NOREPLACE)` with EINVAL/EOPNOTSUPP/ENOSYS/EPERM. Callers hold the
+        // exclusive `.qkreserve` sidecar lock; verify destination does not exist before renaming.
+        #[cfg(target_os = "android")]
+        if noreplace_unsupported
+            || matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES))
         {
+            return match std::fs::symlink_metadata(destination) {
+                Ok(_) => Err(err("CONFLICT", "目标文件已存在，下载没有覆盖它")),
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(source, destination).map_err(io_err)
+                }
+                Err(meta_err) => Err(io_err(meta_err)),
+            };
+        }
+        if noreplace_unsupported {
             return Err(err("PUBLISH_UNSUPPORTED",
                 "当前文件系统不支持无覆盖保存，已校验的临时文件已保留，请选择其他下载目录"));
         }

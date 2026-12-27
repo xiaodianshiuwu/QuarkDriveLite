@@ -199,13 +199,47 @@ async fn handle_media_request(state: Arc<BridgeState>, request: Request<Incoming
     reply
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".qdl_write_probe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 impl AndroidBridge {
     pub fn open(profile_dir: PathBuf, download_dir: PathBuf, cache_dir: PathBuf) -> Result<Arc<Self>> {
         let begun = std::time::Instant::now();
         ensure_private_dir(&profile_dir)
             .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化资料目录: {e}")))?;
-        std::fs::create_dir_all(&download_dir)
-            .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化下载目录: {e}")))?;
+        let download_dir = if dir_is_writable(&download_dir) {
+            download_dir
+        } else {
+            let fallback = profile_dir
+                .parent()
+                .unwrap_or(&profile_dir)
+                .join("downloads");
+            std::fs::create_dir_all(&fallback)
+                .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化下载目录: {e}")))?;
+            fallback
+        };
         ensure_private_dir(&cache_dir)
             .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化缓存目录: {e}")))?;
         let staging_dir = cache_dir.join("upload-staging");
@@ -244,7 +278,7 @@ impl AndroidBridge {
                 .unwrap_or("")
                 .to_string();
             let dl_str = download_dir.to_string_lossy().to_string();
-            if cur_dl.is_empty() || !Path::new(&cur_dl).exists() {
+            if cur_dl.is_empty() || !dir_is_writable(Path::new(&cur_dl)) {
                 let _ = core.set_settings(json!({ "downloadDir": dl_str }));
             }
 

@@ -8,6 +8,7 @@ import cn.quarkdrive.lite.QuarkApplication
 import cn.quarkdrive.lite.bridge.QuarkApiException
 import cn.quarkdrive.lite.data.*
 import cn.quarkdrive.lite.service.TransferForegroundService
+import cn.quarkdrive.lite.storage.PublicExportResult
 import cn.quarkdrive.lite.storage.ShareLinkDetector
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -586,12 +587,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _requestLegacyStoragePermission = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val requestLegacyStoragePermission: SharedFlow<Unit> = _requestLegacyStoragePermission.asSharedFlow()
+
+    @Volatile
+    private var pendingExportTask: TransferTask? = null
+
+    fun onLegacyStoragePermissionResult(granted: Boolean) {
+        val task = pendingExportTask
+        pendingExportTask = null
+        if (task == null) return
+        if (granted) {
+            exportTaskToDownloads(task)
+        } else {
+            toast("未授予存储权限，无法导出到系统「下载」目录（文件仍保存在应用下载目录）")
+        }
+    }
+
     fun exportTaskToDownloads(task: TransferTask) {
         viewModelScope.launch {
-            runCatching { storage.exportToPublicDownloads(task.localPath) }
-                .onSuccess { uri ->
-                    if (uri != null) toast("已导出到系统「下载/QuarkDriveLite」目录")
-                    else toast("本地文件不存在或已被移除")
+            runCatching { storage.exportToPublicDownloadsResult(task.localPath) }
+                .onSuccess { res ->
+                    when (res) {
+                        is PublicExportResult.Exported ->
+                            toast("已导出到系统「下载/QuarkDriveLite」目录")
+                        PublicExportResult.NeedsLegacyStoragePermission -> {
+                            pendingExportTask = task
+                            _requestLegacyStoragePermission.tryEmit(Unit)
+                            toast("请授予存储权限以导出到系统「下载/QuarkDriveLite」目录")
+                        }
+                        PublicExportResult.SourceMissing ->
+                            toast("本地文件不存在或已被移除")
+                    }
                 }
                 .onFailure { toast("导出失败：${it.message}") }
         }

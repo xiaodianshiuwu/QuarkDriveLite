@@ -1,16 +1,19 @@
 package cn.quarkdrive.lite.storage
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +37,16 @@ object ShareLinkDetector {
     }
 }
 
+sealed class PublicExportResult {
+    data class Exported(val uri: Uri) : PublicExportResult()
+    data object NeedsLegacyStoragePermission : PublicExportResult()
+    data object SourceMissing : PublicExportResult()
+}
+
 class AndroidStorageHelper(private val context: Context) {
+    fun needsLegacyPublicStoragePermission(): Boolean =
+        needsLegacyPublicStoragePermission(context)
+
     fun readClipboardShare(): ShareLinkDetector.DetectedShare? {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
         val clip = cm.primaryClip ?: return null
@@ -107,9 +119,9 @@ class AndroidStorageHelper(private val context: Context) {
         }
     }
 
-    suspend fun exportToPublicDownloads(localFilePath: String): Uri? = withContext(Dispatchers.IO) {
+    suspend fun exportToPublicDownloadsResult(localFilePath: String): PublicExportResult = withContext(Dispatchers.IO) {
         val src = File(localFilePath)
-        if (!src.isFile) return@withContext null
+        if (!src.isFile) return@withContext PublicExportResult.SourceMissing
         val mime = guessMime(src.name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -119,34 +131,45 @@ class AndroidStorageHelper(private val context: Context) {
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("系统下载目录写入接口返回空句柄")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     FileInputStream(src).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
-                }
+                } ?: throw IllegalStateException("无法打开系统下载目录输出流")
                 val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                 resolver.update(uri, done, null, null)
-                uri
+                PublicExportResult.Exported(uri)
             } catch (t: Throwable) {
                 resolver.delete(uri, null, null)
                 throw t
             }
         } else {
+            if (needsLegacyPublicStoragePermission()) {
+                return@withContext PublicExportResult.NeedsLegacyStoragePermission
+            }
             @Suppress("DEPRECATION")
             val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "QuarkDriveLite")
             val canWritePublic = runCatching { pubDir.mkdirs() || pubDir.exists() }.getOrDefault(false) && pubDir.canWrite()
-            val targetDir = if (canWritePublic) {
-                pubDir
-            } else {
-                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "downloads")
-            }.apply { mkdirs() }
-            val target = uniqueFile(targetDir, src.name)
+            if (!canWritePublic) {
+                return@withContext PublicExportResult.NeedsLegacyStoragePermission
+            }
+            val target = uniqueFile(pubDir, src.name)
             src.copyTo(target, overwrite = false)
-            runCatching {
+            val uri = runCatching {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
             }.getOrElse { Uri.fromFile(target) }
+            PublicExportResult.Exported(uri)
         }
     }
+
+    suspend fun exportToPublicDownloads(localFilePath: String): Uri? =
+        when (val res = exportToPublicDownloadsResult(localFilePath)) {
+            is PublicExportResult.Exported -> res.uri
+            PublicExportResult.NeedsLegacyStoragePermission,
+            PublicExportResult.SourceMissing,
+            -> null
+        }
 
     fun openLocalFile(localFilePath: String): Boolean {
         val file = File(localFilePath)
@@ -178,6 +201,17 @@ class AndroidStorageHelper(private val context: Context) {
     }
 
     companion object {
+        fun requiresLegacyWriteExternalStorage(sdkInt: Int): Boolean =
+            sdkInt in Build.VERSION_CODES.O..Build.VERSION_CODES.P
+
+        fun needsLegacyPublicStoragePermission(context: Context): Boolean {
+            if (!requiresLegacyWriteExternalStorage(Build.VERSION.SDK_INT)) return false
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+        }
+
         fun sanitizeFilename(name: String): String {
             val cleaned = name
                 .replace(Regex("""[/\\:*?"<>|\u0000-\u001F]"""), "_")

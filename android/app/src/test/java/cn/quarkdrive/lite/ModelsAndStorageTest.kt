@@ -102,6 +102,10 @@ class ModelsAndStorageTest {
         assertEquals("0 B/s", Formatters.speed(0))
         assertEquals("2m 5s", Formatters.eta(125_000, 1000))
         assertEquals("a_b_c.txt", AndroidStorageHelper.sanitizeFilename("a/b:c.txt"))
+        assertTrue(AndroidStorageHelper.requiresLegacyWriteExternalStorage(26))
+        assertTrue(AndroidStorageHelper.requiresLegacyWriteExternalStorage(28))
+        assertFalse(AndroidStorageHelper.requiresLegacyWriteExternalStorage(29))
+        assertFalse(AndroidStorageHelper.requiresLegacyWriteExternalStorage(35))
     }
 
     @Test
