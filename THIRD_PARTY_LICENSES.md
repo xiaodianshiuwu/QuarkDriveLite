@@ -15,7 +15,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 
 ## 2. 弱文件级 Copyleft（MPL-2.0）与多许可选择说明
 
-本项目 Rust 依赖树（共 548 个锁定外部 Crate）中**不包含任何 GPL / AGPL / SSPL 强传染性第三方依赖**。以下 5 个未修改的 `MPL-2.0` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：
+本项目 Rust 依赖树（共 549 个锁定外部 Crate）中**不包含任何 GPL / AGPL / SSPL 强传染性第三方依赖**。以下 5 个未修改的 `MPL-2.0` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：
 
 | Crate | 版本 | 许可证 | 上游源码仓库 |
 |---|---|---|---|
@@ -53,7 +53,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `@tauri-apps/cli-win32-x64-msvc` | `2.12.5` | `Apache-2.0 OR MIT` | devDependency |
 | `hls.js` | `1.7.5` | `Apache-2.0` | devDependency |
 
-## 4. 全部锁定 Rust 外部依赖清单（共 548 项）
+## 4. 全部锁定 Rust 外部依赖清单（共 549 项）
 
 由 `node scripts/sync-third-party-licenses.mjs` 基于 `cargo metadata --format-version 1 --locked` 与 `package-lock.json` 自动生成：
 
@@ -214,6 +214,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `gtk` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk-sys` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk3-macros` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
+| `h2` | `0.4.21` | `MIT` | https://github.com/hyperium/h2 |
 | `hashbrown` | `0.12.3` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `heck` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |

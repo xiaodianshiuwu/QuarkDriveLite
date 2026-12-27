@@ -1010,7 +1010,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
   function chatStoppedLabel(reason) {
     if (reason === 'max_rounds') return { short: '已达到轮次上限', sub: '已达到轮次上限，回复可能不完整' };
     if (reason === 'timeout') return { short: '本轮对话超时已中止', sub: '已达到总时长上限，回复可能不完整' };
-    if (reason === 'canceled') return { short: '已手动停止', sub: '用户已中止本轮对话' };
+    if (reason === 'canceled' || reason === 'cancelled') return { short: '已手动停止', sub: '用户已中止本轮对话' };
     return { short: '已完成', sub: '' };
   }
 
@@ -1666,10 +1666,12 @@ window.QDLFeatureFactories.ai = function (context, signal) {
     renderChatComposer();
     renderChatStatus();
 
+    var sendEpoch = chatEpoch;
     var result = null;
     try {
       result = await API.chat.send(text);
     } catch (err) {
+      if (sendEpoch !== chatEpoch) return;
       var e = API.normalizeError(err, '发送失败');
       ag.sending = false;
       ag.activeTurnId = '';
@@ -1678,7 +1680,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
         chatAutoGrow();
       }
       renderChatCard();
-      if (e.code === 'CONFLICT') {
+      if (e.code === 'CONFLICT' || e.code === 'AGENT_CONFLICT') {
         if (userBubble && userBubble.wrap && userBubble.wrap.parentNode) {
           userBubble.wrap.parentNode.removeChild(userBubble.wrap);
         }
@@ -1699,6 +1701,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
       renderChatComposer();
       return;
     }
+    if (sendEpoch !== chatEpoch) return;
 
     ag.sending = false;
     if (result && result.turnId) recordCompletedTurn(ag, result.turnId);
@@ -1728,7 +1731,9 @@ window.QDLFeatureFactories.ai = function (context, signal) {
   renderAgent();
   renderChat();
 
+  var chatEpoch = 0;
   function resetChat() {
+    chatEpoch += 1;
     var cg = chatOf();
     cg.history = [];
     cg.historyError = '';
@@ -1745,6 +1750,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
   }
 
   function dispose() {
+    chatEpoch += 1;
     if (offChat) offChat();
     offChat = null;
     if (el.chatApiKey) el.chatApiKey.value = '';

@@ -6,31 +6,32 @@
 
 **简体中文** · [**English**](README.en.md)
 
-**极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
-**Tauri 2 + Rust** 原生内核 · 多数安装包约 **3–6 MiB**，AppImage 另含兼容运行库 · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 无桌面 Web 端**
+**极致轻量、高速直连、干净克制的夸克网盘全平台开源客户端（AGPL-3.0-only）**  
+**Tauri 2 + Rust + Jetpack Compose** 原生内核 · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 静态 Web 端 / Android 8.0–16 原生客户端**
 
+[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.1-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1)
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/xiaodianshiuwu/QuarkDriveLite/total?style=flat-square&color=0ea5e9)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases)
-[![Stack](https://img.shields.io/badge/内核-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
+[![Stack](https://img.shields.io/badge/内核-Tauri%202%20%2B%20Rust%20%2B%20Android-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
-[![License](https://img.shields.io/badge/License-AGPL--3.0--only%20(Open%20Core)-2563eb?style=flat-square)](LICENSING.md)
+[![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**参与贡献**](CONTRIBUTING.md) · [**更新日志**](CHANGELOG.md)
+[**体验 v1.6.0-beta.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
 ---
 
-> ### 📄 授权与源码说明 / Licensing & Source Access
+> ### 📄 授权与开源说明 / Licensing & Open-Source Scope
 >
-> **项目核心自研引擎采用独立专有授权，不在公开仓库中直接提供源码。如有实际学习、研究或开发需求，欢迎联系项目作者申请源码访问。除核心自研引擎及原有私有组件外，其余项目自有代码均采用 AGPL-3.0-only 公开。**
+> **Quark Drive Lite 客户端全部自有代码——包括完整的高速下载/上传与快传引擎（`crates/quark-transfer/src/engine/`）——现已统一采用 GNU AGPL-3.0-only 全面开源！从公开仓库源码直接编译即可获得完整高速传输与全部本地/网盘能力。仅作者私有的可选在线 Hub 服务覆盖层（官方更新、公告、反馈、脱敏诊断及服务端）保持独立分离。**
 >
-> **The project's in-house core engines are proprietary and are not directly included in the public source repository. Developers with genuine learning, research, or development needs are welcome to contact the author to request source access. All other project-owned code, except existing proprietary components, is publicly licensed under AGPL-3.0-only.**
+> **All client-owned code in Quark Drive Lite — including the full high-speed download/upload & Fast Transfer engine (`crates/quark-transfer/src/engine/`) — is publicly open-sourced under GNU AGPL-3.0-only. Building directly from this repository gives you the complete client and full high-speed transfer engine. Only the author's optional private online Hub service overlay (official updates, announcements, feedback, diagnostics & backend) remains separate.**
 >
-> 完整组件边界、官方预编译完整发行版授权及第三方依赖清单请参阅：[**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)
+> 完整组件边界、官方预编译发行版授权及第三方依赖清单请参阅：[**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)
 
 ---
 
@@ -38,11 +39,11 @@
 
 告别臃肿 Electron 客户端、开屏广告与后台驻留进程。基于 **Tauri 2 + Rust** 打造的极简高响应夸克网盘工作台：
 
-- **🪶 默认极简，23 项能力按需开启**：首次打开仅保留核心文件管理与传输；侧栏「功能管理」提供 **极简 / 标准 / 高级 / 自定义** 预设与扩展名检索，需要什么开什么。
-- **🎬 全格式在线预览**：双击即按需启用音视频、图片、文本、PDF 与 Office 预览；视频支持清晰度权益自适应、记忆进度、同目录连播、倍速与 SRT/VTT 外挂字幕，长时直链过期自动续期。
-- **⚡ 一步扫码登录 & 可选快传加速**：离线矢量二维码一次手机扫码即可同时打通网盘与快传授权；免费用户可在「功能管理」开启「快传优先」显著提速，`≤ 2 MiB` 小文件自动直连普通通道不刷屏自发记录，不可用时无缝回退普通下载。
-- **🔗 顶栏外链导入 & 免转存直下**：`Ctrl+Shift+V`（macOS: `⌘⇧V`）或剪贴板本地安全识别夸克分享口令，支持子目录浏览、保存到网盘或免转存直接下载整目录；遇 `41020/41060` 直下限制可一键转存。
-- **🚀 自研高可靠传输引擎**：真断点续传、大文件分片并发与弱网自适应调度、整文件夹数万级文件流式直传、`88VIP / SVIP` 精准识别、压缩包云解压与空间占用明细。
+- **🎨 全新 P1（桌面）/ A1（Android）现代界面，支持一键切回经典旧版**：清爽低噪侧栏、统一启动器、宽屏 9 列紧凑传输表、方向快筛与点击展开详情，并在「设置 → 外观与账号」永久保留一键无损切回经典旧版选项。
+- **🪶 默认极简，29 项能力按需开启**：首次打开仅保留核心文件管理与传输；侧栏「功能管理」提供 **极简 / 标准 / 高级 / 自定义** 预设，包含在线预览、私密空间、离线下载、深度回收站、系列合集与设备备份，需要什么开什么。
+- **⚡ 一步扫码登录 & L1 零污染快传加速**：离线矢量二维码一次手机扫码即可同时打通网盘与快传授权；v1.6 升级 **L1 零污染直签快传（不刷屏「发给自己」）**，免费用户一键开启即可显著提速，不可用时无缝回退普通下载。
+- **🚀 AGPL-3.0 全量开源的新一代高速引擎**：内置 **5 工况自适应下载 + 全局防限速熔断（`AntiThrottleGuard`）**、**双栈 Happy Eyeballs（IPv6/IPv4）+ EWMA 慢 IP 降权**、**HTTP/2 双客户端**、**`pds_version="std"` 3-RPC 小文件直传与大文件批量签名上传**、**硬件加速双线程 SHA-1/MD5**、**零重扫水位线流式校验（`WatermarkHasher`）+ CRC64** 与可选 **强校验 HTTP/80 加速**。
+- **📱 Android 8.0–16 原生客户端（Jetpack Compose + 共享 Rust 内核）**：支持 16KB 页对齐与 `arm64-v8a`/`armeabi-v7a` 通用包；内置 **通知栏实时上传/下载进度条（速度、ETA、展开多任务明细、一键暂停/续传）** 与 **12 大国产/原生 ROM（小米/华为/荣耀/OPPO/一加/真我/vivo/三星/魅族等）一键跳转电池无限制、自启动与锁定后台指引**。
 - **🛡️ 正式版默认严格零外传**：默认完全关闭作者服务器连接，本地凭据采用 **QCK2 AES-256-GCM** 加密存储，全部网盘请求由 Rust 内核直连官方 HTTPS 接口。
 
 ---
@@ -52,11 +53,11 @@
 | 模块 | 能力与实际体验 |
 |---|---|
 | **功能管理与在线预览** | 23 个模块化开关；支持视频 / 音频 / 图片 / UTF-8 文本 / PDF / Office 按需在线预览、全屏沉浸播放与外挂字幕。 |
-| **高速下载与可选快传** | 默认走普通高速通道；可在「功能管理」开启「快传优先」（新下载发给自己提速，`≤ 2 MiB` 小文件直走普通通道）；单流真断点续传、校验失败保护与批量暂停/恢复/重试。 |
+| **开源高速下载与可选快传** | 默认走普通高速通道（4 工况自适应并发、多 IPv4 轮询 + EWMA 慢 IP 降权、`< 384 MiB` 硬分片上限、尾部投机对冲）；可在「功能管理」开启「快传优先」（新下载发给自己提速，`≤ 2 MiB` 小文件直走普通通道）；单流/分片真断点续传、校验失败保护与批量暂停/恢复/重试。 |
 | **外链导入与免转存直下** | 顶栏一键导入与本地剪贴板探测（绝不上传原文）；支持面包屑钻取子目录、保存到网盘或免转存直下整目录，失败任务跨重启保留一键转存入口。 |
-| **整文件夹直传与小文件优化** | 支持选择或拖入整文件夹递归直传（同层并发建树、逐层流式开传）；`<2 MiB` 小文件独立并发快车道、`0 字节` 本地直出与千级队列流畅虚拟滚动。 |
+| **整文件夹直传与流水线上传** | 流水线预授权上传与整文件夹递归直传（同层并发建树、逐层流式开传）；`<2 MiB` 小文件独立并发快车道、`0 字节` 本地直出与千级队列流畅虚拟滚动。 |
 | **云端实用工具** | `88VIP / SVIP` 账号卡、文件夹真实大小统计、压缩包云解压（支持密码解锁与后台进度通知）、空间分类明细、历史版本恢复、独立回收站与可选 AI 实验室（MCP / 对话，默认关闭）。 |
-| **全平台覆盖与无头 Web** | Windows（安装版 / 便携版）、macOS（Apple Silicon / Intel）、Linux（Debian/Ubuntu `.deb`、**Fedora/RHEL `.rpm`**、`.AppImage`）及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
+| **全平台覆盖与移动端 / 无头 Web** | Windows（安装版 / 便携版）、macOS（Apple Silicon / Intel）、Linux（Debian/Ubuntu `.deb`、**Fedora/RHEL `.rpm`**、`.AppImage`）、Linux x64/ARM64 无桌面 `quark-web` 服务（含 `--help` / `--port` / `--profile` 详细引导），以及 **Android 原生客户端**（Kotlin + Jetpack Compose + 共享 Rust 内核，支持 16KB 页对齐、桌面 UA 单机网页登录、Media3/ExoPlayer 在线播放与前台服务保活，详见 [`docs/ANDROID.md`](docs/ANDROID.md)）。 |
 
 ---
 
@@ -144,6 +145,7 @@
 | **Linux x64（通用智能便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，在 Ubuntu 20.04 和 Debian 10–11 等旧系统上支持内置运行库；`chmod +x` 后运行 |
 | **Linux x64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，已在 Alpine、Debian 10、Rocky 8 等容器启动：`tar -xzf ... && ./quark-web` |
 | **Linux ARM64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine：`tar -xzf ... && ./quark-web` |
+| **Android 8.0–16（通用双架构）** | `QuarkDriveLite-<ver>-Android-universal.apk` | 原生 Jetpack Compose + Rust 内核（`arm64-v8a` + `armeabi-v7a`，16KB 页对齐），支持新版 A1 界面、通知栏实时进度与国产 ROM 一键后台保活指引 |
 
 > 💡 **安装与校验提示**：
 > - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内在线更新内置 **Ed25519 数字签名 + SHA-256** 双重校验（支持 Windows / macOS / Linux `.deb`、`.rpm` 与 `.AppImage`）。
@@ -203,7 +205,7 @@
 
 ## 💬 交流群与反馈
 
-- **QQ 交流群**：**`1054152586`**（自愿加入，欢迎反馈体验、排查通道问题或咨询专有核心引擎源码授权）
+- **QQ 交流群**：**`1054152586`**（自愿加入，欢迎反馈体验、排查通道问题或技术交流）
 - **应用内反馈**：`设置 → 反馈`（支持提交并接收作者回复）
 - **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues)
 - **安全漏洞上报**：请参阅 [安全策略 (SECURITY.md)](SECURITY.md)，切勿在公开 Issue 中披露未修复漏洞或账号凭据
@@ -221,7 +223,7 @@ npm ci --ignore-scripts
 npm start
 ```
 
-> ⚠️ **公开源码构建边界说明**：从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与转存、目录管理、在线预览、云工具、AI 实验室 / MCP、队列持久化与全部公开自动化测试；专有高速与快传传输引擎不在本公开仓库内（默认使用 `crates/quark-transfer/src/engine_public.rs` 适配器）。日常使用请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)。
+> ✅ **公开源码完整可用**：从本公开仓库直接编译**无需作者服务器或任何闭源源码**，即可获得**完整的开源高速下载/上传与快传引擎（`crates/quark-transfer/src/engine/`，`engineKind = "open-source"`）**，以及登录、外链浏览与免转存直下、目录管理、在线预览、云工具、AI 实验室 / MCP、队列持久化与全部自动化测试；仅不包含作者私有的可选在线 Hub 服务覆盖层（内置离线 `hub.rs` 空桩，不向作者服务器发请求）。如需开箱即用或可选官方在线更新通道，可直接下载 [**GitHub Releases 官方预编译版**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)。
 
 <details>
 <summary>展开查看常用开发与验证命令</summary>
@@ -234,6 +236,7 @@ node test/web-headless.test.js # Linux / 无桌面 quark-web 服务与访问隔�
 npm run verify:native          # 原生 WebView 端到端冒烟验证
 npm run verify:all             # 一键执行公开仓库标准全链路验证
 npm run build                  # 构建当前平台公开源码版应用包
+node scripts/build-android.mjs --abi arm64-v8a --release --test  # 构建 Android 原生 ARM64 APK 并运行单测
 ```
 
 </details>
@@ -242,9 +245,9 @@ npm run build                  # 构建当前平台公开源码版应用包
 
 ## 📚 文档与许可
 
-- **文档导航**：[English README](README.en.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [CLA](CLA.md)
+- **文档导航**：[English README](README.en.md) · [Android 原生客户端指南](docs/ANDROID.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [CLA](CLA.md)
 - **开源范围与许可**：
-  - 公开仓库自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)**；组件边界与核心引擎源码申请见 [**`LICENSING.md`**](LICENSING.md) 与 [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)。
-  - 官方预编译完整发行版遵循 [**`docs/OFFICIAL_RELEASE_EULA.md`**](docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销。
+  - 公开仓库全部自有代码（含完整高速传输引擎）统一遵循 **[GNU AGPL-3.0-only](LICENSE)**；组件边界与第三方清单见 [**`LICENSING.md`**](LICENSING.md) 与 [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)。
+  - 官方预编译发行版额外包含可选的作者私有在线 Hub 服务覆盖层，遵循 [**`docs/OFFICIAL_RELEASE_EULA.md`**](docs/OFFICIAL_RELEASE_EULA.md)；`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销。
 
 如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持！感谢 `@JingYu520626`、`@HuskeyDev` 等社区贡献者的提交与建议。

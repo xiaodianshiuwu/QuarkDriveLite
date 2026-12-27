@@ -181,6 +181,18 @@ pub fn resolve_real(target: &Path) -> Result<PathBuf, AgentToolError> {
                     )
                     .with_hint("请检查授权目录的访问权限"));
                 }
+                // Fail closed on dangling symlinks inside an authorized root: canonicalize()
+                // returns NotFound when a symlink target does not exist yet, so treating it as
+                // a plain non-existent segment would allow creating/writing outside the root.
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        return Err(AgentToolError::new(
+                            AgentError::OutOfScope,
+                            "目标路径包含悬空符号链接，已拒绝访问",
+                        )
+                        .with_hint("请使用真实目录或普通文件路径，不要通过悬空符号链接指向外部路径"));
+                    }
+                }
                 let parent = match current.parent() {
                     Some(p) if p != current => p.to_path_buf(),
                     _ => {
@@ -513,6 +525,22 @@ mod tests {
         // 先恢复权限以便 tempdir 清理
         let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
         assert!(res.is_ok(), "不可达根不应阻断后续合法根校验: {res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_inside_authorized_root_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let allowed = base.path().join("allowed");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = allowed.join("escape-link");
+        symlink(outside.join("future-target.txt"), &link).unwrap();
+        let roots = vec![LocalRoot { path: allowed, access: "rw" }];
+        let err = assert_local_path(&link.to_string_lossy(), &roots, true, "target").unwrap_err();
+        assert_eq!(err.code, AgentError::OutOfScope);
     }
 
 }

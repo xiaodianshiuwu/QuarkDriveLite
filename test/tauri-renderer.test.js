@@ -379,10 +379,58 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'settings.set':
             if(fixture.rejectModuleSave && p.textPreview) throw {code:'LOCAL_IO',message:'保存失败'};
             Object.assign(fixture.settings,p);return snapshot(fixture.settings);
-          case 'preview.open':return {mime:'text/plain',text:'Preview fixture'};
+          case 'preview.open':
+            if (p.fid === 'sec-vid-1') {
+              return { kind: 'video', mime: 'video/mp4', url: 'data:video/mp4;base64,', streams: [{ quality: 'high', label: '高清', url: 'data:video/mp4;base64,' }], secret: !!p.secret };
+            }
+            return {mime:'text/plain',text:'Preview fixture'};
           case 'preview.close':return {};
+          case 'secret.status':
+            return { hasRegister: true, hasSecretFile: true, unlocked: !!fixture.secretUnlocked };
+          case 'secret.login':
+            if (p.password !== '123456') throw { code: 'SECRET_AUTH_FAILED', message: '隐私空间密码不正确' };
+            fixture.secretUnlocked = true;
+            return { ok: true, unlocked: true };
+          case 'secret.lock':
+            fixture.secretUnlocked = false;
+            return { ok: true, unlocked: false };
+          case 'secret.list':
+            if (!fixture.secretUnlocked) throw { code: 'SECRET_LOCKED', message: '隐私空间已锁定' };
+            return {
+              list: [
+                { fid: 'sec-vid-1', name: 'private-clip.mp4', dir: false, size: 1048576, updatedAt: 1763817600000, ext: 'mp4', secret: true }
+              ],
+              total: 1, page: 1, size: 100, hasMore: false, pdirFid: p.pdirFid || '2'
+            };
+          case 'secret.move':
+            return { ok: true, done: true, toPdirFid: p.toPdirFid || '0', direction: p.direction || 'in' };
+          case 'offline.targetDir':
+            return { fid: 'offline-dir-1', name: '离线下载', pdirFid: '0', exists: true };
+          case 'offline.parse':
+            return {
+              token: 'off-tok-99',
+              title: 'Sample Ubuntu ISO',
+              totalSize: 52428800,
+              finished: true,
+              asyncSaving: false,
+              files: [{ name: 'ubuntu.iso', size: 52428800, dir: false, index: 0, path: 'ubuntu.iso' }]
+            };
+          case 'offline.submit':
+            return { ok: true, taskId: 'off-task-77', pdirFid: p.pdirFid || 'offline-dir-1' };
+          case 'offline.tasks':
+            return { list: [{ taskId: 'off-task-77', title: 'Sample Ubuntu ISO', status: 1, progress: 45, size: 52428800, createdAt: 1763817600000 }], jumpQueueRemain: 3 };
           case 'fs.library': {
-            if (p.action==='shares') return {list:[{name:'Example',url:'https://pan.quark.cn/s/demo',status:1,visits:1}]};
+            if (p.action==='shares') return {list:[{shareId:'sh-1',name:'Example',url:'https://pan.quark.cn/s/demo',passcode:'8888',status:1,visits:1}]};
+            if (p.action==='shareCreate') return {ok:true,share:{shareId:'sh-new',name:p.title||'分享文件',url:'https://pan.quark.cn/s/created',passcode:p.passcode||''}};
+            if (p.action==='shareDelete') return {ok:true};
+            if (p.action==='shareUpdates') return {list:[{shareId:'su-1',name:'追更合集',url:'https://pan.quark.cn/s/update1',updateCount:2,fileNum:10}],hasMore:false};
+            if (p.action==='starred') return {list:[{fid:'star-1',name:'starred-note.txt',dir:false,size:128,updatedAt:1763817600000,pdirFid:'0'}],hasMore:false};
+            if (p.action==='star' || p.action==='unstar') return {ok:true};
+            if (p.action==='deepRecycle') return {list:[{recordId:'dr-1',fid:'dr-f1',name:'lost-report.pdf',dir:false,size:4096,pdirName:'文档',moveDeepRecycleAt:1763817600000}],total:1,hasMore:false,serviceDisabled:false};
+            if (p.action==='deepRecycleRecover' || p.action==='deepRecycleRemove') return {ok:true,done:true};
+            if (p.action==='series') return {list:[{title:'科幻合集',count:6,updatedAt:1763817600000,files:[{fid:'ep-1',name:'ep01.mp4',dir:false,size:2048,pdirFid:'folder-A'}]}],hasMore:false};
+            if (p.action==='devices') return {storageByDevice:[{name:'MacBook',size:10485760,count:5,deviceCount:1}],devices:[{name:'MacBook Pro',uploadDm:'mac-1'}],backups:[{id:'bk-1',name:'照片备份',platform:'iOS',deviceModel:'iPhone',fileCount:12,size:2097152}],insight:{backupStatus:'ACTIVE'}};
+            if (p.action==='docConvert') return {ok:true,done:true,taskId:''};
             return {list:[]};
           }
           case 'fs.crumbs': {
@@ -789,7 +837,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#btn-manage-features');
     assert.equal(await evaluate('QKUI.state.view'), 'features');
     assert.equal(await evaluate('document.activeElement.closest("#feature-preset")?.id'), 'feature-preset');
-    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 23);
+    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 29);
     assert.equal(await evaluate('document.getElementById("feature-management").getBoundingClientRect().top < innerHeight / 2'), true);
     await click('[data-view="files"]');
     try {
@@ -860,7 +908,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('modInput.value=".M4A";modInput.dispatchEvent(new Event("input"))');
     assert.equal(await evaluate('document.querySelector(".module-row:not([hidden])").dataset.feature'),'mediaPlayback');
     await evaluate('modInput.value="影音播放";modInput.dispatchEvent(new Event("input"))');
-    assert.equal(await evaluate('document.querySelectorAll(".module-row:not([hidden])").length'),4);
+    assert.equal(await evaluate('document.querySelectorAll(".module-row:not([hidden])").length'),5);
     await evaluate('modInput.value="";modInput.dispatchEvent(new Event("input"))');
     await click('label[for=set-externalSubtitles]');
     await until('QKUI.state.settings.mediaPlayback && QKUI.state.settings.externalSubtitles', 'child enables its parent');
@@ -1338,10 +1386,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.querySelector("[data-view=\\"backup\\"]")'), null, 'backup nav must be removed');
     assert.equal(await evaluate('document.getElementById("view-backup")'), null, 'backup view must be removed');
 
-    // 2. 深层目录面包屑：全部文件常驻 + 「···」下拉菜单一键直达中间祖先
+    // 2. 深层目录面包屑：根目录常驻（P1 默认「我的文件」，经典版「全部文件」） + 「···」下拉菜单一键直达中间祖先
     await evaluate('__fixture.deepMode=true;QKUI.navigate("folder-4","新建文件夹4")');
     await until('QKUI.state.crumbs.length===5', '5-level deep crumbs loaded');
-    assert.equal(await evaluate('document.querySelector("#crumbs .crumb-root").textContent'), '全部文件', 'root crumb must stay pinned');
+    const expectedRootLabel = await evaluate('document.documentElement.dataset.layout === "p1" ? "我的文件" : "全部文件"');
+    assert.equal(await evaluate('document.querySelector("#crumbs .crumb-root").textContent'), expectedRootLabel, 'root crumb must stay pinned');
     assert.ok(await evaluate('!!document.querySelector("#crumbs .crumb-ellipsis")'), 'ellipsis popover button rendered for 4+ levels');
     await click('#crumbs .crumb-ellipsis');
     await until('!document.getElementById("crumb-menu").hidden', 'crumb popover opened');
@@ -1783,10 +1832,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     for (const [key, filename] of [
       ['macos-x64', 'QuarkDriveLite-1.0.1-macOS-x64.zip'],
+      ['macos-arm64-dmg', 'QuarkDriveLite-1.0.1-macOS-arm64.dmg'],
       ['windows-x64-setup', 'QuarkDriveLite-1.0.1-Windows-x64-Setup.exe'],
+      ['windows-x64-msi', 'QuarkDriveLite-1.0.1-Windows-x64.msi'],
+      ['windows-arm64-setup', 'QuarkDriveLite-1.0.1-Windows-arm64-Setup.exe'],
       ['windows-x64-portable', 'QuarkDriveLite-1.0.1-Windows-x64-Portable.zip'],
       ['linux-x64-deb', 'QuarkDriveLite-1.0.1-Linux-x64.deb'],
-      ['linux-x64-appimage', 'QuarkDriveLite-1.0.1-Linux-x64.AppImage']
+      ['linux-x64-rpm', 'QuarkDriveLite-1.0.1-Linux-x64.rpm'],
+      ['linux-x64-appimage', 'QuarkDriveLite-1.0.1-Linux-x64.AppImage'],
+      ['linux-arm64-appimage', 'QuarkDriveLite-1.0.1-Linux-arm64.AppImage']
     ]) {
       await evaluate(`
         __fixture.hubLatest = Object.assign({}, __fixture.hubLatest, {
@@ -1796,7 +1850,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         });
       `);
       await click('#btn-hub-check');
-      await until('!document.getElementById("btn-hub-update-all").hidden && document.querySelector("[data-banner=\\"hub-update\\"] .btn-primary")?.textContent==="立即更新"', key + ' exposes one-click update');
+      await until('!document.getElementById("btn-hub-update-all").hidden && document.querySelector("[data-banner=\\"hub-update\\"] .btn-primary")?.textContent==="一键更新"', key + ' exposes one-click update');
       const callsBefore = await evaluate('__fixtureCalls.filter(c=>c.method==="hub.installUpdate" && c.params.silent).length');
       await click('[data-banner="hub-update"] .btn-primary');
       await until(`__fixtureCalls.filter(c=>c.method==="hub.installUpdate" && c.params.silent).length === ${callsBefore + 1} && !QKUI.state.hub.downloading`, key + ' installs from the banner');
@@ -2318,12 +2372,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await clears(), before, 'old confirmation must not submit a clear for a new account');
   });
 
-  await t.test('all 23 desktop switches change both the displayed and saved value without reloading', async () => {
+  await t.test('all 29 desktop switches change both the displayed and saved value without reloading', async () => {
     await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'feature fixture ready');
     await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0; window.switchRun = 1');
     const rows = await evaluate('Array.from(document.querySelectorAll(".module-row[data-feature]"), r => [r.dataset.feature,r.querySelector("input").id])');
-    assert.equal(rows.length, 23);
+    assert.equal(rows.length, 29);
     assert.equal(await evaluate('document.getElementById("set-float-ball") === null && document.getElementById("set-float-unarchive") === null'), true);
     for (const [key, id] of rows) {
       for (const on of [true, false]) {
@@ -2376,6 +2430,118 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('!!document.querySelector(".overlay:not(.overlay-out) .dlg")'), true);
     await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     await until('!document.querySelector(".overlay:not(.overlay-out) .dlg")', 'mkdir dialog closed by real Escape');
+  });
+
+  await t.test('modular features (privacySpace, offlineDownload, deepRecycle, devices, series) & 1-click auto-update', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'modular fixture ready');
+    await evaluate('__fixtureCalls.length = 0; __fixture.secretUnlocked = false; QKUI.setView("features")');
+    for (const id of ['set-mediaPlayback', 'set-privacySpace', 'set-offlineDownload', 'set-deepRecycle', 'set-seriesView', 'set-deviceBackup']) {
+      await click('#' + id);
+      await until(`document.getElementById("${id}").checked === true && !document.getElementById("module-count").textContent.includes("保存中")`, 'enable ' + id);
+    }
+    await click('[data-view="files"]');
+    await click('#library-tools');
+    await until('!!document.querySelector(".lib-panel")', 'library panel open');
+
+    // 1) Privacy Space: unlock -> list -> play secret video -> verify preview.open receives secret:true
+    await click('.lib-tabs button[data-key="privacySpace"]');
+    await until('!!document.querySelector(".lib-actions input[type=password]")', 'privacy password prompt');
+    await evaluate(`(() => { const i = document.querySelector(".lib-actions input[type=password]"); i.value = "123456"; })()`);
+    await click('.lib-actions .btn-primary');
+    await until('document.querySelector(".lib-info strong")?.textContent === "private-clip.mp4"', 'privacy video listed');
+    await click('.lib-row .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "preview.open" && c.params.fid === "sec-vid-1" && c.params.secret === true)', 'secret video preview opened');
+    await evaluate('document.querySelector(".viewer .btn-icon, .viewer button[aria-label=关闭], .overlay .btn")?.click()');
+    await evaluate(`document.querySelectorAll(".overlay").forEach(o => o.remove())`);
+
+    // 2) Offline Download: parse magnet -> submit to cloud targetDir
+    await click('#library-tools');
+    await until('!!document.querySelector(".lib-panel")', 'reopen library panel');
+    await click('.lib-tabs button[data-key="offlineDownload"]');
+    await until('!!document.querySelector(".lib-actions input[type=search]")', 'offline input visible');
+    await evaluate(`(() => { const i = document.querySelector(".lib-actions input[type=search]"); i.value = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"; })()`);
+    await click('.lib-actions .btn-primary');
+    await until('document.querySelector(".lib-info strong")?.textContent === "Sample Ubuntu ISO"', 'offline parsed');
+    await click('.lib-panel .lib-actions:last-child .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "offline.submit" && c.params.token === "off-tok-99")', 'offline submitted');
+
+    // 3) Deep Recycle Bin: list -> recover
+    await click('.lib-tabs button[data-key="deepRecycle"]');
+    await until('document.querySelector(".lib-info strong")?.textContent === "lost-report.pdf"', 'deep recycle loaded');
+    await click('.lib-row .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "fs.library" && c.params.action === "deepRecycleRecover" && c.params.recordIds[0] === "dr-1")', 'deep recycle recovered');
+
+    // 4) Devices & Series tabs load cleanly without innerHTML
+    await click('.lib-tabs button[data-key="deviceBackup"]');
+    await until('document.querySelector(".lib-status")?.textContent.includes("1 台设备")', 'devices rendered');
+    await click('.lib-tabs button[data-key="seriesView"]');
+    await until('document.querySelector(".lib-info strong")?.textContent === "科幻合集"', 'series rendered');
+    await click('.lib-panel .dlg-head button');
+    await until('!document.querySelector(".lib-panel")', 'library panel closed');
+
+    // 5) One-click auto-update from top banner stays in Files view and passes managed + silent + cleanupSource
+    await evaluate('__fixtureCalls.length = 0; QKUI.setView("settings")');
+    await click('#set-hub-optin [data-hub-optin="on"]');
+    await until('__fixtureCalls.some(c => c.method === "hub.checkUpdate") && !!document.querySelector("#banners .btn-primary")', 'update banner ready');
+    await click('[data-view="files"]');
+    await click('#banners .btn-primary');
+    await until('__fixtureCalls.some(c => c.method === "hub.installUpdate" && c.params.silent === true && c.params.cleanupSource === true)', '1-click install invoked with cleanupSource');
+    assert.equal(await evaluate('__fixtureCalls.some(c => c.method === "hub.downloadUpdate" && c.params.managed === true)'), true);
+    assert.equal(await evaluate('QKUI.state.view'), 'files');
+  });
+
+  await t.test('P1 default layout, Settings classic fallback, transfer direction filters, and allowHttpTransfer setting', async () => {
+    await evaluate('localStorage.removeItem("qdl.renderer.layout.v1")');
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'p1 fixture ready');
+
+    // 1. Default layout is P1
+    assert.equal(await evaluate('document.documentElement.dataset.layout'), 'p1');
+    assert.equal(await evaluate('document.getElementById("nav-file-label").textContent'), '我的文件');
+    assert.equal(await evaluate('document.getElementById("p1-add").hidden'), false);
+    assert.equal(await evaluate('document.getElementById("p1-tools").hidden'), false);
+    assert.equal(await evaluate('document.getElementById("p1-tdir-filters").hidden'), false);
+
+    // 2. P1 launcher panel opens cleanly
+    await click('#p1-add');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .p1-launch")', 'p1 launch dialog open');
+    assert.ok((await evaluate('document.querySelectorAll(".p1-launch-item").length')) >= 3);
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+    await until('!document.querySelector(".overlay:not(.overlay-out) .p1-launch")', 'p1 launch dialog closed');
+
+    // 3. Transfer direction quick-filter & click-to-expand details in P1
+    await evaluate('__fixture.tasks=[{id:"p1-dl",kind:"download",name:"archive.tar.gz",status:"running",size:104857600,transferred:41943040,speed:8388608,eta:8,subdir:"/downloads/archive.tar.gz"},{id:"p1-ul",kind:"upload",name:"backup.zip",status:"done",size:52428800,transferred:52428800,speed:0,subdir:"/uploads/backup.zip"}];__fixtureEmit("qk:transfer-update",__fixture.tasks);QKUI.setView("transfers")');
+    await until('document.querySelectorAll("#tlist .trow").length === 2', 'both tasks visible');
+    await click('#p1-tdir-filters [data-tdir="download"]');
+    await until('document.querySelectorAll("#tlist .trow").length === 1 && document.querySelector("#tlist .tname").textContent === "archive.tar.gz"', 'download filter active');
+    await click('#tlist .trow .tinfo');
+    assert.equal(await evaluate('document.querySelector("#tlist .trow").classList.contains("trow-expanded")'), true);
+    await click('#p1-tdir-filters [data-tdir="upload"]');
+    await until('document.querySelectorAll("#tlist .trow").length === 1 && document.querySelector("#tlist .tname").textContent === "backup.zip"', 'upload filter active');
+    await click('#p1-tdir-filters [data-tdir="all"]');
+    await until('document.querySelectorAll("#tlist .trow").length === 2', 'all filter restored');
+
+    // 4. Switch to Classic UI in Settings & preserve state, then switch back to P1
+    await evaluate('QKUI.setView("settings")');
+    await click('#set-layout-style [data-layout-style="classic"]');
+    assert.equal(await evaluate('document.documentElement.dataset.layout'), 'classic');
+    assert.equal(await evaluate('localStorage.getItem("qdl.renderer.layout.v1")'), 'classic');
+    assert.equal(await evaluate('document.getElementById("nav-file-label").textContent'), '全部文件');
+    assert.equal(await evaluate('document.getElementById("p1-add").hidden'), true);
+    assert.equal(await evaluate('document.getElementById("p1-tdir-filters").hidden'), true);
+    assert.equal(await evaluate('document.getElementById("settings-layout-toggle").textContent'), '切回新版 P1');
+    await click('#settings-layout-toggle');
+    assert.equal(await evaluate('document.documentElement.dataset.layout'), 'p1');
+    assert.equal(await evaluate('localStorage.getItem("qdl.renderer.layout.v1")'), 'p1');
+    assert.equal(await evaluate('document.getElementById("p1-add").hidden'), false);
+
+    // 5. allowHttpTransfer setting toggle persists via settings.set
+    await evaluate('__fixtureCalls.length = 0');
+    await click('#set-allow-http [data-allow-http="on"]');
+    await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params.allowHttpTransfer === true)', 'allowHttpTransfer enabled');
+    await click('#set-allow-http [data-allow-http="off"]');
+    await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params.allowHttpTransfer === false)', 'allowHttpTransfer disabled');
   });
 
 });

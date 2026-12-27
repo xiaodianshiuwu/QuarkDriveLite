@@ -42,7 +42,7 @@
   var platform = /Mac/i.test(global.navigator.platform) ? 'darwin' :
     (/Win/i.test(global.navigator.platform) ? 'win32' : 'linux');
   var api = {
-    preview: { open: method("preview.open"), close: method("preview.close") }, auth: {}, coupon: {}, fs: {}, archive: {}, recycle: {}, share: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
+    preview: { open: method("preview.open"), close: method("preview.close") }, auth: {}, coupon: {}, fs: {}, archive: {}, recycle: {}, share: {}, secret: {}, offline: {}, clipboard: {}, transfer: {}, dialog: {}, settings: {},
     agent: {}, chat: {}, hub: {},
     platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
@@ -77,6 +77,8 @@
   api.archive.queryTask = method('archive.queryTask', 'taskId');
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
   ['parse', 'token', 'detail', 'save'].forEach(function (name) { api.share[name] = method('share.' + name); });
+  ['status', 'login', 'lock', 'list', 'move'].forEach(function (name) { api.secret[name] = method('secret.' + name); });
+  ['targetDir', 'parse', 'submit', 'tasks'].forEach(function (name) { api.offline[name] = method('offline.' + name); });
   api.clipboard.readText = method('clipboard.readText');
   api.clipboard.writeText = method('clipboard.writeText', 'text');
   ['list', 'sync', 'activity', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });

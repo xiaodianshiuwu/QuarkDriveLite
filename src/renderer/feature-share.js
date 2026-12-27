@@ -375,7 +375,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
         while (crumbsEl.firstChild) crumbsEl.removeChild(crumbsEl.firstChild);
         session.crumbs.forEach(function (c, i) {
           if (i > 0) crumbsEl.appendChild(h('span', 'crumb-sep', '/'));
-          var btn = h('button', 'crumb' + (i === session.crumbs.length - 1 ? ' active' : ''), c.name);
+          var btn = h('button', 'crumb-item' + (i === session.crumbs.length - 1 ? ' is-current' : ''), c.name);
           btn.type = 'button';
           btn.addEventListener('click', function () {
             if (i === session.crumbs.length - 1) return;
@@ -428,7 +428,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
           row.appendChild(cbLabel);
 
           var main = h('div', 'share-row-main');
-          main.appendChild(icon(iconFor(it), 'file-ic ' + (it.dir ? 'ic-folder' : 'ic-file')));
+          main.appendChild(icon(iconFor(it), 'fileicon ' + (it.dir ? 'cat-dir' : 'cat-other')));
           var nameBtn = h('button', 'share-row-name' + (it.dir ? ' is-dir' : ''), it.name || '未命名');
           nameBtn.type = 'button';
           nameBtn.addEventListener('click', function () {

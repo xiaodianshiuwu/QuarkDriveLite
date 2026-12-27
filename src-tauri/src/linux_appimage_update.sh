@@ -16,9 +16,17 @@ keep_stage=0
 trap 'if [ "$keep_stage" = 0 ]; then /bin/rm -rf -- "$stage"; fi' EXIT
 
 # The inherited runtime variables refer to the previous AppImage mount or compat loader.
+if [ -n "${QDL_ORIG_XDG_DATA_DIRS+x}" ]; then
+  if [ -n "$QDL_ORIG_XDG_DATA_DIRS" ]; then
+    export XDG_DATA_DIRS="$QDL_ORIG_XDG_DATA_DIRS"
+  else
+    unset XDG_DATA_DIRS
+  fi
+fi
 unset APPIMAGE APPDIR ARGV0 OWD LD_LIBRARY_PATH GIO_EXTRA_MODULES GIO_MODULE_DIR \
   GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_THEME GTK_IM_MODULE_FILE QDL_REPLACEMENT_STAGE \
   WEBKIT_EXEC_PATH GSETTINGS_SCHEMA_DIR GDK_PIXBUF_MODULE_FILE QDL_COMPAT_LOADER \
+  QDL_ORIG_XDG_DATA_DIRS GDK_BACKEND \
   WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DISABLE_COMPOSITING_MODE \
   WEBKIT_SKIA_ENABLE_CPU_RENDERING GDK_GL __EGL_VENDOR_LIBRARY_FILENAMES \
   LIBGL_DRIVERS_PATH LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER GCONV_PATH
@@ -29,7 +37,7 @@ start_previous() {
   exit 1
 }
 
-for _ in $(/usr/bin/seq 1 120); do
+for _ in $(/usr/bin/seq 1 160); do
   kill -0 "$pid" 2>/dev/null || break
   /bin/sleep 0.25
 done
@@ -54,8 +62,13 @@ if /bin/mv -T -- "$next" "$target"; then
       *)
         group=$(/bin/ps -o pgid= -p "$ready" 2>/dev/null | /usr/bin/tr -d ' ')
         if [ "$group" = "$launched" ]; then
-          /bin/sleep 2
-          if kill -0 "$ready" 2>/dev/null; then exit 0; fi
+          /bin/sleep 1
+          if kill -0 "$ready" 2>/dev/null; then
+            if [ -n "${QDL_UPDATE_CLEANUP_SOURCE:-}" ] && [ -f "$QDL_UPDATE_CLEANUP_SOURCE" ] && [ ! -L "$QDL_UPDATE_CLEANUP_SOURCE" ]; then
+              /bin/rm -f -- "$QDL_UPDATE_CLEANUP_SOURCE" 2>/dev/null || true
+            fi
+            exit 0
+          fi
           break
         fi
         ;;
@@ -68,6 +81,13 @@ if /bin/mv -T -- "$next" "$target"; then
     /bin/kill -0 -- "-$launched" 2>/dev/null || break
     /bin/sleep 0.25
   done
+  if /bin/kill -0 -- "-$launched" 2>/dev/null; then
+    /bin/kill -KILL -- "-$launched" 2>/dev/null || true
+    for _ in $(/usr/bin/seq 1 20); do
+      /bin/kill -0 -- "-$launched" 2>/dev/null || break
+      /bin/sleep 0.25
+    done
+  fi
   if /bin/kill -0 -- "-$launched" 2>/dev/null ||
      ! /bin/mv -T -- "$target" "$stage/failed.AppImage"; then
     keep_stage=1

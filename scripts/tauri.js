@@ -78,8 +78,8 @@ child.on('exit', (code, signal) => {
       const segments = spawnSync('otool', ['-l', binaryPath], { encoding: 'utf8' });
       const exports = spawnSync('nm', ['-gU', binaryPath], { encoding: 'utf8' });
       if (segments.status !== 0 || exports.status !== 0 || /segname\s+__DWARF/.test(segments.stdout)
-          || /nlocalsym\s+[1-9]/.test(segments.stdout) || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
-        throw new Error('macOS release retains debug sections, local symbols, or private exports.');
+          || /nlocalsym\s+[1-9]/.test(segments.stdout) || /engine_private/.test(exports.stdout)) {
+        throw new Error('macOS release retains debug sections, local symbols, or stale private exports.');
       }
     } else if (targetPlatform === 'linux') {
       const sections = spawnSync('readelf', ['-SW', binaryPath], { encoding: 'utf8' });
@@ -98,8 +98,8 @@ child.on('exit', (code, signal) => {
       }
       if (sections.stdout.includes('.dynsym')) {
         const exports = spawnSync('readelf', ['--dyn-syms', '--wide', binaryPath], { encoding: 'utf8' });
-        if (exports.status !== 0 || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
-          throw new Error('Linux release retains private exports.');
+        if (exports.status !== 0 || /engine_private/.test(exports.stdout)) {
+          throw new Error('Linux release retains stale private exports.');
         }
       }
     } else if (targetPlatform === 'win32') {

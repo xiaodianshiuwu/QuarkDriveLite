@@ -77,7 +77,8 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
     if (signal.aborted) return;
     if (current) current.close();
     openOverlay(ui => {
-      const deps = key === 'mediaPlayback' ? ['resumePlayback', 'continuousPlay', 'externalSubtitles'] : key === 'imagePreview' ? ['imageGallery'] : [];
+      const deps = (key === 'mediaPlayback' ? ['resumePlayback', 'continuousPlay', 'externalSubtitles'] : key === 'imagePreview' ? ['imageGallery'] : [])
+        .concat(item.secret ? ['privacySpace'] : []);
       current = { key, close: ui.close, deps: deps.filter(k => state.settings[k]) };
       let serial = 0, ticket, cancelLoad, player, media, zoom = 1, retryBudget = 1, rate = 1, resumeAt = 0, currentQuality = '';
       const pane = ui.panel;
@@ -139,6 +140,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         lastSaved = seconds;
         API.fs.library({ action: 'saveProgress', fid, version, seconds, scope }).catch(() => { lastSaved = -1; });
       }
+      let progressFid = '';
       function switchItem(other) {
         remember(false, resumeAt);
         item = other;
@@ -147,6 +149,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         title.textContent = item.name;
         title.title = item.name;
         pane.setAttribute('aria-label', item.name);
+        progressFid = '';
         lastSaved = -1;
         subtitles = null;
         offset = 0;
@@ -384,16 +387,20 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           if (media && media.currentTime) resumeAt = media.currentTime;
           remember(false, resumeAt);
           serial++;
+          const postFailToken = serial;
           status.textContent = message || '无法播放此格式，可重试或下载原文件。';
           retry.hidden = false;
           clear();
           stage.replaceChildren(h('span', 'viewer-wait', '暂时无法预览'));
+          if (key === 'imagePreview' || key === 'mediaPlayback') {
+            navigation(() => alive && serial === postFailToken, key === 'imagePreview');
+          }
         }
         try {
           // Start loading the bundled decoder while the first video manifest is requested.
           const decoder = key === 'mediaPlayback' && !/\.(?:mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name)
             ? hlsLibrary().catch(() => null) : null;
-          const res = await API.preview.open({ fid: String(item.fid), name: item.name, size: item.size, quality });
+          const res = await API.preview.open({ fid: String(item.fid), name: item.name, size: item.size, quality, secret: !!item.secret });
           if (!valid()) { release(res.ticket); return; }
           ticket = res.ticket;
           retry.hidden = true;
@@ -480,15 +487,19 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             button(tools, '+', () => scale(zoom + 0.25));
             return;
           }
-          if (state.settings.resumePlayback && !scope) {
+          if (state.settings.resumePlayback && progressFid !== fid) {
             try {
               const rec = await API.fs.library({ action: 'progress', fid, version });
               if (!valid()) return;
               scope = rec.scope;
+              progressFid = fid;
               if (rec.value && Number.isFinite(Number(rec.value.seconds))) {
                 const savedSec = Math.floor(Number(rec.value.seconds));
                 lastSaved = savedSec;
-                if (!pos && savedSec > 0) pos = savedSec;
+                if (!pos && savedSec > 0) {
+                  pos = savedSec;
+                  resumeAt = savedSec;
+                }
               }
             } catch (_) { if (!valid()) return; }
           }

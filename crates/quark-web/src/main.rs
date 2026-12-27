@@ -1,8 +1,10 @@
-use futures_util::TryStreamExt;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
+mod cli;
+mod io_routes;
+
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::header::HeaderValue;
 use hyper::{
-    body::{Bytes, Frame, Incoming},
+    body::{Bytes, Incoming},
     header,
     server::conn::http1,
     service::service_fn,
@@ -21,125 +23,45 @@ use std::{
     convert::Infallible,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX: &str = include_str!("../../../src/renderer/index.html");
 const COOKIE: &str = "qdl_web";
 type Body = UnsyncBoxBody<Bytes, io::Error>;
-type Reply = Response<Body>;
-type HostResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Reply = Response<Body>;
+pub(crate) type HostResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-struct State {
-    core: Core,
-    transfers: TransferManager,
+pub(crate) struct State {
+    pub(crate) core: Core,
+    pub(crate) transfers: TransferManager,
     hub: HubClient,
     agent: Arc<AgentModule>,
     features: Arc<FeatureSettings>,
     key: String,
     session: String,
-    uploads: PathBuf,
+    pub(crate) uploads: PathBuf,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
-    account: tokio::sync::RwLock<()>,
+    pub(crate) account: tokio::sync::RwLock<()>,
+    shutting_down: AtomicBool,
     _lock: std::fs::File,
 }
 
-fn private_options() -> std::fs::OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
+fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-#[cfg(unix)]
-fn enforce_dir_0700(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn enforce_dir_0700(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-fn ensure_private_dir_all(base: &Path, parts: &[String]) -> quark_core::Result<PathBuf> {
-    let mut cur = base.to_path_buf();
-    for seg in parts {
-        cur.push(seg);
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(Error::new("FORBIDDEN", "上传目录包含无效路径或符号链接"));
-            }
-            enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
-        } else {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
-            enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
-        }
-    }
-    Ok(cur)
-}
-
-fn read_or_create_key(path: &Path) -> HostResult<String> {
-    use std::io::{Read, Write};
-    match private_options().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            let key = new_secret()?;
-            writeln!(file, "{key}")?;
-            Ok(key)
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let mut open = std::fs::OpenOptions::new();
-            open.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = open.open(path)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err("访问密钥文件必须是普通文件".into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o077 != 0 {
-                    return Err("请将 Web 密钥文件权限设为 0600".into());
-                }
-            }
-            let mut raw = String::new();
-            file.read_to_string(&mut raw)?;
-            let key = raw.trim().to_owned();
-            if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err("访问密钥文件格式无效".into());
-            }
-            Ok(key)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn new_secret() -> HostResult<String> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    Ok(hex::encode(bytes))
-}
+use cli::{parse_web_cli, print_web_help, print_web_startup_banner, web_abi_label, StartupBannerInfo};
+use io_routes::{
+    cleanup_orphan_web_uploads_sync, download, enforce_dir_0700, ensure_private_dir_all,
+    new_secret, private_options, read_or_create_key, upload, upload_mkdir,
+};
 
 fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
     transfers
@@ -160,82 +82,43 @@ fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
         .collect()
 }
 
-fn dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok();
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let child_time = if meta.is_dir() {
-            dir_newest_mtime(&entry.path())
-        } else {
-            meta.modified().ok()
-        };
-        if let Some(t) = child_time {
-            newest = Some(match newest {
-                Some(cur) if cur >= t => cur,
-                _ => t,
-            });
-        }
-    }
-    newest
-}
-
-fn cleanup_orphan_web_uploads_sync(
-    uploads: &Path,
-    referenced: &std::collections::HashSet<PathBuf>,
-    min_age: Duration,
-) {
-    let Ok(entries) = std::fs::read_dir(uploads) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let batch_dir = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&batch_dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if uuid::Uuid::parse_str(&name).is_err() {
-            continue;
-        }
-        if referenced.iter().any(|p| p.starts_with(&batch_dir)) {
-            continue;
-        }
-        if !min_age.is_zero() {
-            if let Some(newest) = dir_newest_mtime(&batch_dir) {
-                if newest.elapsed().unwrap_or_default() < min_age {
-                    continue;
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&batch_dir);
-    }
-}
-
 #[tokio::main]
 async fn main() -> HostResult<()> {
+    let cli = parse_web_cli()?;
+    if cli.show_help {
+        print_web_help();
+        return Ok(());
+    }
+    if cli.show_version {
+        println!(
+            "quark-web v{VERSION} ({}/{} · {})",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            web_abi_label()
+        );
+        return Ok(());
+    }
     let begun = std::time::Instant::now();
-    let profile = std::env::var_os("QK_PROFILE_DIR")
-        .map(PathBuf::from)
+    let profile = cli
+        .profile_override
+        .clone()
+        .or_else(|| non_empty_env_os("QK_PROFILE_DIR").map(PathBuf::from))
         .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME").map(|p| PathBuf::from(p).join("quark-drive-lite-web"))
+            non_empty_env_os("XDG_DATA_HOME").map(|p| PathBuf::from(p).join("quark-drive-lite-web"))
         })
         .or_else(|| {
-            std::env::var_os("HOME")
+            non_empty_env_os("HOME")
                 .map(|p| PathBuf::from(p).join(".local/share/quark-drive-lite-web"))
         })
         .filter(|path| path.is_absolute())
-        .ok_or("请通过 QK_PROFILE_DIR 指定绝对资料目录")?;
-    let port = std::env::var("QDL_WEB_PORT").map_or(Ok(8787), |value| value.parse::<u16>())?;
+        .ok_or("请通过 --profile 或 QK_PROFILE_DIR 指定绝对资料目录")?;
+    let port = match cli.port_override {
+        Some(p) => p,
+        None => match std::env::var("QDL_WEB_PORT") {
+            Ok(value) if !value.trim().is_empty() => value.trim().parse::<u16>()?,
+            _ => 8787,
+        },
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -282,6 +165,20 @@ async fn main() -> HostResult<()> {
     let key_path = profile.join("web-access.key");
     let key = read_or_create_key(&key_path)?;
     let core = Core::open(&profile)?;
+    // On headless Linux servers/containers without ~/Downloads, settings.downloadDir may
+    // start empty and cause `transfer.download` to fail with INVALID_ARG; seed a private
+    // `<profile>/downloads` folder automatically so first-run downloads work out of the box.
+    let current_dl = core
+        .settings()
+        .get("downloadDir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if current_dl.is_empty() || !Path::new(&current_dl).is_absolute() {
+        let fallback_dl = ensure_private_dir_all(&profile, &[String::from("downloads")])?;
+        let _ = core.set_settings(json!({ "downloadDir": fallback_dl }));
+    }
     let transfers = TransferManager::open(core.clone())?;
     let hub = HubClient::new_for_surface(
         core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
@@ -332,6 +229,7 @@ async fn main() -> HostResult<()> {
         uploads,
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
+        shutting_down: AtomicBool::new(false),
         _lock: lock,
     });
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
@@ -340,8 +238,23 @@ async fn main() -> HostResult<()> {
     state.hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
         "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms),
         Some(json!({"surface":"web","nativeInitMs":init_ms})));
-    println!("Quark Drive Lite Web http://{addr}/");
-    println!("访问密钥文件 {}", key_path.display());
+    let download_dir = state
+        .core
+        .settings()
+        .get("downloadDir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(未配置)")
+        .to_string();
+    print_web_startup_banner(&StartupBannerInfo {
+        addr,
+        key_path: &key_path,
+        profile: &profile,
+        download_dir: &download_dir,
+        engine_kind: state.transfers.engine_kind(),
+        init_ms,
+        key: &state.key,
+        cli: &cli,
+    });
     let stop = async {
         #[cfg(unix)]
         {
@@ -356,8 +269,19 @@ async fn main() -> HostResult<()> {
     };
     tokio::pin!(stop);
     loop {
-        let (stream, _) =
-            tokio::select! { _ = &mut stop => break, result = socket.accept() => result? };
+        let stream = tokio::select! {
+            _ = &mut stop => break,
+            result = socket.accept() => match result {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    if !cli.quiet {
+                        eprintln!("[quark-web] 接受连接暂时失败，将自动重试: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+        };
         let state = state.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
@@ -371,6 +295,13 @@ async fn main() -> HostResult<()> {
                 .await;
         });
     }
+    state.shutting_down.store(true, Ordering::Release);
+    drop(socket);
+    if !cli.quiet {
+        eprintln!("[quark-web] 收到退出信号，正在暂停传输并保存断点状态...");
+    }
+    let _shutdown_guard =
+        tokio::time::timeout(Duration::from_secs(3), state.account.write()).await.ok();
     let _ = tokio::time::timeout(Duration::from_secs(8), state.transfers.pause_all()).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), state.transfers.flush_pending()).await;
     if state.hub.is_opted_in() && state.hub.has_pending_telemetry() {
@@ -380,11 +311,17 @@ async fn main() -> HostResult<()> {
         )
         .await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async { state.features.shutdown().await; state.agent.stop().await; }).await;
+    let _ = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), state.features.shutdown()),
+        tokio::time::timeout(Duration::from_secs(2), state.agent.stop()),
+    );
+    if !cli.quiet {
+        eprintln!("[quark-web] 已安全退出。");
+    }
     Ok(())
 }
 
-fn response(status: StatusCode, content_type: &'static str, body: Body) -> Reply {
+pub(crate) fn response(status: StatusCode, content_type: &'static str, body: Body) -> Reply {
     Response::builder().status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
@@ -399,7 +336,7 @@ fn response(status: StatusCode, content_type: &'static str, body: Body) -> Reply
         })
 }
 
-fn bytes(body: impl Into<Bytes>) -> Body {
+pub(crate) fn bytes(body: impl Into<Bytes>) -> Body {
     Full::new(body.into())
         .map_err(|e| match e {})
         .boxed_unsync()
@@ -413,7 +350,7 @@ fn reply(status: StatusCode, body: Value) -> Reply {
     )
 }
 
-fn failure(status: StatusCode, code: &str, message: &str) -> Reply {
+pub(crate) fn failure(status: StatusCode, code: &str, message: &str) -> Reply {
     reply(
         status,
         json!({ "error": { "code": code, "message": message } }),
@@ -458,6 +395,13 @@ fn authorized(request: &Request<Incoming>, session: &str) -> bool {
 }
 
 async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SHUTTING_DOWN",
+            "服务正在安全退出",
+        );
+    }
     let Some(origin) = allowed_host(&request) else {
         return failure(
             StatusCode::FORBIDDEN,
@@ -500,6 +444,34 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "/virtual-list.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../../../src/renderer/virtual-list.js"),
+            )),
+            "/app-utils.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-utils.js"),
+            )),
+            "/app-dialogs.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-dialogs.js"),
+            )),
+            "/app-inspector.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-inspector.js"),
+            )),
+            "/app-recycle.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-recycle.js"),
+            )),
+            "/app-file-ops.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-file-ops.js"),
+            )),
+            "/app-transfers.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-transfers.js"),
+            )),
+            "/app-hub.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/app-hub.js"),
             )),
             "/feature-ai.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-ai.js"))),
             "/feature-archive.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-archive.js"))),
@@ -686,10 +658,10 @@ impl State {
             })),
             "app.profileInfo" => {
                 let active = self.core.profile_dir();
-                let default_dir = std::env::var_os("XDG_DATA_HOME")
+                let default_dir = non_empty_env_os("XDG_DATA_HOME")
                     .map(|p| PathBuf::from(p).join("quark-drive-lite-web"))
                     .or_else(|| {
-                        std::env::var_os("HOME")
+                        non_empty_env_os("HOME")
                             .map(|p| PathBuf::from(p).join(".local/share/quark-drive-lite-web"))
                     })
                     .unwrap_or_else(|| active.clone());
@@ -703,18 +675,35 @@ impl State {
                 }))
             }
             "auth.qrPoll" => {
-                let before = self.core.session_generation();
-                let result = self.core.call(method, params).await?;
-                if result["state"].as_str() == Some("ok") {
-                    let _guard = self.account.write().await;
-                    // Logout or another login can finish while this poll waits.
-                    self.core.ensure_session(before.wrapping_add(1))?;
-                    let _ = self.transfers.pause_all().await;
-                    self.agent.reset_for_account_change().await;
-                    self.clear_chat_events();
-                    self.transfers.notify_change();
+                match self.core.qr_poll_verified(&params).await? {
+                    quark_core::QrPollOutcome::State(state) => Ok(state),
+                    quark_core::QrPollOutcome::Ready(verified) => {
+                        let _guard = self.account.write().await;
+                        let generation = self.core.session_generation();
+                        let paused_ids = self.transfers.pause_all_returning_ids().await?;
+                        let committed = match self.core.commit_qr_login(verified) {
+                            Ok(val) => val,
+                            Err(e) => {
+                                if self.core.ensure_session(generation).is_ok() {
+                                    let _ = self.transfers.resume_ids(&paused_ids).await;
+                                }
+                                self.transfers.notify_change();
+                                return Err(e);
+                            }
+                        };
+                        if committed["state"].as_str() != Some("ok") {
+                            if self.core.ensure_session(generation).is_ok() {
+                                let _ = self.transfers.resume_ids(&paused_ids).await;
+                            }
+                            self.transfers.notify_change();
+                            return Ok(committed);
+                        }
+                        self.agent.reset_for_account_change().await;
+                        self.clear_chat_events();
+                        self.transfers.notify_change();
+                        Ok(committed)
+                    }
                 }
-                Ok(result)
             }
             "auth.login" | "auth.logout" => {
                 if method == "auth.logout" {
@@ -731,10 +720,25 @@ impl State {
                     serde_json::from_str(raw)
                         .map_err(|_| Error::new("INVALID_ARG", "无法读取 Cookie JSON 数组"))?
                 } else {
-                    Value::Array(raw.split(';').filter_map(|pair| {
-                        let (name, value) = pair.trim().split_once('=')?;
-                        Some(json!({"name": name, "value": value, "domain":"drive-pc.quark.cn", "path":"/", "secure":true}))
-                    }).collect())
+                    Value::Array(
+                        raw.split(';')
+                            .filter_map(|pair| {
+                                let (name, value) = pair.trim().split_once('=')?;
+                                let name = name.trim();
+                                let value = value.trim();
+                                if name.is_empty() {
+                                    return None;
+                                }
+                                Some(json!({
+                                    "name": name,
+                                    "value": value,
+                                    "domain": "quark.cn",
+                                    "path": "/",
+                                    "secure": true
+                                }))
+                            })
+                            .collect(),
+                    )
                 };
                 // Verify before pausing the queue. A rejected manual login must
                 // not interrupt uploads or block other tabs during network I/O.
@@ -763,6 +767,7 @@ impl State {
             }
             "transfer.upload"
             | "transfer.download"
+            | "transfer.saveShare"
             | "transfer.resume"
             | "transfer.retry"
             | "transfer.resumeAll"
@@ -898,7 +903,9 @@ impl State {
             ) || method.starts_with("fs.")
                 || method.starts_with("archive.")
                 || method.starts_with("recycle.")
-                || method.starts_with("share.") =>
+                || method.starts_with("share.")
+                || method.starts_with("secret.")
+                || method.starts_with("offline.") =>
             {
                 let _guard = self.account.read().await;
                 let res = self.core.call(method, params).await?;
@@ -911,207 +918,6 @@ impl State {
             _ => Err(Error::new("UNAVAILABLE", "这个操作需要桌面客户端")),
         }
     }
-}
-
-fn valid_upload_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && !segment
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
-}
-
-async fn upload(
-    state: &State,
-    request: Request<Incoming>,
-) -> quark_core::Result<(PathBuf, Option<PathBuf>)> {
-    let error = |e: io::Error| Error::new("LOCAL_IO", e.to_string());
-    let batch_id = match request.headers().get("x-qdl-batch") {
-        Some(raw) => {
-            let text = raw
-                .to_str()
-                .ok()
-                .map(str::trim)
-                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
-                .ok_or_else(|| Error::new("INVALID_ARG", "上传批次标识无效"))?;
-            text.to_owned()
-        }
-        None => uuid::Uuid::new_v4().to_string(),
-    };
-    let rel_segments: Option<Vec<String>> = match request.headers().get("x-qdl-relpath") {
-        Some(raw) => {
-            let decoded = raw
-                .to_str()
-                .ok()
-                .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
-                .ok_or_else(|| Error::new("INVALID_ARG", "相对路径无效"))?;
-            if decoded.contains('\\') || decoded.starts_with('/') || decoded.ends_with('/') {
-                return Err(Error::new("INVALID_ARG", "相对路径无效"));
-            }
-            let parts: Vec<String> = decoded.split('/').map(|s| s.to_owned()).collect();
-            if parts.len() < 2
-                || parts.len() > 64
-                || parts.iter().any(|part| !valid_upload_segment(part))
-            {
-                return Err(Error::new("INVALID_ARG", "相对路径无效"));
-            }
-            Some(parts)
-        }
-        None => None,
-    };
-    let fallback_name = request
-        .headers()
-        .get("x-qdl-filename")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
-        .map(|v| v.into_owned())
-        .filter(|v| valid_upload_segment(v));
-    if rel_segments.is_none() && fallback_name.is_none() {
-        return Err(Error::new("INVALID_ARG", "文件名无效"));
-    }
-    if state.core.account_key().is_none() {
-        return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
-    }
-    let dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
-    let (path, root_dir) = if let Some(parts) = rel_segments {
-        let root_dir = dir.join(&parts[0]);
-        let target = ensure_private_dir_all(&dir, &parts[..parts.len() - 1])?;
-        (target.join(&parts[parts.len() - 1]), Some(root_dir))
-    } else {
-        (
-            dir.join(fallback_name.as_deref().expect("checked above")),
-            None,
-        )
-    };
-    let result = async {
-        let output = private_options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(error)?;
-        let mut output = tokio::fs::File::from_std(output);
-        let mut upload = request.into_body();
-        while let Some(frame) = upload.frame().await {
-            let frame = frame.map_err(|_| Error::new("NETWORK", "浏览器上传已中断"))?;
-            if let Ok(data) = frame.into_data() {
-                output.write_all(&data).await.map_err(error)?;
-            }
-        }
-        output.flush().await.map_err(error)
-    }
-    .await;
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&path).await;
-        let mut cur = path.parent();
-        while let Some(parent) = cur {
-            if !parent.starts_with(&dir) || tokio::fs::remove_dir(parent).await.is_err() {
-                break;
-            }
-            if parent == dir {
-                break;
-            }
-            cur = parent.parent();
-        }
-        return Err(e);
-    }
-    Ok((path, root_dir))
-}
-
-async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::Result<(PathBuf, PathBuf)> {
-    let batch_id = match request.headers().get("x-qdl-batch") {
-        Some(raw) => raw
-            .to_str()
-            .ok()
-            .map(str::trim)
-            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
-            .ok_or_else(|| Error::new("INVALID_ARG", "上传批次标识无效"))?
-            .to_owned(),
-        None => return Err(Error::new("INVALID_ARG", "缺少上传批次标识")),
-    };
-    let rel = request
-        .headers()
-        .get("x-qdl-relpath")
-        .and_then(|raw| raw.to_str().ok())
-        .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
-        .ok_or_else(|| Error::new("INVALID_ARG", "目录相对路径无效"))?;
-    let trimmed = rel.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.starts_with('/') {
-        return Err(Error::new("INVALID_ARG", "目录相对路径无效"));
-    }
-    let parts: Vec<String> = trimmed.split('/').map(|s| s.to_owned()).collect();
-    if parts.is_empty() || parts.len() > 64 || parts.iter().any(|p| !valid_upload_segment(p)) {
-        return Err(Error::new("INVALID_ARG", "目录相对路径无效"));
-    }
-    if state.core.account_key().is_none() {
-        return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
-    }
-    let batch_dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
-    let root_dir = batch_dir.join(&parts[0]);
-    let target = ensure_private_dir_all(&batch_dir, &parts)?;
-    Ok((target, root_dir))
-}
-
-async fn download(state: &State, query: &str, head_only: bool) -> Reply {
-    let not_found = || failure(StatusCode::NOT_FOUND, "NOT_FOUND", "下载文件不可用");
-    let Some(id) = query
-        .strip_prefix("task=")
-        .filter(|v| uuid::Uuid::parse_str(v).is_ok())
-    else {
-        return not_found();
-    };
-    let path = match state.transfers.completed_download_path(id) {
-        Ok(p) => p,
-        Err(_) => {
-            if let Ok(task) = state.transfers.task_status(id) {
-                if task["kind"] == "download" && task["status"] == "done" && task["accountMatch"] == false {
-                    return failure(
-                        StatusCode::FORBIDDEN,
-                        "ACCOUNT_MISMATCH",
-                        "该文件属于之前的登录会话，无法在当前会话导出",
-                    );
-                }
-            }
-            return not_found();
-        }
-    };
-    let mut open = tokio::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(unix)]
-    open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(file) = open.open(&path).await else {
-        return not_found();
-    };
-    let Ok(meta) = file.metadata().await else {
-        return not_found();
-    };
-    if !meta.is_file() {
-        return not_found();
-    }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("download");
-    let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
-    let body = if head_only {
-        drop(file);
-        bytes(Vec::new())
-    } else {
-        StreamBody::new(ReaderStream::new(file).map_ok(Frame::data)).boxed_unsync()
-    };
-    let mut response = response(StatusCode::OK, "application/octet-stream", body);
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, meta.len().into());
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        // A crafted file name can make the header value invalid; fall back to a plain
-        // ASCII attachment disposition instead of panicking the response path.
-        format!("attachment; filename*=UTF-8''{name}")
-            .parse()
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
-    response
 }
 
 #[cfg(test)]
@@ -1154,8 +960,20 @@ mod tests {
             uploads: dir.join("uploads"),
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
+            shutting_down: AtomicBool::new(false),
             _lock: lock,
         })
+    }
+
+    #[tokio::test]
+    async fn web_rpc_routes_transfer_save_share() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let err = state
+            .call("transfer.saveShare", json!({ "id": "missing" }))
+            .await
+            .unwrap_err();
+        assert_ne!(err.code, "UNAVAILABLE");
     }
 
     #[tokio::test]

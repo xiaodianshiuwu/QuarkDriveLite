@@ -3,7 +3,10 @@ $stage = $env:QDL_UPDATE_STAGE
 $installer = $env:QDL_UPDATE_SETUP
 $app = $env:QDL_UPDATE_APP
 $previousPid = [int]$env:QDL_UPDATE_PARENT
-$portable = $env:QDL_UPDATE_KIND -eq 'portable'
+$kind = $env:QDL_UPDATE_KIND
+$portable = $kind -eq 'portable'
+$isMsi = $kind -eq 'msi'
+$cleanupSource = $env:QDL_UPDATE_CLEANUP_SOURCE
 if ((Split-Path $installer) -ne $stage -or (Split-Path $stage -Leaf) -notlike 'qdl-update-*') {
     exit 1
 }
@@ -14,12 +17,48 @@ $replaced = $false
 $keepStage = $false
 $closed = $false
 $started = $null
+
+function Test-DirWritable([string]$dirPath) {
+    try {
+        $probe = Join-Path $dirPath (".qdl-write-probe-" + [Guid]::NewGuid().ToString("N"))
+        [IO.File]::WriteAllText($probe, "ok")
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Move-WithRetry([string]$src, [string]$dst) {
+    for ($i = 0; $i -lt 16; $i++) {
+        try {
+            Move-Item -LiteralPath $src -Destination $dst -Force
+            return $true
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    return $false
+}
+
+function Resolve-LaunchExe([string]$preferred, [string]$dirPath) {
+    if (Test-Path -LiteralPath $preferred -PathType Leaf) { return $preferred }
+    foreach ($candidate in @('QuarkDriveLite.exe', 'quark-drive-lite-tauri.exe', 'quark-mini.exe')) {
+        $p = Join-Path $dirPath $candidate
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return $preferred
+}
+
 try {
     $previous = Get-Process -Id $previousPid -ErrorAction SilentlyContinue
-    if ($previous -and !$previous.WaitForExit(30000)) {
+    if ($previous -and !$previous.WaitForExit(40000)) {
         throw 'The previous application has not closed.'
     }
+    Start-Sleep -Milliseconds 400
     $closed = $true
+    $installDirectory = Split-Path $app
+
     if ($portable) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($installer)
@@ -35,18 +74,36 @@ try {
         } finally {
             $archive.Dispose()
         }
-        Move-Item -LiteralPath $app -Destination $backup
-        Move-Item -LiteralPath $next -Destination $app
+        if (-not (Move-WithRetry $app $backup)) { throw 'Could not back up previous executable.' }
+        if (-not (Move-WithRetry $next $app)) { throw 'Could not place new executable.' }
         $replaced = $true
+    } elseif ($isMsi) {
+        $msiArgs = "/i `"$installer`" /qn /norestart"
+        $needsElevation = -not (Test-DirWritable $installDirectory)
+        if ($needsElevation) {
+            $setup = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Verb RunAs -Wait -PassThru
+        } else {
+            $setup = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -WindowStyle Hidden -Wait -PassThru
+        }
+        if ($setup.ExitCode -ne 0 -and $setup.ExitCode -ne 3010) {
+            throw "MSI installer exited with $($setup.ExitCode)."
+        }
     } else {
-        $installDirectory = Split-Path $app
-        $setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$installDirectory" -Wait -PassThru
+        # NSIS requires /D= to be the last, unquoted parameter.
+        $nsisArgs = "/S /D=$installDirectory"
+        $needsElevation = -not (Test-DirWritable $installDirectory)
+        if ($needsElevation) {
+            $setup = Start-Process -FilePath $installer -ArgumentList $nsisArgs -Verb RunAs -Wait -PassThru
+        } else {
+            $setup = Start-Process -FilePath $installer -ArgumentList $nsisArgs -WindowStyle Hidden -Wait -PassThru
+        }
         if ($setup.ExitCode -ne 0) { throw "The installer exited with $($setup.ExitCode)." }
     }
 
+    $launchExe = Resolve-LaunchExe $app $installDirectory
     $env:QDL_REPLACEMENT_STAGE = $stage
     try {
-        $started = Start-Process -FilePath $app -WorkingDirectory (Split-Path $app) -PassThru
+        $started = Start-Process -FilePath $launchExe -WorkingDirectory (Split-Path $launchExe) -PassThru
     } finally {
         Remove-Item Env:QDL_REPLACEMENT_STAGE -ErrorAction SilentlyContinue
     }
@@ -57,8 +114,18 @@ try {
             $readyPid = ''
             try { $readyPid = [IO.File]::ReadAllText($ready).Trim() } catch { $readyPid = '' }
             if ($readyPid -eq [string]$started.Id) {
-                Start-Sleep -Seconds 2
-                if (!$started.HasExited) { exit 0 }
+                Start-Sleep -Seconds 1
+                if (!$started.HasExited) {
+                    if ($cleanupSource -and (Test-Path -LiteralPath $cleanupSource -PathType Leaf)) {
+                        try {
+                            $item = Get-Item -LiteralPath $cleanupSource -Force
+                            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                                Remove-Item -LiteralPath $cleanupSource -Force -ErrorAction SilentlyContinue
+                            }
+                        } catch { }
+                    }
+                    exit 0
+                }
                 break
             }
         }
@@ -74,40 +141,24 @@ try {
             $started.Kill()
             if (!$started.WaitForExit(5000)) { exit 1 }
         }
-        $moveWithRetry = {
-            param([string]$src, [string]$dst)
-            for ($i = 0; $i -lt 10; $i++) {
-                try {
-                    Move-Item -LiteralPath $src -Destination $dst -Force
-                    return $true
-                } catch {
-                    Start-Sleep -Milliseconds 250
-                }
-            }
-            return $false
-        }
         if ($replaced -and (Test-Path -LiteralPath $app -PathType Leaf)) {
-            if (-not (& $moveWithRetry $app (Join-Path $stage 'failed.exe'))) { exit 1 }
+            if (-not (Move-WithRetry $app (Join-Path $stage 'failed.exe'))) { exit 1 }
         }
-        if (-not (& $moveWithRetry $backup $app)) { exit 1 }
+        if (-not (Move-WithRetry $backup $app)) { exit 1 }
         $keepStage = $false
         $status = 'restored'
     } elseif ($started -and !$started.HasExited) {
-        # Setup mode timed out before $ready was written: do not delete $stage while a partial boot holds it,
-        # or avoid reporting false failure while healthy installer-launched app is running.
         $keepStage = $true
     }
     if ($closed) {
-        # Report before relaunch so the previous version can show the result.
         $result = Join-Path $stage 'result'
         try {
             [IO.File]::WriteAllText($result, $status)
             Move-Item -LiteralPath $result -Destination $env:QDL_UPDATE_STATUS -Force
-        } catch {
-            # A result notice must not block the application from reopening.
-        }
-        if ((!$started -or $started.HasExited) -and (Test-Path -LiteralPath $app -PathType Leaf)) {
-            Start-Process -FilePath $app -WorkingDirectory (Split-Path $app)
+        } catch { }
+        $relaunchExe = Resolve-LaunchExe $app (Split-Path $app)
+        if ((!$started -or $started.HasExited) -and (Test-Path -LiteralPath $relaunchExe -PathType Leaf)) {
+            Start-Process -FilePath $relaunchExe -WorkingDirectory (Split-Path $relaunchExe)
         }
     }
     exit 1

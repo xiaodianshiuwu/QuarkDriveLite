@@ -56,7 +56,7 @@ impl ProfileLocation {
         };
         let active = record["active"]
             .as_str()
-            .map(PathBuf::from)
+            .map(|s| normalize_path_for_storage(PathBuf::from(s)))
             .unwrap_or_else(|| default.clone());
         if record["active"].is_string() {
             let meta = fs::symlink_metadata(&active)
@@ -66,10 +66,14 @@ impl ProfileLocation {
             }
         }
         Ok(Self {
-            default,
+            default: normalize_path_for_storage(default),
             settings: Some(settings),
             active,
-            pending: Mutex::new(record["pending"].as_str().map(PathBuf::from)),
+            pending: Mutex::new(
+                record["pending"]
+                    .as_str()
+                    .map(|s| normalize_path_for_storage(PathBuf::from(s))),
+            ),
             warning: Mutex::new(None),
             _selector_lock: Some(selector_lock),
         })
@@ -120,7 +124,7 @@ impl ProfileLocation {
             return active_lock;
         };
         #[cfg(windows)]
-        cleanup_incomplete_windows_target(&target);
+        cleanup_incomplete_windows_target(&self.active, &target);
         match self.copy_and_apply(&target) {
             Ok(target_lock) => {
                 self.active = target;
@@ -141,7 +145,13 @@ impl ProfileLocation {
             drop(target_lock);
             #[cfg(windows)]
             cleanup_target_after_abort(&target);
+            #[cfg(not(windows))]
+            cleanup_unix_target_after_abort(&target);
             return Err(e);
+        }
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(target.join(WINDOWS_MIGRATION_SENTINEL));
         }
         Ok(target_lock)
     }
@@ -159,7 +169,10 @@ impl ProfileLocation {
         copy_tree(&self.active, stage.path(), true)?;
         // remove_dir succeeds only if the selected destination remains empty.
         fs::remove_dir(target).map_err(io_error)?;
-        fs::rename(stage.path(), target).map_err(io_error)?;
+        if let Err(e) = fs::rename(stage.path(), target) {
+            let _ = fs::create_dir(target);
+            return Err(io_error(e));
+        }
         let _ = stage.keep();
         let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o700));
         lock(&target.join(APP_LOCK))
@@ -197,7 +210,7 @@ impl ProfileLocation {
             return Err(e);
         }
         let _ = stage.close();
-        let _ = fs::remove_file(&sentinel);
+        // Keep WINDOWS_MIGRATION_SENTINEL until copy_and_apply() finishes persisting self.save().
         Ok(target_lock)
     }
 
@@ -217,7 +230,7 @@ impl ProfileLocation {
         if fs::read_dir(&target).map_err(io_error)?.next().is_some() {
             return Err(error("请选择空目录，已有文件不会被覆盖"));
         }
-        Ok(target)
+        Ok(normalize_path_for_storage(target))
     }
 
     fn save(&self, active: &Path, pending: Option<&Path>) -> Result<()> {
@@ -370,8 +383,54 @@ fn cleanup_target_after_abort(target: &Path) {
 }
 
 #[cfg(windows)]
-fn cleanup_incomplete_windows_target(target: &Path) {
+fn cleanup_incomplete_windows_target(active: &Path, target: &Path) {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return;
+    };
+    if !meta.is_dir() || link(&meta) {
+        return;
+    }
+    if let (Ok(t_can), Ok(a_can)) = (target.canonicalize(), active.canonicalize()) {
+        if t_can.starts_with(&a_can) || a_can.starts_with(&t_can) {
+            return;
+        }
+    } else {
+        return;
+    }
     cleanup_target_after_abort(target);
+}
+
+#[cfg(not(windows))]
+fn cleanup_unix_target_after_abort(target: &Path) {
+    if let Ok(entries) = fs::read_dir(target) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                fs::remove_dir_all(p)
+            } else {
+                fs::remove_file(p)
+            };
+        }
+    }
+}
+
+fn normalize_path_for_storage(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                let unc = format!(r"\\{rest}");
+                if unc.len() < 248 {
+                    return PathBuf::from(unc);
+                }
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if rest.len() < 248 {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
 }
 
 fn error(message: &str) -> Error {

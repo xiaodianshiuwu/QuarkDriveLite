@@ -250,9 +250,12 @@ impl Core {
                 let avatar = if let Some(inline) = session::inline_avatar(&avatar_raw) {
                     inline.to_owned()
                 } else if let Some(url) = session::avatar_url(&avatar_raw) {
-                    self.fetch_avatar(url, Duration::from_secs(3))
+                    let fetched = self
+                        .fetch_avatar(url, Duration::from_secs(3))
                         .await
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    self.ensure_session(generation)?;
+                    fetched
                 } else {
                     String::new()
                 };

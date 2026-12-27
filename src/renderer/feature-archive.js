@@ -28,7 +28,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
       });
     }
     var archiveAccount = state.account;
-    var floatSession = null;
     var previewSeq = 0;
     var currentPathNo = '';
     var crumbs = [{ pathNo: '', name: item.name }];
@@ -555,7 +554,6 @@ window.QDLFeatureFactories.archive = function (context, signal) {
           var niceErr = friendlyErrorMessage(e, '云解压失败');
           progLabel.textContent = niceErr;
           progPct.textContent = '失败';
-          pushFloatUnarchive({ state: 'error', stage: niceErr, pct: 100, hint: '请返回主窗口查看详情' });
           extracting = false;
           updateSelectionButtons();
         }

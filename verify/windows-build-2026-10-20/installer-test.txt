@@ -5,9 +5,9 @@
 Scanning the drive for archives:
 1 file, 4774553 bytes (4663 KiB)
 
-Testing archive: /Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe
+Testing archive: <workspace>/.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe
 --
-Path = /Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe
+Path = <workspace>/.work/windows-build-20261020/deliverables/QuarkDriveLite-0.3.0-alpha.1-Windows-x64-setup.exe
 Type = Nsis
 Physical Size = 4774553
 Method = LZMA:23

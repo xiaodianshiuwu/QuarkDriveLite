@@ -14,7 +14,7 @@ use std::{
 };
 
 pub const GITHUB_RELEASES_URL: &str =
-    "https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest";
+    "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest";
 
 const MAX_DIAG_ENTRIES: usize = 200;
 

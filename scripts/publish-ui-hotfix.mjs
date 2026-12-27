@@ -3,7 +3,7 @@
 /**
  * 1-command L2 Signed Frontend UI Hotfix Publisher.
  *
- * Packs the 7 allowlisted static assets under src/renderer/, verifies JS syntax,
+ * Packs the allowlisted static assets under src/renderer/, verifies JS syntax,
  * and publishes them to qdl-hub (/api/admin/runtime/ui-hotfix), where the server
  * writes the deterministic JSON bundle to /downloads/ and signs it with Ed25519
  * inside /api/v1/updates/latest.
@@ -36,6 +36,13 @@ const RENDERER_DIR = path.join(ROOT, 'src', 'renderer');
 const ALLOWED_UI_FILES = [
   'index.html',
   'app.js',
+  'app-utils.js',
+  'app-dialogs.js',
+  'app-inspector.js',
+  'app-recycle.js',
+  'app-file-ops.js',
+  'app-transfers.js',
+  'app-hub.js',
   'feature-ai.js',
   'feature-archive.js',
   'feature-author.js',

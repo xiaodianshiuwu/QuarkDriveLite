@@ -320,28 +320,39 @@ function verifyAppImage(args) {
       const wp = path.join(compatExec, w);
       run('sh', ['-n', wp]);
     }
+    for (const tool of ['bwrap', 'xdg-dbus-proxy']) {
+      const tp = path.join(sq, 'usr/bin', tool);
+      if (fs.existsSync(tp) && !isElf(tp)) run('sh', ['-n', tp]);
+    }
+    for (const webkitRel of ['usr/lib/x86_64-linux-gnu/webkit2gtk-4.1', 'usr/lib/webkit2gtk-4.1']) {
+      const wd = path.join(sq, webkitRel);
+      if (!fs.existsSync(wd)) continue;
+      for (const ent of fs.readdirSync(wd)) {
+        if (ent.endsWith('.real')) continue;
+        const fp = path.join(wd, ent);
+        if (fs.statSync(fp).isFile() && !isElf(fp)) run('sh', ['-n', fp]);
+      }
+    }
     // Check that exported LD_LIBRARY_PATH in AppRun never contains lib-compat.
     const appRunBody = fs.readFileSync(appRun, 'utf8');
     if (/export\s+LD_LIBRARY_PATH=.*lib-compat/.test(appRunBody)) {
       throw new Error('AppRun must not export usr/lib-compat into LD_LIBRARY_PATH');
     }
 
-    // Build lookup set of all bundled shared libraries inside usr/lib & usr/lib-compat.
+    // Match the exact 5 --library-path directories used by compat AppRun (since --inhibit-rpath "" ignores RPATH).
     const allFiles = walkFiles(sq);
     const bundledNames = new Set();
-    const usrLib = path.join(sq, 'usr/lib');
-    for (const root of [usrLib, compatLib]) {
-      if (!fs.existsSync(root)) continue;
-      for (const dp of [root]) {
-        const stack = [dp];
-        while (stack.length) {
-          const cur = stack.pop();
-          for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-            const p = path.join(cur, ent.name);
-            if (ent.isDirectory() && !ent.isSymbolicLink()) stack.push(p);
-            else bundledNames.add(ent.name);
-          }
-        }
+    const librarySearchDirs = [
+      path.join(sq, 'usr/lib'),
+      path.join(sq, 'usr/lib/x86_64-linux-gnu'),
+      path.join(sq, 'usr/lib/webkit2gtk-4.1'),
+      path.join(sq, 'usr/lib/x86_64-linux-gnu/webkit2gtk-4.1'),
+      compatLib,
+    ];
+    for (const dir of librarySearchDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!ent.isDirectory()) bundledNames.add(ent.name);
       }
     }
 

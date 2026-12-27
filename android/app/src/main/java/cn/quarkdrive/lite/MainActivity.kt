@@ -1,0 +1,365 @@
+package cn.quarkdrive.lite
+
+import android.Manifest
+import android.app.PictureInPictureParams
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import cn.quarkdrive.lite.storage.ShareLinkDetector
+import cn.quarkdrive.lite.ui.MainTab
+import cn.quarkdrive.lite.ui.MainViewModel
+import cn.quarkdrive.lite.ui.screens.*
+import cn.quarkdrive.lite.ui.theme.QuarkDriveTheme
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: MainViewModel by viewModels()
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* TransferForegroundService gracefully handles either outcome */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        requestNotificationPermissionIfNeeded()
+        handleIncomingIntent(intent)
+
+        setContent {
+            val settings by viewModel.settings.collectAsState()
+            val themeMode = settings.optString("theme", "system")
+
+            QuarkDriveTheme(themeMode = themeMode) {
+                LayoutProvider {
+                    QuarkDriveAppRoot(
+                        vm = viewModel,
+                        onEnterPip = { enterVideoPip() },
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.checkClipboardForShare()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun enterVideoPip() {
+        runCatching {
+            val bounds = android.graphics.Rect()
+            window.decorView.getGlobalVisibleRect(bounds)
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+            if (!bounds.isEmpty) {
+                builder.setSourceRectHint(bounds)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(false)
+                builder.setSeamlessResizeEnabled(true)
+            }
+            enterPictureInPictureMode(builder.build())
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.getStringExtra(EXTRA_OPEN_TAB)) {
+            "transfers" -> viewModel.selectTab(MainTab.TRANSFERS)
+            "share" -> viewModel.selectTab(MainTab.SHARE)
+        }
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val url = intent.dataString
+                if (!url.isNullOrBlank()) {
+                    ShareLinkDetector.detect(url)?.let { detected ->
+                        viewModel.openShareFromLink(detected.url, detected.passcode)
+                    }
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val detected = ShareLinkDetector.detect(text)
+                if (detected != null) {
+                    viewModel.openShareFromLink(detected.url, detected.passcode)
+                    return
+                }
+                @Suppress("DEPRECATION")
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    viewModel.uploadUris(listOf(uri))
+                    viewModel.selectTab(MainTab.TRANSFERS)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    viewModel.uploadUris(uris)
+                    viewModel.selectTab(MainTab.TRANSFERS)
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+    }
+}
+
+@Composable
+private fun QuarkDriveAppRoot(
+    vm: MainViewModel,
+    onEnterPip: () -> Unit,
+) {
+    val initialized by vm.initialized.collectAsState()
+    val initError by vm.initError.collectAsState()
+    val auth by vm.auth.collectAsState()
+    val filesState by vm.files.collectAsState()
+    val activeTab by vm.activeTab.collectAsState()
+    val transferSummary by vm.transferSummary.collectAsState()
+    val previewSession by vm.previewSession.collectAsState()
+    val cloudTools by vm.cloudTools.collectAsState()
+    val featurePrompt by vm.featurePrompt.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        vm.snackbar.collect { msg ->
+            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.uploadUris(uris)
+    }
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        if (uris.isNotEmpty()) vm.uploadUris(uris)
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) vm.uploadDocumentTree(treeUri)
+    }
+
+    val a1 = LocalA1.current.enabled
+    var home by rememberSaveable(a1, auth.loggedIn) { mutableStateOf(a1 && activeTab == MainTab.FILES) }
+    val atHome = a1 && home && activeTab == MainTab.FILES
+    fun visit(tab: MainTab, landing: Boolean = false) {
+        home = landing
+        vm.selectTab(tab)
+    }
+    LaunchedEffect(activeTab) { if (activeTab != MainTab.FILES) home = false }
+    val canNavigateUpInFiles = filesState.selectionMode || filesState.isSearchMode || filesState.breadcrumbs.size > 1
+    BackHandler(enabled = a1 && auth.loggedIn && !atHome && cloudTools.activeModal == null && previewSession == null) {
+        visit(MainTab.FILES, true)
+    }
+    BackHandler(enabled = !atHome && auth.loggedIn && activeTab == MainTab.FILES && previewSession == null && cloudTools.activeModal == null && canNavigateUpInFiles) {
+        vm.navigateUp()
+    }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        when {
+            initError != null -> {
+                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.error)
+                        Text("内核初始化失败", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text(initError ?: "", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Button(onClick = { vm.boot() }) { Text("重新初始化") }
+                    }
+                }
+            }
+            !initialized -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator()
+                        Text("正在加载 Rust 安全内核…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            previewSession != null -> {
+                PreviewOverlay(session = previewSession!!, vm = vm, onEnterPip = onEnterPip)
+            }
+            cloudTools.activeModal != null -> {
+                CloudToolsOverlay(state = cloudTools, vm = vm)
+            }
+            !auth.loggedIn -> {
+                Box(Modifier.fillMaxSize()) {
+                    LoginScreen(vm = vm)
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+                    )
+                }
+            }
+            else -> {
+                val isWide = LocalConfiguration.current.screenWidthDp >= 600
+                if (isWide) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        NavigationRail(
+                            modifier = Modifier.statusBarsPadding().navigationBarsPadding(),
+                        ) {
+                            if (a1) NavigationRailItem(
+                                selected = atHome, onClick = { visit(MainTab.FILES, true) },
+                                icon = { Icon(Icons.Rounded.Home, "首页") }, label = { Text("首页") },
+                            )
+                            MainTab.entries.forEach { tab ->
+                                val icon = when (tab) {
+                                    MainTab.FILES -> Icons.Rounded.Folder
+                                    MainTab.TRANSFERS -> Icons.Rounded.SwapVert
+                                    MainTab.SHARE -> Icons.Rounded.Link
+                                    MainTab.SETTINGS -> Icons.Rounded.Settings
+                                }
+                                NavigationRailItem(
+                                    selected = !atHome && activeTab == tab,
+                                    onClick = { visit(tab) },
+                                    icon = {
+                                        if (tab == MainTab.TRANSFERS && transferSummary.active > 0) {
+                                            BadgedBox(badge = { Badge { Text("${transferSummary.active}") } }) {
+                                                Icon(icon, contentDescription = tab.label)
+                                            }
+                                        } else {
+                                            Icon(icon, contentDescription = tab.label)
+                                        }
+                                    },
+                                    label = { Text(tab.label) },
+                                )
+                            }
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPad ->
+                                Box(modifier = Modifier.fillMaxSize().padding(bottom = innerPad.calculateBottomPadding())) {
+                                    when (activeTab) {
+                                        MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
+                                            vm = vm,
+                                            onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
+                                            onPickUploadMedia = {
+                                                mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                            },
+                                            onPickUploadFolder = { folderPicker.launch(null) },
+                                        )
+                                        MainTab.TRANSFERS -> TransfersScreen(vm = vm)
+                                        MainTab.SHARE -> ShareScreen(vm = vm)
+                                        MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Scaffold(
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                        bottomBar = {
+                            NavigationBar {
+                                if (a1) NavigationBarItem(
+                                    selected = atHome, onClick = { visit(MainTab.FILES, true) },
+                                    icon = { Icon(Icons.Rounded.Home, "首页") }, label = { Text("首页") },
+                                )
+                                MainTab.entries.forEach { tab ->
+                                    val icon = when (tab) {
+                                        MainTab.FILES -> Icons.Rounded.Folder
+                                        MainTab.TRANSFERS -> Icons.Rounded.SwapVert
+                                        MainTab.SHARE -> Icons.Rounded.Link
+                                        MainTab.SETTINGS -> Icons.Rounded.Settings
+                                    }
+                                    NavigationBarItem(
+                                        selected = !atHome && activeTab == tab,
+                                        onClick = { visit(tab) },
+                                        icon = {
+                                            if (tab == MainTab.TRANSFERS && transferSummary.active > 0) {
+                                                BadgedBox(badge = { Badge { Text("${transferSummary.active}") } }) {
+                                                    Icon(icon, contentDescription = tab.label)
+                                                }
+                                            } else {
+                                                Icon(icon, contentDescription = tab.label)
+                                            }
+                                        },
+                                        label = { Text(tab.label) },
+                                    )
+                                }
+                            }
+                        },
+                    ) { outerPadding ->
+                        Box(modifier = Modifier.fillMaxSize().padding(bottom = outerPadding.calculateBottomPadding())) {
+                            when (activeTab) {
+                                MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
+                                    vm = vm,
+                                    onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
+                                    onPickUploadMedia = {
+                                        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                    },
+                                    onPickUploadFolder = { folderPicker.launch(null) },
+                                )
+                                MainTab.TRANSFERS -> TransfersScreen(vm = vm)
+                                MainTab.SHARE -> ShareScreen(vm = vm)
+                                MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (featurePrompt != null) {
+        val prompt = featurePrompt!!
+        AlertDialog(
+            onDismissRequest = { vm.dismissFeaturePrompt() },
+            title = { Text("按需开启「${prompt.featureTitle}」？") },
+            text = { Text(prompt.reason) },
+            confirmButton = {
+                Button(onClick = prompt.onConfirm) { Text("立即开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissFeaturePrompt() }) { Text("暂不开启") }
+            },
+        )
+    }
+}

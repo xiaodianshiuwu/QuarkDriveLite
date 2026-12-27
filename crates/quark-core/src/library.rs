@@ -20,15 +20,19 @@ fn arg<'a>(p: &'a Value, k: &str, n: usize) -> Result<&'a str> {
 }
 fn feature(action: &str) -> Result<Feature> {
     Ok(match action {
-        "pins" | "pin" | "unpin" | "common" => Feature::Favorites,
+        "pins" | "pin" | "unpin" | "common" | "star" | "unstar" | "starred" => Feature::Favorites,
         "layout" | "setLayout" | "clearLayout" => Feature::Layout,
         "progress" | "saveProgress" | "clearProgress" => Feature::Resume,
-        "shares" => Feature::Shares,
+        "shares" | "shareCreate" | "shareDelete" | "shareUpdates" => Feature::Shares,
         "recent" => Feature::Recent,
         "created" | "saved" => Feature::Saved,
         "expiry" => Feature::Expiry,
         "content" => Feature::Content,
         "scan" | "digest" => Feature::Duplicates,
+        "deepRecycle" | "deepRecycleRecover" | "deepRecycleRemove" => Feature::DeepRecycle,
+        "series" => Feature::SeriesView,
+        "devices" => Feature::DeviceBackup,
+        "docConvert" | "docConvertTask" => Feature::DocConvert,
         _ => return Err(invalid()),
     })
 }
@@ -49,8 +53,20 @@ fn share_item(v: &Value) -> Value {
                 })
         })
         .map(|u| format!("https://pan.quark.cn{}", u.path()));
-    json!({"name":text(&v["title"]),"url":url,"createdAt":number(&v["created_at"],0),"expires":number(&v["expired_at"],0),
-        "status":number(&v["status"],-1),"visits":number(&v["visit_user_count"],0)})
+    json!({
+        "shareId": text(&v["share_id"]),
+        "pwdId": text(&v["pwd_id"]),
+        "name": text(&v["title"]),
+        "url": url,
+        "passcode": text(&v["passcode"]),
+        "urlType": number(&v["url_type"], 1),
+        "fileNum": number(&v["file_num"], 0),
+        "createdAt": number(&v["created_at"], 0),
+        "expires": number(&v["expired_at"], 0),
+        "status": number(&v["status"], -1),
+        "visits": number(&v["visit_user_count"], 0),
+        "updateCount": number(&v["update_file_cnt"], 0),
+    })
 }
 fn normalize(action: &str, env: &Value, page: i64, size: i64) -> Result<Value> {
     let data = &env["data"];
@@ -88,7 +104,7 @@ fn normalize(action: &str, env: &Value, page: i64, size: i64) -> Result<Value> {
         more = false;
     }
     for group in raw {
-        if action == "shares" {
+        if matches!(action, "shares" | "shareUpdates") {
             rows.push(share_item(group));
             continue;
         }
@@ -160,6 +176,316 @@ impl Core {
                 "content"=>self.get_in_session(gen,"/1/clouddrive/file/content_search",&[("q",arg(&p,"keyword",512)?.into()),("_page",page.to_string()),("_size",size.to_string()),("_fetch_total","1".into())]).await?,
                 "scan"=>return self.file_page(gen,&json!({"pdirFid":arg(&p,"fid",256)?,"page":page,"size":200,"sort":"file_type:asc,size:desc"}),false).await,
                 "digest"=>return self.small_digest(gen,arg(&p,"fid",256)?).await,
+                "star" | "unstar" => {
+                    let fids: Vec<String> = p["fids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
+                        .take(500)
+                        .collect();
+                    if fids.is_empty() { return Err(invalid()); }
+                    let path = if action == "star" { "/1/clouddrive/file/label/add" } else { "/1/clouddrive/file/label/del" };
+                    self.post_in_session(gen, path, json!({"fids": fids, "label": "LIKE"})).await?;
+                    return Ok(json!({"ok": true, "starred": action == "star", "count": fids.len()}));
+                }
+                "starred" => {
+                    self.request(gen, Method::POST, "/2/clouddrive/file/advanced_sort", &[("kkkk", "1".into())],
+                        Some(json!({"_page": page, "_size": size, "label": "LIKE", "fetch_pdir_name": 1, "fetch_like": 1}))).await?
+                }
+                "shareCreate" => {
+                    let fids: Vec<String> = p["fids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
+                        .take(500)
+                        .collect();
+                    if fids.is_empty() { return Err(invalid()); }
+                    let title = p["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("分享文件")
+                        .chars().take(128).collect::<String>();
+                    let passcode = p["passcode"].as_str().map(str::trim).unwrap_or("");
+                    if !passcode.is_empty() && (passcode.len() != 4 || !passcode.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                        return Err(Error::new("INVALID_ARG", "提取码需为 4 位字母或数字"));
+                    }
+                    let url_type = if passcode.is_empty() && p["needPasscode"] != true { 1 } else { 2 };
+                    let expired_type = match number(&p["expiredType"], 1) {
+                        v @ (1..=4) => v,
+                        _ => 1,
+                    };
+                    let mut body = json!({
+                        "fid_list": fids,
+                        "title": title,
+                        "url_type": url_type,
+                        "expired_type": expired_type,
+                        "support_error_code": ["41060"],
+                    });
+                    if !passcode.is_empty() {
+                        body["passcode"] = json!(passcode);
+                    }
+                    let env = self.post_in_session(gen, "/1/clouddrive/share", body).await?;
+                    let mut share_id = text(&env["data"]["share_id"]);
+                    let task_id = text(&env["data"]["task_id"]);
+                    if share_id.is_empty() && !task_id.is_empty() {
+                        for retry in 0..20 {
+                            let task = self.get_in_session(gen, "/1/clouddrive/task", &[("task_id", task_id.clone()), ("retry_index", retry.to_string())]).await?;
+                            let td = &task["data"];
+                            let sid = text(&td["share_id"]);
+                            if !sid.is_empty() {
+                                share_id = sid;
+                                break;
+                            }
+                            let st = number(&td["status"], 0);
+                            if st == 3 {
+                                return Err(Error::new("SERVER", "云端创建分享任务失败"));
+                            }
+                            if st == 2 {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        }
+                    }
+                    if share_id.is_empty() {
+                        return Err(Error::new("SERVER", "创建分享超时，请稍后在「我的分享」中查看"));
+                    }
+                    let pw = self.post_in_session(gen, "/1/clouddrive/share/password", json!({"share_id": share_id})).await?;
+                    let mut item = share_item(&pw["data"]);
+                    item["shareId"] = json!(share_id);
+                    return Ok(json!({"ok": true, "share": item}));
+                }
+                "shareDelete" => {
+                    let ids: Vec<String> = p["shareIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned))
+                        .take(200)
+                        .collect();
+                    if ids.is_empty() { return Err(invalid()); }
+                    self.post_in_session(gen, "/1/clouddrive/share/delete", json!({"share_ids": ids})).await?;
+                    return Ok(json!({"ok": true, "deleted": ids.len()}));
+                }
+                "shareUpdates" => {
+                    self.post_in_session(gen, "/1/clouddrive/share/update_list", json!({
+                        "page_size": size,
+                        "page": page,
+                        "fetch_max_file_update_pos": 1,
+                        "fetch_total": 1,
+                        "fetch_update_files": 1,
+                        "share_read_statues": [0, 1],
+                        "filter_low_quality_file": 1,
+                        "filter_old_share": 1
+                    })).await?
+                }
+                "deepRecycle" => {
+                    let list_q = [
+                        ("_page", page.to_string()),
+                        ("_size", size.to_string()),
+                        ("fetch_pdir_file_name", "1".into()),
+                        ("sort", "move_recycle_at:desc".into()),
+                    ];
+                    let cfg_q = [("_fetch_module", "recycle".into())];
+                    let (list_env, cfg_res) = tokio::join!(
+                        self.get_in_session(gen, "/1/clouddrive/file/deep_recycle/list", &list_q),
+                        self.get_in_session(gen, "/1/clouddrive/customize_setting", &cfg_q),
+                    );
+                    let env = list_env?;
+                    let data = &env["data"];
+                    let raw = data["list"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    let list: Vec<Value> = raw.iter().map(|it| {
+                        let mut row = file_item(it);
+                        row["recordId"] = json!(text(&it["record_id"]));
+                        row["pdirName"] = json!(text(&it["pdir_name"]));
+                        row["moveDeepRecycleAt"] = json!(number(&it["move_deep_recycle_at"], 0));
+                        row["invisibleRemain"] = json!(number(&it["invisible_remain"], 0));
+                        row
+                    }).collect();
+                    let total = number(&data["deep_recycle_stat"]["deep_recycle_count"], number(&data["total"], list.len() as i64));
+                    let disabled = cfg_res.ok().and_then(|c| {
+                        c["data"]["recycle"]["config_entries"].as_array().and_then(|arr| {
+                            arr.iter().find(|e| e["config_entry"] == "deep_recycle_disable")
+                                .map(|e| e["config_data"] == "true")
+                        })
+                    }).unwrap_or(false);
+                    return Ok(json!({
+                        "list": list,
+                        "total": total,
+                        "hasMore": page * size < total,
+                        "serviceDisabled": disabled,
+                    }));
+                }
+                "deepRecycleRecover" | "deepRecycleRemove" => {
+                    let records: Vec<String> = p["recordIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
+                        .take(500)
+                        .collect();
+                    if records.is_empty() { return Err(invalid()); }
+                    let body = if action == "deepRecycleRemove" {
+                        json!({"record_list": records, "only_recycle": true})
+                    } else {
+                        json!({"record_list": records, "lock_concurr_op": 1})
+                    };
+                    let env = self.post_in_session(gen, "/1/clouddrive/file/deep_recycle/recover", body).await?;
+                    let task_id = text(&env["data"]["task_id"]);
+                    return Ok(json!({
+                        "ok": true,
+                        "done": truth(&env["data"]["finish"]) || task_id.is_empty(),
+                        "taskId": if task_id.is_empty() { Value::Null } else { json!(task_id) },
+                    }));
+                }
+                "series" => {
+                    let env = self.get_in_session(gen, "/1/clouddrive/series/list", &[
+                        ("_page", page.to_string()),
+                        ("_size", size.to_string()),
+                    ]).await?;
+                    let data = &env["data"];
+                    let raw = data["series_list"]
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| data["list"].as_array())
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let list: Vec<Value> = raw.iter().map(|s| {
+                        let files: Vec<Value> = s["files"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .take(20)
+                            .map(file_item)
+                            .collect();
+                        json!({
+                            "seriesId": text(&s["series_id"]),
+                            "title": text(&s["title"]),
+                            "count": number(&s["series_cnt"], files.len() as i64),
+                            "updatedAt": number(&s["update_time"], number(&s["recent_created_at"], 0)),
+                            "files": files,
+                        })
+                    }).collect();
+                    return Ok(json!({
+                        "list": list,
+                        "total": list.len(),
+                        "hasMore": raw.len() >= size as usize,
+                    }));
+                }
+                "devices" => {
+                    let (dev_res, storage_res, backup_res, insight_res) = tokio::join!(
+                        self.post_in_session(gen, "/1/clouddrive/device/list", json!({})),
+                        self.get_in_session(gen, "/1/clouddrive/storage/device", &[]),
+                        self.get_in_session(gen, "/1/clouddrive/backup/setting/list", &[]),
+                        self.get_in_session(gen, "/1/clouddrive/user/insight", &[]),
+                    );
+                    let devices: Vec<Value> = dev_res.ok()
+                        .and_then(|v| v["data"]["list"].as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(50)
+                        .map(|d| json!({"name": text(&d["name"]), "uploadDm": text(&d["upload_dm"])}))
+                        .collect();
+                    let storage_by_device: Vec<Value> = storage_res.ok()
+                        .and_then(|v| v["data"]["storage_data"].as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(20)
+                        .map(|s| json!({
+                            "name": text(&s["src_name"]),
+                            "size": number(&s["size"], 0),
+                            "count": number(&s["count"], 0),
+                            "deviceCount": number(&s["device_count"], 0),
+                        }))
+                        .collect();
+                    let backups: Vec<Value> = backup_res.ok()
+                        .and_then(|v| v["data"]["backup_list"].as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(50)
+                        .map(|b| json!({
+                            "id": text(&b["backup_id"]),
+                            "name": if text(&b["name_v2"]).is_empty() { text(&b["name"]) } else { text(&b["name_v2"]) },
+                            "deviceModel": text(&b["device_model"]),
+                            "platform": text(&b["device_platform"]),
+                            "fileCount": number(&b["file_count"], 0),
+                            "size": number(&b["file_sum_byte"], number(&b["file_sum"], 0)),
+                            "status": number(&b["backup_status"], 0),
+                            "startedAt": number(&b["start_backup_at"], 0),
+                        }))
+                        .collect();
+                    let insight = insight_res.ok().map(|v| {
+                        let d = &v["data"];
+                        json!({
+                            "backupStatus": text(&d["backup_status"]),
+                            "backupDoc": number(&d["backup_doc"], 0),
+                            "backupDir": number(&d["backup_dir"], 0),
+                            "backupDesktop": number(&d["backup_desktop"], 0),
+                            "backupDl": number(&d["backup_dl"], 0),
+                        })
+                    }).unwrap_or(Value::Null);
+                    return Ok(json!({
+                        "devices": devices,
+                        "storageByDevice": storage_by_device,
+                        "backups": backups,
+                        "insight": insight,
+                    }));
+                }
+                "docConvert" => {
+                    let fid = arg(&p, "fid", 256)?;
+                    let origin_type = arg(&p, "originType", 32)?.to_ascii_uppercase();
+                    let target_type = arg(&p, "targetType", 32)?.to_ascii_uppercase();
+                    if !matches!(origin_type.as_str(), "PDF" | "WORD" | "DOC" | "DOCX" | "EXCEL" | "XLS" | "XLSX" | "PPT" | "PPTX")
+                        || !matches!(target_type.as_str(), "PDF" | "WORD" | "EXCEL" | "PPT" | "LONG_IMG" | "IMG")
+                    {
+                        return Err(Error::new("INVALID_ARG", "暂不支持该文档转换格式"));
+                    }
+                    let pwd = p["pwd"].as_str().map(str::trim).unwrap_or("");
+                    let secret_tok = if p["secret"] == true {
+                        Some(self.secret_token_in_session(gen)
+                            .ok_or_else(|| Error::new("SECRET_LOCKED", "隐私空间已锁定，请先解锁"))?)
+                    } else {
+                        None
+                    };
+                    let extra: Vec<(&str, &str)> = secret_tok.as_deref()
+                        .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
+                        .unwrap_or_default();
+                    let env = self.request_with_headers(
+                        gen,
+                        Method::POST,
+                        "/1/clouddrive/doc/convert",
+                        &[],
+                        Some(json!({
+                            "origin_fid": fid,
+                            "origin_type": origin_type,
+                            "target_type": target_type,
+                            "pwd": pwd,
+                        })),
+                        &extra,
+                    ).await?;
+                    let data = &env["data"];
+                    return Ok(json!({
+                        "ok": true,
+                        "taskId": text(&data["task_id"]),
+                        "done": truth(&data["finish"]),
+                        "targetFid": text(&data["save_as"]["save_as_top_fids"][0]),
+                    }));
+                }
+                "docConvertTask" => {
+                    let task_id = arg(&p, "taskId", 128)?;
+                    let retry = number(&p["retryIndex"], 0).clamp(0, 200);
+                    let env = self.get_in_session(gen, "/1/clouddrive/task", &[
+                        ("task_id", task_id.to_owned()),
+                        ("retry_index", retry.to_string()),
+                    ]).await?;
+                    let data = &env["data"];
+                    return Ok(json!({
+                        "taskId": task_id,
+                        "status": number(&data["status"], 0),
+                        "progress": number(&data["progress"], 0),
+                        "done": number(&data["status"], 0) == 2,
+                        "failed": number(&data["status"], 0) == 3,
+                        "targetFid": text(&data["save_as"]["save_as_top_fids"][0]),
+                    }));
+                }
                 _=>return Err(invalid())
             };
             self.ensure_session(gen)?;
@@ -321,10 +647,11 @@ mod tests {
     async fn tools_default_closed_and_follow_parent_revocation() {
         let d = tempfile::tempdir().unwrap();
         let core = Core::open(d.path()).unwrap();
-        assert_eq!(Feature::ALL.len(), 22);
+        assert_eq!(Feature::ALL.len(), 28);
         for action in [
             "pins", "common", "shares", "recent", "saved", "created", "content", "expiry",
-            "layout", "scan", "digest", "progress",
+            "layout", "scan", "digest", "progress", "starred", "shareUpdates",
+            "deepRecycle", "series", "devices",
         ] {
             assert_eq!(
                 core.library(json!({"action":action}))

@@ -316,9 +316,27 @@
       save: expose('share', 'save')
     },
 
-    /** 只读本地剪贴板探测（绝不上报或持久化原文）。 */
+    /** 隐私空间（内存态解锁、列表、移入/移出，绝不落盘密码或令牌）。 */
+    secret: {
+      status: expose('secret', 'status'),
+      login: expose('secret', 'login'),
+      lock: expose('secret', 'lock'),
+      list: expose('secret', 'list'),
+      move: expose('secret', 'move')
+    },
+
+    /** 磁力/链接云端离线下载（wg 加密解析与提交）。 */
+    offline: {
+      targetDir: expose('offline', 'targetDir'),
+      parse: expose('offline', 'parse'),
+      submit: expose('offline', 'submit'),
+      tasks: expose('offline', 'tasks')
+    },
+
+    /** 本地剪贴板读写（仅本机内存，绝不上报或持久化原文）。 */
     clipboard: {
-      readText: expose('clipboard', 'readText', { silent: true, fallback: { text: '' } })
+      readText: expose('clipboard', 'readText', { silent: true, fallback: { text: '' } }),
+      writeText: expose('clipboard', 'writeText', { silent: true, fallback: { ok: false } })
     },
 
     transfer: {
@@ -515,6 +533,19 @@
       list: expose('recycle', 'list'),
       recover: expose('recycle', 'recover'),
       remove: expose('recycle', 'remove')
+    };
+    api.secret = {
+      status: expose('secret', 'status'),
+      login: expose('secret', 'login'),
+      lock: expose('secret', 'lock'),
+      list: expose('secret', 'list'),
+      move: expose('secret', 'move')
+    };
+    api.offline = {
+      targetDir: expose('offline', 'targetDir'),
+      parse: expose('offline', 'parse'),
+      submit: expose('offline', 'submit'),
+      tasks: expose('offline', 'tasks')
     };
     api.app = {
       quit: expose('app', 'quit', { silent: true, fallback: null }),

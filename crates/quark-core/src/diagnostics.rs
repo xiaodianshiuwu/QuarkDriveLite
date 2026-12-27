@@ -267,7 +267,7 @@ pub fn cloud_meta(meta: &Value) -> Option<Value> {
                         | "feedback"
                 )
             ),
-            "surface" => matches!(value.as_str(), Some("desktop" | "web")),
+            "surface" => matches!(value.as_str(), Some("desktop" | "web" | "android")),
             "crashArea" => matches!(
                 value.as_str(),
                 Some("desktop" | "core" | "transfer" | "web" | "dependency" | "other")
@@ -373,6 +373,15 @@ fn known_method(value: &str) -> bool {
             | "share.token"
             | "share.detail"
             | "share.save"
+            | "secret.status"
+            | "secret.login"
+            | "secret.lock"
+            | "secret.list"
+            | "secret.move"
+            | "offline.targetDir"
+            | "offline.parse"
+            | "offline.submit"
+            | "offline.tasks"
             | "clipboard.readText"
             | "settings.get"
             | "settings.set"

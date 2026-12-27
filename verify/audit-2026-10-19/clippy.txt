@@ -266,7 +266,7 @@ warning: redundant closure
     = note: `#[warn(clippy::redundant_closure)]` on by default
 
 warning: `quark-backup` (lib) generated 6 warnings (run `cargo clippy --fix --lib -p quark-backup -- ` to apply 2 suggestions)
-    Checking quark-agent v0.1.0 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/crates/quark-agent)
+    Checking quark-agent v0.1.0 (<workspace>/crates/quark-agent)
 warning: unnecessary use of `clone` to create a slice from a reference
    --> crates/quark-backup/src/scheduler.rs:677:33
     |
@@ -1171,7 +1171,7 @@ warning: the `Err`-variant returned from this closure is very large
     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
 
 warning: `quark-agent` (lib) generated 88 warnings (run `cargo clippy --fix --lib -p quark-agent -- ` to apply 5 suggestions)
-    Checking quark-drive-lite-tauri v0.3.0-alpha.1 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/src-tauri)
+    Checking quark-drive-lite-tauri v0.3.0-alpha.1 (<workspace>/src-tauri)
 warning: this assertion has a constant value
     --> crates/quark-agent/src/gateway.rs:1591:9
      |

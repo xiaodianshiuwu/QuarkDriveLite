@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -18,32 +18,35 @@ use std::{
 use tauri::{Emitter, Manager};
 
 mod desktop_locale;
+mod clipboard;
 mod profile_location;
+mod updater;
 mod update_receipt;
-use desktop_locale::text as native_text;
+pub(crate) use desktop_locale::text as native_text;
 
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 
 #[derive(Clone)]
-struct State {
-    core: Core,
+pub(crate) struct State {
+    pub(crate) core: Core,
     transfers: TransferManager,
     /// Agent 子系统（工具层 + 网关 + 内置对话）。
     agent: Arc<AgentModule>,
     features: Arc<FeatureSettings>,
     /// 可选作者服务器客户端（默认关闭，未开启时零外传）。
-    hub: HubClient,
+    pub(crate) hub: HubClient,
     /// L2 前端签名热更新状态与看门狗确认标记。
     hot_ui_confirmed: Arc<AtomicBool>,
     hot_ui_active: Arc<AtomicBool>,
     hot_ui_generation: Arc<AtomicU64>,
-    shutting_down: Arc<AtomicBool>,
+    pub(crate) shutting_down: Arc<AtomicBool>,
     login: Arc<WebLogin>,
-    logging_out: Arc<AtomicBool>,
+    logging_out: Arc<AtomicUsize>,
+    update_installing: Arc<AtomicBool>,
     account_control: Arc<tokio::sync::Mutex<()>>,
     profile_location: Arc<profile_location::ProfileLocation>,
-    managed_update_package: Arc<tokio::sync::Mutex<Option<tempfile::TempDir>>>,
+    pub(crate) managed_update_package: Arc<tokio::sync::Mutex<Option<tempfile::TempDir>>>,
     #[cfg(target_os = "linux")]
     linux_runtime: Value,
     _profile_lock: Arc<std::fs::File>,
@@ -179,224 +182,17 @@ async fn qk_call(
     result
 }
 
-#[cfg(unix)]
-fn read_clipboard_command(bin: &str, args: &[&str]) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(bin);
-    #[cfg(target_os = "linux")]
-    strip_linux_compat_env(&mut cmd);
-    let mut child = cmd
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    // Drain stdout concurrently while waiting so large clipboards never deadlock the kernel pipe buffer.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(16 * 1024);
-        let _ = limited.read_to_end(&mut buf);
-        // Drain remaining bytes briefly or drop stdout so child receives SIGPIPE instead of blocking.
-        buf
-    });
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let buf = reader.join().unwrap_or_default();
-                if !status.success() && buf.is_empty() {
-                    return None;
-                }
-                return Some(String::from_utf8_lossy(&buf).chars().take(4096).collect());
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn write_clipboard_command(bin: &str, args: &[&str], text: &str) -> bool {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(bin);
-    #[cfg(target_os = "linux")]
-    strip_linux_compat_env(&mut cmd);
-    let Ok(mut child) = cmd
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let deadline = std::time::Instant::now() + Duration::from_millis(600);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn write_clipboard_text_native(text: &str) -> bool {
-    write_clipboard_command("/usr/bin/pbcopy", &[], text)
-}
-
+use clipboard::{read_clipboard_text_native, write_clipboard_text_native};
+#[cfg(test)]
+use updater::create_private_update_stage;
+#[cfg(target_os = "linux")]
+use updater::open_with_clean_env;
 #[cfg(target_os = "windows")]
-fn write_clipboard_text_native(text: &str) -> bool {
-    const CF_UNICODETEXT: u32 = 13;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut u16;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
-        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        let ok = (|| {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem.is_null() {
-                return false;
-            }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                GlobalFree(hmem);
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                GlobalFree(hmem);
-                return false;
-            }
-            true
-        })();
-        CloseClipboard();
-        ok
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn write_clipboard_text_native(text: &str) -> bool {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        && write_clipboard_command("wl-copy", &[], text)
-    {
-        return true;
-    }
-    write_clipboard_command("xclip", &["-selection", "clipboard"], text)
-        || write_clipboard_command("xsel", &["-b", "-i"], text)
-}
-
-#[cfg(target_os = "macos")]
-fn read_clipboard_text_native() -> String {
-    read_clipboard_command("/usr/bin/pbpaste", &[]).unwrap_or_default()
-}
-
-#[cfg(target_os = "windows")]
-fn read_clipboard_text_native() -> String {
-    const CF_UNICODETEXT: u32 = 13;
-    const MAX_WCHARS: usize = 8192;
-    extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
-        fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
-    }
-    struct ClipboardGuard;
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CloseClipboard();
-            }
-        }
-    }
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return String::new();
-        }
-        let _guard = ClipboardGuard;
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        if handle.is_null() {
-            return String::new();
-        }
-        let byte_size = GlobalSize(handle);
-        let max_len = (byte_size / std::mem::size_of::<u16>()).min(MAX_WCHARS);
-        if max_len == 0 {
-            return String::new();
-        }
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            return String::new();
-        }
-        let mut len = 0usize;
-        while len < max_len && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice).chars().take(4096).collect();
-        GlobalUnlock(handle);
-        text
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn read_clipboard_text_native() -> String {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-        if let Some(text) = read_clipboard_command("wl-paste", &["--no-newline", "--type", "text/plain"]) {
-            return text;
-        }
-    }
-    read_clipboard_command("xclip", &["-o", "-selection", "clipboard"])
-        .or_else(|| read_clipboard_command("xsel", &["-ob"]))
-        .unwrap_or_default()
-}
+use updater::prune_windows_update_stages;
+use updater::{
+    exit_for_update, install_verified_update, prune_all_package_dirs, prune_stale_package_dirs,
+    record_update_phase, report_update_ready, take_update_status,
+};
 
 async fn qk_call_inner(
     window: &tauri::WebviewWindow,
@@ -414,7 +210,7 @@ async fn qk_call_inner(
             return Err(quark_core::features::disabled());
         }
         let text = tokio::time::timeout(
-            Duration::from_millis(600),
+            Duration::from_millis(1600),
             tokio::task::spawn_blocking(read_clipboard_text_native),
         )
         .await
@@ -430,7 +226,7 @@ async fn qk_call_inner(
         }
         let owned = text.to_owned();
         let ok = tokio::time::timeout(
-            Duration::from_millis(800),
+            Duration::from_millis(2000),
             tokio::task::spawn_blocking(move || write_clipboard_text_native(&owned)),
         )
         .await
@@ -493,7 +289,7 @@ async fn qk_call_inner(
     if method == "auth.qrStart" {
         // Reserve under the same lock as web login. Release it before network I/O.
         let guard = state.account_control.lock().await;
-        if state.logging_out.load(Ordering::SeqCst) {
+        if state.logging_out.load(Ordering::SeqCst) > 0 {
             return Err(Error::new("ABORTED", "正在退出登录"));
         }
         cancel_web_login(app, state);
@@ -508,7 +304,7 @@ async fn qk_call_inner(
         }
         return res;
     }
-    if (state.login.active() || state.logging_out.load(Ordering::SeqCst))
+    if (state.login.active() || state.logging_out.load(Ordering::SeqCst) > 0)
         && matches!(
             method,
             "transfer.upload"
@@ -584,12 +380,27 @@ async fn qk_call_inner(
                 result
             }
             "hub.installUpdate" => {
+                if state.shutting_down.load(Ordering::SeqCst)
+                    || state.update_installing.swap(true, Ordering::SeqCst)
+                {
+                    return Err(Error::new("CONFLICT", "更新安装正在进行中，请稍候"));
+                }
+                struct InstallLatch(Arc<AtomicBool>, bool);
+                impl Drop for InstallLatch {
+                    fn drop(&mut self) {
+                        if !self.1 {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut latch = InstallLatch(state.update_installing.clone(), false);
                 let requested_path = params["path"].as_str().filter(|path| !path.is_empty());
                 let update = state.hub.verified_update_for_install(requested_path)?;
                 let target = update.version().to_owned();
                 let started = std::time::Instant::now();
                 let silent = params["silent"] == true;
-                let result = install_verified_update(state, update, silent).await;
+                let cleanup_source = params["cleanupSource"] == true;
+                let result = install_verified_update(state, update, silent, cleanup_source).await;
                 if let Ok(status) = &result {
                     let restarting = status["restarting"] == true;
                     let installer_opened = status["mode"] == "installer_opened";
@@ -601,6 +412,7 @@ async fn qk_call_inner(
                             Some(started.elapsed()));
                     }
                     if restarting {
+                        latch.1 = true;
                         exit_for_update(app);
                     }
                 }
@@ -668,6 +480,10 @@ async fn qk_call_inner(
                     let version_confirmed = update_receipt::confirm(&state.core.profile_dir(), ver);
                     if helper_confirmed || version_confirmed {
                         record_update_phase(&state.hub, "restart_ready", None);
+                        prune_all_package_dirs(&state.core.profile_dir());
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
                     }
                 }
                 // Only disarm the hot-UI watchdog when the signal comes from the actual qdl-ui origin;
@@ -744,14 +560,14 @@ async fn qk_call_inner(
         };
         return open_local(path, true).await;
     }
-    struct LogoutGuard(Arc<AtomicBool>);
+    struct LogoutGuard(Arc<AtomicUsize>);
     impl Drop for LogoutGuard {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
     let (_account_guard, _logout_guard) = if method == "auth.logout" {
-        state.logging_out.store(true, Ordering::SeqCst);
+        state.logging_out.fetch_add(1, Ordering::SeqCst);
         let guard = LogoutGuard(state.logging_out.clone());
         (Some(state.account_control.lock().await), Some(guard))
     } else {
@@ -762,8 +578,52 @@ async fn qk_call_inner(
         state.core.call("auth.qrCancel", json!({"force":true})).await?;
         state.transfers.pause_all().await?;
     }
-    let before_call = state.core.session_generation();
-    let mut result = if method.starts_with("agent.") || method.starts_with("chat.") {
+    let result = if method == "auth.qrPoll" {
+        match state.core.qr_poll_verified(&params).await {
+            Ok(quark_core::QrPollOutcome::State(res)) => Ok(res),
+            Ok(quark_core::QrPollOutcome::Ready(verified)) => {
+                let _account_guard = state.account_control.lock().await;
+                if state.logging_out.load(Ordering::SeqCst) > 0 {
+                    Err(Error::new("ABORTED", "正在退出登录"))
+                } else {
+                    let generation = state.core.session_generation();
+                    match state.transfers.pause_all_returning_ids().await {
+                        Err(e) => Err(e),
+                        Ok(paused_ids) => match state.core.commit_qr_login(verified) {
+                            Err(e) => {
+                                if state.core.ensure_session(generation).is_ok() {
+                                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                                }
+                                state.transfers.notify_change();
+                                Err(e)
+                            }
+                            Ok(mut committed) => {
+                                if committed["state"].as_str() != Some("ok") {
+                                    if state.core.ensure_session(generation).is_ok() {
+                                        let _ = state.transfers.resume_ids(&paused_ids).await;
+                                    }
+                                    state.transfers.notify_change();
+                                    Ok(committed)
+                                } else {
+                                    state.agent.reset_for_account_change().await;
+                                    let _ = state.core.call("auth.getUserInfo", Value::Null).await;
+                                    if let Ok(auth) =
+                                        state.core.call("auth.status", Value::Null).await
+                                    {
+                                        committed["fastCredReady"] = auth["fastCredReady"].clone();
+                                        committed["account"] = auth;
+                                    }
+                                    state.transfers.notify_change();
+                                    Ok(committed)
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else if method.starts_with("agent.") || method.starts_with("chat.") {
         // 事件回调：对话过程中的工具进度实时推送到界面（事件不含凭据）。
         let event_handle = app.clone();
         let event: quark_agent::chat::EventCallback = Arc::new(move |ev: Value| {
@@ -781,28 +641,6 @@ async fn qk_call_inner(
         // 必须在 state.core.call("auth.logout") 递增 session_generation 之后再清空 Agent 内存态，
         // 消除在途 chat.send() 在登出窗口内回写旧账号消息的竞态。
         state.agent.reset_for_account_change().await;
-        state.transfers.notify_change();
-    }
-    if method == "auth.qrPoll"
-        && result
-            .as_ref()
-            .is_ok_and(|v| v["state"].as_str() == Some("ok"))
-    {
-        let _account_guard = state.account_control.lock().await;
-        state.core.ensure_session(before_call.wrapping_add(1))?;
-        if state.logging_out.load(Ordering::SeqCst) {
-            return Err(Error::new("ABORTED", "正在退出登录"));
-        }
-        state.transfers.pause_all().await?;
-        state.agent.reset_for_account_change().await;
-        let _ = state.core.call("auth.getUserInfo", Value::Null).await;
-        if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
-            if let Ok(ref mut val) = result {
-                val["fastCredReady"] = auth["fastCredReady"].clone();
-                val["account"] = auth;
-            }
-            // The common auth notification below publishes this state once.
-        }
         state.transfers.notify_change();
     }
     if method == "coupon.consume" {
@@ -898,7 +736,7 @@ fn cancel_web_login(app: &tauri::AppHandle, state: &State) {
 
 async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     let guard = state.account_control.lock().await;
-    if state.logging_out.load(Ordering::SeqCst) {
+    if state.logging_out.load(Ordering::SeqCst) > 0 {
         return Err(Error::new("ABORTED", "正在退出登录"));
     }
     let lease = match state.login.acquire() {
@@ -950,7 +788,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     }
     drop(guard);
     let is_current_login = || lease.current()
-        && !state.logging_out.load(Ordering::SeqCst)
+        && state.logging_out.load(Ordering::SeqCst) == 0
         && !state.shutting_down.load(Ordering::SeqCst)
         && app.get_webview_window(&label).is_some();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
@@ -996,7 +834,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
                 Err(Error::new("ABORTED", "登录已取消"))
             };
             if let Err(err) = committed {
-                if !state.logging_out.load(Ordering::SeqCst) && state.core.ensure_session(session).is_ok() {
+                if state.logging_out.load(Ordering::SeqCst) == 0 && state.core.ensure_session(session).is_ok() {
                     let _ = state.transfers.resume_ids(&paused).await;
                     state.transfers.notify_change();
                 }
@@ -1035,6 +873,7 @@ fn windows_explorer_select_arg(path: &std::path::Path) -> Result<String> {
     } else {
         raw_cow.into_owned()
     };
+    let normalized = normalized.replace('/', r"\");
     let raw = normalized.as_str();
     if raw.is_empty()
         || raw.contains('"')
@@ -1069,715 +908,7 @@ fn windows_explorer_exit_ok(code: Option<i32>) -> bool {
     matches!(code, Some(0) | Some(1))
 }
 
-fn create_private_update_stage(parent: &std::path::Path) -> Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("qdl-update-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let staging = builder
-        .tempdir_in(parent)
-        .map_err(|e| Error::new("IO", format!("无法创建安装暂存目录：{e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| Error::new("IO", format!("无法设置安装暂存目录权限：{e}")))?;
-    }
-    Ok(staging)
-}
-
-async fn stage_verified_update(
-    update: &quark_core::hub::VerifiedUpdate,
-    parent: &std::path::Path,
-) -> Result<(tempfile::TempDir, PathBuf)> {
-    let staging = create_private_update_stage(parent)?;
-    let filename = update
-        .path()
-        .file_name()
-        .ok_or_else(|| Error::new("FORBIDDEN", "更新包缺少有效文件名"))?;
-    let staged_path = staging.path().join(filename);
-    let output = std::fs::File::create_new(&staged_path)
-        .map_err(|e| Error::new("IO", format!("无法创建安装暂存文件：{e}")))?;
-    update.copy_verified_to(output).await?;
-    Ok((staging, staged_path))
-}
-
-#[cfg(target_os = "windows")]
-fn prune_windows_update_stages(profile: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(profile) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("qdl-update-")
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-        {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age >= Duration::from_secs(7 * 24 * 3600));
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn take_update_status(profile: &std::path::Path) -> Option<&'static str> {
-    let path = profile.join("update-result.txt");
-    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 16) {
-        return None;
-    }
-    let status = match std::fs::read_to_string(&path).ok()?.trim() {
-        "restored" => "restored",
-        "failed" => "failed",
-        _ => return None,
-    };
-    let _ = std::fs::remove_file(path);
-    Some(status)
-}
-
-fn report_update_ready() -> bool {
-    use std::io::Write;
-    let Some(stage) = std::env::var_os("QDL_REPLACEMENT_STAGE")
-        .or_else(|| std::env::var_os("QDL_MAC_UPDATE_STAGE"))
-        .map(PathBuf::from)
-    else {
-        return false;
-    };
-    if !stage.is_absolute()
-        || !stage
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("qdl-update-"))
-    {
-        return false;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(&stage) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return false;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    let tmp = stage.join("ready.tmp");
-    let dst = stage.join("ready");
-    let written = (|| -> std::io::Result<()> {
-        let mut marker = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        writeln!(marker, "{}", std::process::id())?;
-        marker.sync_all()?;
-        std::fs::rename(&tmp, &dst)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn is_readonly_mount(path: &std::path::Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe {
-        let mut st: libc::statfs = std::mem::zeroed();
-        if libc::statfs(cpath.as_ptr(), &mut st) != 0 {
-            return false;
-        }
-        (st.f_flags & libc::MNT_RDONLY as u32) != 0
-    }
-}
-
-#[cfg(target_os = "linux")]
-const LINUX_COMPAT_ENV_VARS: &[&str] = &[
-    "APPIMAGE",
-    "APPDIR",
-    "ARGV0",
-    "OWD",
-    "LD_LIBRARY_PATH",
-    "GIO_EXTRA_MODULES",
-    "GIO_MODULE_DIR",
-    "GTK_PATH",
-    "GTK_EXE_PREFIX",
-    "GTK_DATA_PREFIX",
-    "GTK_THEME",
-    "GTK_IM_MODULE_FILE",
-    "WEBKIT_EXEC_PATH",
-    "GSETTINGS_SCHEMA_DIR",
-    "GDK_PIXBUF_MODULE_FILE",
-    "QDL_COMPAT_LOADER",
-    "WEBKIT_DISABLE_DMABUF_RENDERER",
-    "WEBKIT_DISABLE_COMPOSITING_MODE",
-    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
-    "GDK_GL",
-    "__EGL_VENDOR_LIBRARY_FILENAMES",
-    "LIBGL_DRIVERS_PATH",
-    "LIBGL_ALWAYS_SOFTWARE",
-    "GALLIUM_DRIVER",
-    "GCONV_PATH",
-];
-
-#[cfg(target_os = "linux")]
-fn strip_linux_compat_env(cmd: &mut std::process::Command) {
-    for key in LINUX_COMPAT_ENV_VARS {
-        cmd.env_remove(key);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_with_clean_env(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
-    let mut last_err = None;
-    for mut cmd in open::commands(target.as_ref()) {
-        strip_linux_compat_env(&mut cmd);
-        match cmd.status() {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(status) => {
-                last_err = Some(std::io::Error::other(format!(
-                    "open command exited with status {status}"
-                )));
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("no opener command available")))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_relaunch_flags() -> (bool, Vec<String>) {
-    let mut extract_and_run = std::env::var_os("APPIMAGE_EXTRACT_AND_RUN")
-        .is_some_and(|v| v == "1")
-        || std::env::var_os("APPDIR")
-            .and_then(|v| v.into_string().ok())
-            .is_some_and(|s| s.contains("appimage_extracted_"));
-    let mut flags = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        if let Some(s) = arg.to_str() {
-            match s {
-                "--appimage-extract-and-run" => extract_and_run = true,
-                "--linux-x11" | "--linux-software-rendering" if !flags.iter().any(|x| x == s) => {
-                    flags.push(s.to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-    (extract_and_run, flags)
-}
-
-fn record_update_phase(hub: &HubClient, phase: &str, elapsed: Option<Duration>) {
-    let level = if matches!(phase, "rollback" | "failed") { "warn" } else { "info" };
-    hub.record_event_rich(level, "hub", Some("UPDATE_FLOW"), "", None, None,
-        elapsed.map(|duration| duration.as_millis() as u64), Some(json!({"phase":phase})));
-}
-
-fn exit_for_update(app: &tauri::AppHandle) {
-    let exit_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        exit_handle.exit(0);
-    });
-}
-
-async fn discard_managed_update(state: &State, path: &std::path::Path) {
-    let mut package = state.managed_update_package.lock().await;
-    if package
-        .as_ref()
-        .is_some_and(|dir| Some(dir.path()) == path.parent())
-    {
-        *package = None;
-    }
-}
-
-async fn install_verified_update(
-    state: &tauri::State<'_, State>,
-    update: quark_core::hub::VerifiedUpdate,
-    silent_install: bool,
-) -> Result<Value> {
-    #[cfg(target_os = "macos")]
-    let _ = silent_install;
-    let filename = update
-        .path()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    #[cfg(target_os = "windows")]
-    {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use std::os::windows::{fs::MetadataExt, process::CommandExt};
-
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let profile = state.core.profile_dir();
-        let target = std::env::current_exe().map_err(shell_error)?;
-        let silent = silent_install;
-        let portable = filename.ends_with("-windows-x64-portable.zip")
-            && state.hub.config_info(env!("CARGO_PKG_VERSION"))["recommendedAssetKey"]
-                == "windows-x64-portable"
-            && std::fs::symlink_metadata(&target)
-                .is_ok_and(|meta| meta.is_file() && meta.file_attributes() & 0x400 == 0);
-        if filename.ends_with(".exe") || portable {
-            let parent = if portable {
-                target
-                    .parent()
-                    .ok_or_else(|| Error::new("SYSTEM", "无法定位便携版所在目录"))?
-            } else {
-                prune_windows_update_stages(&profile);
-                &profile
-            };
-            let (staging, staged_path) = stage_verified_update(&update, parent).await?;
-            let paused_ids = state.transfers.pause_all_returning_ids().await?;
-            let use_helper = silent || portable;
-            let mut cmd;
-            if use_helper {
-                let system_root = std::env::var_os("SystemRoot")
-                    .filter(|path| std::path::Path::new(path).is_absolute())
-                    .ok_or_else(|| Error::new("SYSTEM", "无法定位 Windows 系统目录"))?;
-                let powershell = PathBuf::from(system_root)
-                    .join("System32")
-                    .join("WindowsPowerShell")
-                    .join("v1.0")
-                    .join("powershell.exe");
-                let script = include_str!("windows_update.ps1")
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>();
-                cmd = std::process::Command::new(powershell);
-                cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(script)])
-                .creation_flags(CREATE_NO_WINDOW)
-                .env(
-                    "QDL_UPDATE_KIND",
-                    if portable { "portable" } else { "setup" },
-                )
-                .env("QDL_UPDATE_STAGE", staging.path())
-                .env("QDL_UPDATE_SETUP", &staged_path)
-                .env("QDL_UPDATE_APP", &target)
-                .env("QDL_UPDATE_PARENT", std::process::id().to_string())
-                .env("QDL_UPDATE_STATUS", profile.join("update-result.txt"));
-            } else {
-                cmd = std::process::Command::new(&staged_path);
-                cmd.current_dir(staging.path());
-            }
-            if let Err(e) = cmd.spawn() {
-                let _ = state.transfers.resume_ids(&paused_ids).await;
-                state.transfers.notify_change();
-                return Err(Error::new("SYSTEM", format!("无法启动 Windows 更新：{e}")));
-            }
-            let _ = staging.keep();
-            discard_managed_update(state, update.path()).await;
-            return Ok(json!({
-                "ok": true,
-                "mode": if portable { "inplace_swap" } else { "installer_launched" },
-                "restarting": true,
-                "message": if use_helper { "正在退出当前版本，更新完成后会重新打开" } else { "已启动安装程序并正在退出当前版本，请按提示完成升级" }
-            }));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if filename.ends_with(".zip") {
-        let app_bundle = std::env::current_exe().ok().and_then(|exe| {
-            exe.ancestors()
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-                .map(PathBuf::from)
-        });
-        if let Some(app_bundle) = app_bundle {
-            let bundle_str = app_bundle.to_string_lossy();
-            if bundle_str.contains("/AppTranslocation/") || is_readonly_mount(&app_bundle) {
-                let revealed = open_local(update.path().to_path_buf(), true).await.is_ok();
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "reveal_translocated",
-                    "restarting": false,
-                    "revealed": revealed,
-                    "message": if revealed {
-                        "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级。已打开下载目录，请先将新版拖入「应用程序」文件夹后再运行。"
-                    } else {
-                        "当前应用位于只读磁盘映像或临时隔离路径，无法原地覆盖升级；且自动打开下载目录失败，请手动查看更新包后拖入「应用程序」文件夹。"
-                    }
-                }));
-            }
-            if let Some(parent) = app_bundle.parent() {
-                match stage_verified_update(&update, parent).await {
-                    Ok((staging, staged_path)) => {
-                        let paused_ids = state.transfers.pause_all_returning_ids().await?;
-                        if let Err(e) = std::process::Command::new("/bin/sh")
-                            .arg("-c")
-                            .arg(include_str!("macos_update.sh"))
-                            .arg("qdl-updater")
-                            .arg(std::process::id().to_string())
-                            .arg(staged_path)
-                            .arg(staging.path())
-                            .arg(app_bundle)
-                            .arg(state.core.profile_dir().join("update-result.txt"))
-                            .spawn()
-                        {
-                            let _ = state.transfers.resume_ids(&paused_ids).await;
-                            state.transfers.notify_change();
-                            return Err(Error::new("SYSTEM", format!("无法启动应用原位升级：{e}")));
-                        }
-                        let _ = staging.keep();
-                        discard_managed_update(state, update.path()).await;
-                        return Ok(json!({
-                            "ok": true,
-                            "mode": "inplace_swap",
-                            "restarting": true,
-                            "message": "正在自动替换应用并重启至新版本…"
-                        }));
-                    }
-                    Err(error) if error.code != "IO" => return Err(error),
-                    Err(_) => {}
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    if filename.ends_with(".appimage") {
-        if let Some(target) = std::env::var_os("APPIMAGE")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-        {
-            let parent = target
-                .parent()
-                .ok_or_else(|| Error::new("SYSTEM", "无法定位 AppImage 所在目录"))?;
-            match stage_verified_update(&update, parent).await {
-                Ok((staging, staged_path)) => {
-                    let paused_ids = state.transfers.pause_all_returning_ids().await?;
-                    // Start outside the FUSE mount and give the helper its own process group.
-                    use std::os::unix::process::CommandExt;
-                    let (extract_and_run, extra_flags) = linux_relaunch_flags();
-                    let mut cmd = std::process::Command::new("/bin/sh");
-                    cmd.arg("-c")
-                        .arg(include_str!("linux_appimage_update.sh"))
-                        .arg("qdl-appimage-update")
-                        .arg(std::process::id().to_string())
-                        .arg(staged_path)
-                        .arg(staging.path())
-                        .arg(&target)
-                        .arg(state.core.profile_dir().join("update-result.txt"))
-                        .args(&extra_flags)
-                        .current_dir(parent)
-                        .process_group(0);
-                    strip_linux_compat_env(&mut cmd);
-                    if extract_and_run {
-                        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-                    }
-                    if let Err(e) = cmd.spawn() {
-                        let _ = state.transfers.resume_ids(&paused_ids).await;
-                        state.transfers.notify_change();
-                        return Err(Error::new("SYSTEM", format!("无法启动 AppImage 更新：{e}")));
-                    }
-                    let _ = staging.keep();
-                    discard_managed_update(state, update.path()).await;
-                    return Ok(json!({
-                        "ok": true,
-                        "mode": "inplace_swap",
-                        "restarting": true,
-                        "message": "正在自动替换 AppImage 并打开新版本…"
-                    }));
-                }
-                Err(error) if error.code != "IO" => return Err(error),
-                Err(_) => {}
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    if filename.ends_with(".deb") {
-        let target = std::env::current_exe().map_err(shell_error)?;
-        if silent_install
-            && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
-            && std::path::Path::new("/usr/bin/pkcon").is_file()
-        {
-            let (staging, staged_path) =
-                stage_verified_update(&update, &state.core.profile_dir()).await?;
-            let paused_ids = state.transfers.pause_all_returning_ids().await?;
-            // PackageKit handles dependency resolution and the desktop authorization dialog.
-            // Keep the current client open until the system confirms the new package is installed.
-            let joined = tauri::async_runtime::spawn_blocking(move || {
-                let result = install_deb_with_packagekit(&staged_path);
-                drop(staging);
-                result
-            })
-            .await
-            .map_err(shell_error);
-            let installed = match joined {
-                Ok(Ok(ok)) => ok,
-                Ok(Err(e)) => {
-                    let _ = state.transfers.resume_ids(&paused_ids).await;
-                    state.transfers.notify_change();
-                    return Err(e);
-                }
-                Err(e) => {
-                    let _ = state.transfers.resume_ids(&paused_ids).await;
-                    state.transfers.notify_change();
-                    return Err(e);
-                }
-            };
-            if !installed {
-                let _ = state.transfers.resume_ids(&paused_ids).await;
-                state.transfers.notify_change();
-                return Err(Error::new(
-                    "INSTALL_FAILED",
-                    "系统未完成安装，当前应用仍可使用。可重试或选择「立即打开安装包」。",
-                ));
-            }
-            discard_managed_update(state, update.path()).await;
-            use std::os::unix::process::CommandExt;
-            let (_extract_and_run, extra_flags) = linux_relaunch_flags();
-            std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    r#"pid=$1; target=$2; shift 2
-for i in $(/usr/bin/seq 1 120); do
-    if ! kill -0 "$pid" 2>/dev/null; then exec "$target" "$@"; fi
-    /bin/sleep 0.25
-done"#,
-                    "qdl-deb-relaunch",
-                ])
-                .arg(std::process::id().to_string())
-                .arg(target)
-                .args(&extra_flags)
-                .process_group(0)
-                .spawn()
-                .map_err(|e| {
-                    Error::new("SYSTEM", format!("系统安装已完成，请重新打开应用：{e}"))
-                })?;
-            return Ok(json!({
-                "ok": true, "mode": "installer_launched", "restarting": true,
-                "message": "系统安装已完成，正在打开新版本…"
-            }));
-        }
-
-        update.verify().await?;
-        if open_local(update.path().to_path_buf(), false).await.is_ok() {
-            return Ok(json!({
-                "ok": true, "mode": "installer_opened", "restarting": false,
-                "message": "已将安装包交给系统，请完成系统确认后重新打开应用"
-            }));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    if filename.ends_with(".rpm") {
-        let target = std::env::current_exe().map_err(shell_error)?;
-        if silent_install
-            && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
-            && std::path::Path::new("/usr/bin/pkcon").is_file()
-            && std::path::Path::new("/usr/bin/rpm").is_file()
-        {
-            let (staging, staged_path) =
-                stage_verified_update(&update, &state.core.profile_dir()).await?;
-            let paused_ids = state.transfers.pause_all_returning_ids().await?;
-            let joined = tauri::async_runtime::spawn_blocking(move || {
-                let result = install_rpm_with_packagekit(&staged_path);
-                drop(staging);
-                result
-            })
-            .await
-            .map_err(shell_error);
-            let installed = match joined {
-                Ok(Ok(ok)) => ok,
-                Ok(Err(e)) => {
-                    let _ = state.transfers.resume_ids(&paused_ids).await;
-                    state.transfers.notify_change();
-                    return Err(e);
-                }
-                Err(e) => {
-                    let _ = state.transfers.resume_ids(&paused_ids).await;
-                    state.transfers.notify_change();
-                    return Err(e);
-                }
-            };
-            if !installed {
-                let _ = state.transfers.resume_ids(&paused_ids).await;
-                state.transfers.notify_change();
-                return Err(Error::new(
-                    "INSTALL_FAILED",
-                    "系统未完成安装，当前应用仍可使用。可重试或选择「立即打开安装包」。",
-                ));
-            }
-            discard_managed_update(state, update.path()).await;
-            use std::os::unix::process::CommandExt;
-            let (_extract_and_run, extra_flags) = linux_relaunch_flags();
-            std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    r#"pid=$1; target=$2; shift 2
-for i in $(/usr/bin/seq 1 120); do
-    if ! kill -0 "$pid" 2>/dev/null; then exec "$target" "$@"; fi
-    /bin/sleep 0.25
-done"#,
-                    "qdl-rpm-relaunch",
-                ])
-                .arg(std::process::id().to_string())
-                .arg(target)
-                .args(&extra_flags)
-                .process_group(0)
-                .spawn()
-                .map_err(|e| {
-                    Error::new("SYSTEM", format!("系统安装已完成，请重新打开应用：{e}"))
-                })?;
-            return Ok(json!({
-                "ok": true, "mode": "installer_launched", "restarting": true,
-                "message": "系统安装已完成，正在打开新版本…"
-            }));
-        }
-
-        update.verify().await?;
-        if open_local(update.path().to_path_buf(), false).await.is_ok() {
-            return Ok(json!({
-                "ok": true, "mode": "installer_opened", "restarting": false,
-                "message": "已将安装包交给系统，请完成系统确认后重新打开应用"
-            }));
-        }
-    }
-
-    update.verify().await?;
-    open_local(update.path().to_path_buf(), true).await?;
-    #[cfg(target_os = "windows")]
-    let message = "已在资源管理器中定位便携版压缩包，解压覆盖即可完成升级";
-    #[cfg(target_os = "macos")]
-    let message = "已在访达中定位更新包，解压替换即可升级";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let message = "已在文件管理器中定位更新包，请安装升级";
-    Ok(json!({
-        "ok": true,
-        "mode": "revealed",
-        "restarting": false,
-        "message": message
-    }))
-}
-
-#[cfg(target_os = "linux")]
-fn install_deb_with_packagekit(path: &std::path::Path) -> Result<bool> {
-    const PACKAGE: &str = "quark-drive-lite";
-    let control = |field: &str| {
-        std::process::Command::new("/usr/bin/dpkg-deb")
-            .arg("-f")
-            .arg(path)
-            .arg(field)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|value| value.trim().to_owned())
-    };
-    let version = control("Version")
-        .filter(|version| quark_core::hub::version_is_newer(version, env!("CARGO_PKG_VERSION")))
-        .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
-    if control("Package").as_deref() != Some(PACKAGE) {
-        return Err(Error::new(
-            "INVALID_MANIFEST",
-            "更新包与系统已安装的软件不一致",
-        ));
-    }
-    let mut command = std::process::Command::new("/usr/bin/pkcon");
-    command.args(["--noninteractive", "--allow-untrusted"]);
-    // Debian treats a dash as a packaging revision. A newer stable app can sort before
-    // its Beta in dpkg. The signed package version must already be newer as an app.
-    if !version.contains('-') && env!("CARGO_PKG_VERSION").starts_with(&format!("{version}-")) {
-        command.arg("--allow-downgrade");
-    }
-    let status = command
-        .arg("install-local")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(shell_error)?;
-    if !status.success() {
-        return Ok(false);
-    }
-    let installed = std::process::Command::new("/usr/bin/dpkg-query")
-        .args(["-W", "-f=${Status}\n${Version}\n", PACKAGE])
-        .output()
-        .map_err(shell_error)?;
-    let expected = format!("install ok installed\n{version}");
-    Ok(installed.status.success()
-        && String::from_utf8_lossy(&installed.stdout).trim_end() == expected)
-}
-
-#[cfg(target_os = "linux")]
-fn install_rpm_with_packagekit(path: &std::path::Path) -> Result<bool> {
-    const PACKAGE: &str = "quark-drive-lite";
-    let query = |fmt: &str| {
-        std::process::Command::new("/usr/bin/rpm")
-            .args(["-qp", "--qf", fmt])
-            .arg(path)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|value| value.trim().to_owned())
-    };
-    let raw_version = query("%{VERSION}")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
-    let normalized = raw_version.replace('~', "-");
-    if !quark_core::hub::version_is_newer(&normalized, env!("CARGO_PKG_VERSION")) {
-        return Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"));
-    }
-    if query("%{NAME}").as_deref() != Some(PACKAGE) {
-        return Err(Error::new(
-            "INVALID_MANIFEST",
-            "更新包与系统已安装的软件不一致",
-        ));
-    }
-    let mut command = std::process::Command::new("/usr/bin/pkcon");
-    command.args(["--noninteractive", "--allow-untrusted"]);
-    if !normalized.contains('-') && env!("CARGO_PKG_VERSION").starts_with(&format!("{normalized}-")) {
-        command.arg("--allow-downgrade");
-    }
-    let status = command
-        .arg("install-local")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(shell_error)?;
-    if !status.success() {
-        return Ok(false);
-    }
-    let installed = std::process::Command::new("/usr/bin/rpm")
-        .args(["-q", "--qf", "%{VERSION}\n", PACKAGE])
-        .output()
-        .map_err(shell_error)?;
-    Ok(installed.status.success()
-        && String::from_utf8_lossy(&installed.stdout).trim() == raw_version)
-}
-
-async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
+pub(crate) async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
     let action = native_text(if reveal { "reveal" } else { "open" });
     if !path.is_absolute() || !path.try_exists().map_err(|e| file_action_error(action, &e))? {
         return Err(Error::new("NOT_FOUND", native_text("not_found")));
@@ -1806,23 +937,30 @@ async fn open_local(path: PathBuf, reveal: bool) -> Result<Value> {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
+                // When the target itself is a directory (e.g. file moved/deleted and
+                // transfer.openItem fell back to local_dir), open it directly instead
+                // of asking explorer.exe to /select it inside its parent.
+                if path.is_dir() {
+                    return open::that(&path).map_err(|e| file_action_error(action, &e));
+                }
                 let explorer = std::env::var_os("SystemRoot")
                     .filter(|p| std::path::Path::new(p).is_absolute())
                     .map(|p| PathBuf::from(p).join("explorer.exe"))
                     .filter(|p| p.is_file())
                     .unwrap_or_else(|| PathBuf::from("explorer.exe"));
-                let arg = windows_explorer_select_arg(&path)?;
-                let status = std::process::Command::new(explorer)
-                    .raw_arg(&arg)
-                    .status()
-                    .map_err(|e| file_action_error(action, &e))?;
-                if !(status.success() || windows_explorer_exit_ok(status.code())) {
-                    return Err(Error::new(
-                        "SYSTEM",
-                        status.code().map_or_else(|| action.to_string(), |code| format!("{action} ({code})")),
-                    ));
+                let select_ok = windows_explorer_select_arg(&path).ok().is_some_and(|arg| {
+                    std::process::Command::new(&explorer)
+                        .raw_arg(&arg)
+                        .status()
+                        .is_ok_and(|status| {
+                            status.success() || windows_explorer_exit_ok(status.code())
+                        })
+                });
+                if select_ok {
+                    return Ok(());
                 }
-                return Ok(());
+                let fallback_dir = path.parent().unwrap_or(&path);
+                return open::that(fallback_dir).map_err(|e| file_action_error(action, &e));
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -2024,7 +1162,10 @@ fn finish_session(profile: &std::path::Path) {
 fn main() {
     let begun = std::time::Instant::now();
     #[cfg(target_os = "linux")]
-    linux_desktop::configure_rendering();
+    {
+        linux_desktop::handle_cli_flags_and_exit_if_requested();
+        linux_desktop::configure_rendering();
+    }
     let context=tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = {
@@ -2062,10 +1203,14 @@ fn main() {
             });
         })
         .register_uri_scheme_protocol("qdl-ui", |ctx, request| {
-            let profile = ctx
-                .app_handle()
-                .try_state::<State>()
-                .map(|s| s.core.profile_dir());
+            let trusted_view = ctx.webview_label() == "main";
+            let profile = if trusted_view {
+                ctx.app_handle()
+                    .try_state::<State>()
+                    .map(|s| s.core.profile_dir())
+            } else {
+                None
+            };
             if let Some(dir) = profile {
                 if let Some((bytes, mime)) =
                     quark_core::hot_ui::read_verified_asset(&dir, request.uri().path())
@@ -2193,6 +1338,7 @@ fn main() {
                 }
             }
             quark_core::diagnostics::install_panic_breadcrumb(profile.clone());
+            prune_stale_package_dirs(&profile);
             let core_start = std::time::Instant::now();
             let core = match Core::open(profile.clone()) {
                 Ok(c) => c,
@@ -2251,7 +1397,8 @@ fn main() {
                 hot_ui_generation: Arc::new(AtomicU64::new(0)),
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 login: Arc::new(WebLogin::default()),
-                logging_out: Arc::new(AtomicBool::new(false)),
+                logging_out: Arc::new(AtomicUsize::new(0)),
+                update_installing: Arc::new(AtomicBool::new(false)),
                 account_control: Arc::new(tokio::sync::Mutex::new(())),
                 profile_location: Arc::new(profile_location),
                 managed_update_package: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2259,6 +1406,8 @@ fn main() {
                 linux_runtime: linux_desktop::runtime_info(),
                 _profile_lock: Arc::new(profile_lock),
             };
+            #[cfg(target_os = "linux")]
+            linux_desktop::print_terminal_startup_hint(&profile, &state.linux_runtime);
             let main_window = app
                 .get_webview_window("main")
                 .unwrap_or_else(|| exit_startup_gracefully(app, false, native_text("desktop_init")));
@@ -2411,6 +1560,7 @@ fn main() {
                                 }
                             }
                             let handle = app.clone();
+                            let profile_dir = app.state::<State>().core.profile_dir();
                             let manager = app.state::<State>().transfers.clone();
                             let agent = app.state::<State>().agent.clone();
                             let features = app.state::<State>().features.clone();
@@ -2439,6 +1589,9 @@ fn main() {
                                     async { features.shutdown().await; agent.stop().await; },
                                 )
                                 .await;
+                                // Clear the clean-exit marker BEFORE handle.exit(0) too, because
+                                // RunEvent::Exit may be skipped on Linux GTK or OS shutdown paths.
+                                finish_session(&profile_dir);
                                 done.store(true, Ordering::SeqCst);
                                 handle.exit(0);
                             });
@@ -2497,6 +1650,10 @@ mod tests {
         assert_eq!(
             windows_explorer_select_arg(Path::new(r"C:\")).unwrap(),
             r"/select,C:\"
+        );
+        assert_eq!(
+            windows_explorer_select_arg(Path::new(r"C:\Downloads/sub dir/video.mp4")).unwrap(),
+            r#"/select,"C:\Downloads\sub dir\video.mp4""#
         );
         // 拒绝内嵌引号、换行、回车与 NUL
         for bad in [

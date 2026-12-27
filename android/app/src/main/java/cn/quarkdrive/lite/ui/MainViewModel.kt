@@ -1,0 +1,1011 @@
+package cn.quarkdrive.lite.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import cn.quarkdrive.lite.QuarkApplication
+import cn.quarkdrive.lite.bridge.QuarkApiException
+import cn.quarkdrive.lite.data.*
+import cn.quarkdrive.lite.service.TransferForegroundService
+import cn.quarkdrive.lite.storage.ShareLinkDetector
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+enum class MainTab(val id: String, val label: String) {
+    FILES("files", "文件"),
+    TRANSFERS("transfers", "传输"),
+    SHARE("share", "外链"),
+    SETTINGS("settings", "设置"),
+}
+
+data class BreadcrumbItem(val fid: String, val name: String)
+
+data class FeatureEnablePrompt(
+    val featureKey: String,
+    val featureTitle: String,
+    val reason: String,
+    val onConfirm: () -> Unit,
+)
+
+data class FilesUiState(
+    val breadcrumbs: List<BreadcrumbItem> = listOf(BreadcrumbItem("0", "全部文件")),
+    val items: List<DriveFile> = emptyList(),
+    val total: Int = 0,
+    val page: Int = 1,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val gridMode: Boolean = false,
+    val sortSpec: String = "file_type:asc,file_name:asc",
+    val searchQuery: String = "",
+    val isSearchMode: Boolean = false,
+    val selectedFids: Set<String> = emptySet(),
+    val error: String? = null,
+) {
+    val currentFid: String get() = breadcrumbs.lastOrNull()?.fid ?: "0"
+    val hasMore: Boolean get() = items.size < total
+    val selectionMode: Boolean get() = selectedFids.isNotEmpty()
+}
+
+data class ShareUiState(
+    val inputUrl: String = "",
+    val passcode: String = "",
+    val loading: Boolean = false,
+    val inspected: ShareInspectResult? = null,
+    val shareBreadcrumbs: List<BreadcrumbItem> = listOf(BreadcrumbItem("0", "分享根目录")),
+    val selectedShareFids: Set<String> = emptySet(),
+    val myShares: List<MyShareRecord> = emptyList(),
+    val loadingMyShares: Boolean = false,
+    val error: String? = null,
+)
+
+data class CloudToolsUiState(
+    val activeModal: String? = null, // "storage" | "recycle" | "archive" | "features" | "diagnostics"
+    val storageCategories: List<StorageCategoryItem> = emptyList(),
+    val recycleItems: List<RecycleItem> = emptyList(),
+    val selectedRecycleIds: Set<String> = emptySet(),
+    val archiveFile: DriveFile? = null,
+    val archivePassword: String = "",
+    val archivePath: String = "/",
+    val archiveEntries: List<ArchiveEntry> = emptyList(),
+    val diagLogs: List<DiagLogEntry> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as QuarkApplication
+    val repo = app.repository
+    val storage = app.storageHelper
+
+    val appInfo: StateFlow<AppInfo> = repo.appInfo
+    val auth: StateFlow<AuthStatus> = repo.auth
+    val settings: StateFlow<JSONObject> = repo.settings
+    val transfers: StateFlow<List<TransferTask>> = repo.transfers
+    val transferSummary: StateFlow<TransferSummary> = repo.transferSummary
+
+    private val _initialized = MutableStateFlow(false)
+    val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
+
+    private val _initError = MutableStateFlow<String?>(null)
+    val initError: StateFlow<String?> = _initError.asStateFlow()
+
+    private val _activeTab = MutableStateFlow(MainTab.FILES)
+    val activeTab: StateFlow<MainTab> = _activeTab.asStateFlow()
+
+    private val _files = MutableStateFlow(FilesUiState())
+    val files: StateFlow<FilesUiState> = _files.asStateFlow()
+
+    private val _share = MutableStateFlow(ShareUiState())
+    val share: StateFlow<ShareUiState> = _share.asStateFlow()
+
+    private val _cloudTools = MutableStateFlow(CloudToolsUiState())
+    val cloudTools: StateFlow<CloudToolsUiState> = _cloudTools.asStateFlow()
+
+    private val _qrSession = MutableStateFlow<QrSession?>(null)
+    val qrSession: StateFlow<QrSession?> = _qrSession.asStateFlow()
+
+    private val _previewSession = MutableStateFlow<PreviewSession?>(null)
+    val previewSession: StateFlow<PreviewSession?> = _previewSession.asStateFlow()
+
+    private val _clipboardShare = MutableStateFlow<ShareLinkDetector.DetectedShare?>(null)
+    val clipboardShare: StateFlow<ShareLinkDetector.DetectedShare?> = _clipboardShare.asStateFlow()
+
+    private val _featurePrompt = MutableStateFlow<FeatureEnablePrompt?>(null)
+    val featurePrompt: StateFlow<FeatureEnablePrompt?> = _featurePrompt.asStateFlow()
+
+    private val _fileDetail = MutableStateFlow<Pair<DriveFile, JSONObject?>?>(null)
+    val fileDetail: StateFlow<Pair<DriveFile, JSONObject?>?> = _fileDetail.asStateFlow()
+
+    private val _snackbar = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val snackbar: SharedFlow<String> = _snackbar.asSharedFlow()
+
+    private var qrPollJob: Job? = null
+    private var transferSyncJob: Job? = null
+    private var lastDetectedClipboardUrl: String? = null
+
+    init {
+        boot()
+    }
+
+    fun boot() {
+        viewModelScope.launch {
+            _initError.value = null
+            runCatching {
+                repo.initialize(
+                    profileDir = app.profileDir.absolutePath,
+                    downloadDir = app.downloadDir.absolutePath,
+                    cacheDir = app.cacheRootDir.absolutePath,
+                )
+            }.onSuccess {
+                _initialized.value = true
+                startTransferPolling()
+                if (repo.auth.value.loggedIn) {
+                    loadDirectory("0", resetBreadcrumbs = true)
+                }
+            }.onFailure { err ->
+                _initError.value = err.message ?: "Rust 内核启动失败"
+            }
+        }
+    }
+
+    private fun startTransferPolling() {
+        transferSyncJob?.cancel()
+        transferSyncJob = viewModelScope.launch {
+            while (isActive) {
+                runCatching { repo.syncTransfers(force = false) }
+                val summary = repo.transferSummary.value
+                if (summary.active > 0) {
+                    TransferForegroundService.ensureStarted(app)
+                }
+                delay(if (summary.active > 0) 600L else 2800L)
+            }
+        }
+    }
+
+    fun selectTab(tab: MainTab) {
+        _activeTab.value = tab
+        if (tab == MainTab.TRANSFERS) {
+            viewModelScope.launch { runCatching { repo.syncTransfers(force = true) } }
+        }
+    }
+
+    fun toast(msg: String) {
+        _snackbar.tryEmit(msg)
+    }
+
+    fun checkClipboardForShare() {
+        if (!auth.value.loggedIn) return
+        if (!settings.value.optBoolean("clipboardShareDetect", true)) return
+        val detected = storage.readClipboardShare() ?: return
+        if (detected.url == lastDetectedClipboardUrl) return
+        lastDetectedClipboardUrl = detected.url
+        _clipboardShare.value = detected
+    }
+
+    fun dismissClipboardShare() {
+        _clipboardShare.value = null
+    }
+
+    fun openShareFromLink(rawText: String, passcode: String = "") {
+        _clipboardShare.value = null
+        _activeTab.value = MainTab.SHARE
+        _share.update { it.copy(inputUrl = rawText, passcode = passcode, error = null) }
+        inspectCurrentShare()
+    }
+
+    // ---- Auth ----
+
+    fun loginWithCookie(cookie: String, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            runCatching { repo.loginWithCookieString(cookie) }
+                .onSuccess { status ->
+                    toast(if (status.nickname.isNotBlank()) "欢迎回来，${status.nickname}" else "登录成功")
+                    loadDirectory("0", resetBreadcrumbs = true)
+                    onDone(true)
+                }
+                .onFailure { err ->
+                    toast("登录失败：${err.message}")
+                    onDone(false)
+                }
+        }
+    }
+
+    fun loginWithWebViewCookies(cookies: JSONArray, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            runCatching { repo.loginWithCookiesJson(cookies) }
+                .onSuccess { status ->
+                    toast(if (status.nickname.isNotBlank()) "已登录：${status.nickname}" else "登录成功")
+                    loadDirectory("0", resetBreadcrumbs = true)
+                    onDone(true)
+                }
+                .onFailure { err ->
+                    toast("同步登录态失败：${err.message}")
+                    onDone(false)
+                }
+        }
+    }
+
+    fun startQrLogin() {
+        cancelQrLogin()
+        viewModelScope.launch {
+            runCatching { repo.startQrLogin() }
+                .onSuccess { session ->
+                    _qrSession.value = session
+                    qrPollJob = viewModelScope.launch {
+                        while (isActive) {
+                            delay(1800L)
+                            val pollRes = runCatching { repo.pollQrLogin(session.flowId) }.getOrNull() ?: continue
+                            when (pollRes.optString("state")) {
+                                "ok" -> {
+                                    _qrSession.value = null
+                                    toast("扫码登录成功")
+                                    loadDirectory("0", resetBreadcrumbs = true)
+                                    break
+                                }
+                                "scanned" -> {
+                                    _qrSession.update { it?.copy(statusText = "已扫码，请在夸克手机端点击确认登录") }
+                                }
+                                "expired" -> {
+                                    _qrSession.update { it?.copy(statusText = "二维码已过期，请点击刷新") }
+                                    break
+                                }
+                                "canceled", "error" -> {
+                                    _qrSession.update {
+                                        it?.copy(statusText = pollRes.optString("message", "扫码失败，请重试"))
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    toast("获取二维码失败：${err.message}")
+                }
+        }
+    }
+
+    fun cancelQrLogin() {
+        qrPollJob?.cancel()
+        qrPollJob = null
+        val cur = _qrSession.value
+        _qrSession.value = null
+        if (cur != null) {
+            viewModelScope.launch { repo.cancelQrLogin(cur.flowId) }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            runCatching { repo.logout() }
+                .onSuccess {
+                    _files.value = FilesUiState()
+                    _share.value = ShareUiState()
+                    toast("已退出登录")
+                }
+                .onFailure { toast("退出失败：${it.message}") }
+        }
+    }
+
+    fun refreshProfileAndQuota() {
+        viewModelScope.launch {
+            runCatching { repo.refreshAuth(withProfileAndQuota = true) }
+        }
+    }
+
+    // ---- Files ----
+
+    fun loadFromLibrary(fid: String, name: String) {
+        loadDirectory(fid, name, resetBreadcrumbs = true, fromLibrary = true)
+    }
+
+    fun loadDirectory(fid: String, name: String? = null, resetBreadcrumbs: Boolean = false, fromLibrary: Boolean = false) {
+        viewModelScope.launch {
+            val newCrumbs = when {
+                fromLibrary && fid != "0" -> listOf(BreadcrumbItem("0", "全部文件"), BreadcrumbItem(fid, name ?: "所在目录"))
+                resetBreadcrumbs -> listOf(BreadcrumbItem("0", "全部文件"))
+                name != null -> {
+                    val cur = _files.value.breadcrumbs
+                    val existingIdx = cur.indexOfFirst { it.fid == fid }
+                    if (existingIdx >= 0) cur.take(existingIdx + 1)
+                    else cur + BreadcrumbItem(fid, name)
+                }
+                else -> _files.value.breadcrumbs
+            }
+            _files.update {
+                it.copy(
+                    breadcrumbs = newCrumbs,
+                    loading = true,
+                    isSearchMode = false,
+                    selectedFids = emptySet(),
+                    error = null,
+                    page = 1,
+                )
+            }
+            runCatching { repo.listFiles(fid, page = 1, sort = _files.value.sortSpec) }
+                .onSuccess { (items, total) ->
+                    _files.update { it.copy(items = items, total = total, loading = false, page = 1) }
+                }
+                .onFailure { err ->
+                    _files.update { it.copy(loading = false, error = err.message ?: "加载失败") }
+                }
+        }
+    }
+
+    fun refreshCurrentDirectory() {
+        val state = _files.value
+        if (state.isSearchMode && state.searchQuery.isNotBlank()) {
+            search(state.searchQuery)
+        } else {
+            loadDirectory(state.currentFid)
+            refreshProfileAndQuota()
+        }
+    }
+
+    fun loadMoreFiles() {
+        val state = _files.value
+        if (state.loading || state.loadingMore || !state.hasMore) return
+        val nextPage = state.page + 1
+        viewModelScope.launch {
+            _files.update { it.copy(loadingMore = true) }
+            val result = runCatching {
+                if (state.isSearchMode) repo.searchFiles(state.searchQuery, page = nextPage)
+                else repo.listFiles(state.currentFid, page = nextPage, sort = state.sortSpec)
+            }
+            result.onSuccess { (more, total) ->
+                _files.update { cur ->
+                    val existingIds = cur.items.map { it.fid }.toHashSet()
+                    val dedup = cur.items + more.filter { it.fid !in existingIds }
+                    cur.copy(items = dedup, total = total, page = nextPage, loadingMore = false)
+                }
+            }.onFailure {
+                _files.update { it.copy(loadingMore = false) }
+            }
+        }
+    }
+
+    fun navigateUp(): Boolean {
+        val state = _files.value
+        if (state.selectionMode) {
+            clearSelection()
+            return true
+        }
+        if (state.isSearchMode) {
+            leaveSearch()
+            return true
+        }
+        if (state.breadcrumbs.size > 1) {
+            val target = state.breadcrumbs[state.breadcrumbs.size - 2]
+            loadDirectory(target.fid, target.name)
+            return true
+        }
+        return false
+    }
+
+    fun search(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            leaveSearch()
+            return
+        }
+        viewModelScope.launch {
+            _files.update {
+                it.copy(
+                    searchQuery = trimmed,
+                    isSearchMode = true,
+                    loading = true,
+                    selectedFids = emptySet(),
+                    error = null,
+                    page = 1,
+                )
+            }
+            runCatching { repo.searchFiles(trimmed, page = 1) }
+                .onSuccess { (items, total) ->
+                    _files.update { it.copy(items = items, total = total, loading = false, page = 1) }
+                }
+                .onFailure { err ->
+                    _files.update { it.copy(loading = false, error = err.message ?: "搜索失败") }
+                }
+        }
+    }
+
+    fun leaveSearch() {
+        _files.update { it.copy(searchQuery = "", isSearchMode = false) }
+        loadDirectory(_files.value.currentFid)
+    }
+
+    fun toggleGridMode() {
+        _files.update { it.copy(gridMode = !it.gridMode) }
+    }
+
+    fun setSortSpec(spec: String) {
+        _files.update { it.copy(sortSpec = spec) }
+        refreshCurrentDirectory()
+    }
+
+    fun toggleSelect(fid: String) {
+        _files.update { cur ->
+            val next = cur.selectedFids.toMutableSet()
+            if (!next.add(fid)) next.remove(fid)
+            cur.copy(selectedFids = next)
+        }
+    }
+
+    fun selectAllVisible() {
+        _files.update { cur -> cur.copy(selectedFids = cur.items.map { it.fid }.toSet()) }
+    }
+
+    fun clearSelection() {
+        _files.update { it.copy(selectedFids = emptySet()) }
+    }
+
+    fun createFolder(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.mkdir(_files.value.currentFid, clean) }
+                .onSuccess {
+                    toast("已创建文件夹「$clean」")
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("创建失败：${it.message}") }
+        }
+    }
+
+    fun renameFile(file: DriveFile, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty() || clean == file.name) return
+        viewModelScope.launch {
+            runCatching { repo.rename(file.fid, clean) }
+                .onSuccess {
+                    toast("已重命名为「$clean」")
+                    clearSelection()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("重命名失败：${it.message}") }
+        }
+    }
+
+    fun deleteFiles(fids: List<String>) {
+        if (fids.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.deleteFiles(fids) }
+                .onSuccess {
+                    toast("已移入回收站（${fids.size} 项）")
+                    clearSelection()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("删除失败：${it.message}") }
+        }
+    }
+
+    fun moveFiles(fids: List<String>, toPdirFid: String) {
+        viewModelScope.launch {
+            runCatching { repo.move(fids, toPdirFid) }
+                .onSuccess {
+                    toast("已移动 ${fids.size} 项")
+                    clearSelection()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("移动失败：${it.message}") }
+        }
+    }
+
+    fun copyFiles(fids: List<String>, toPdirFid: String) {
+        viewModelScope.launch {
+            runCatching { repo.copy(fids, toPdirFid) }
+                .onSuccess {
+                    toast("已复制 ${fids.size} 项")
+                    clearSelection()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("复制失败：${it.message}") }
+        }
+    }
+
+    fun openFileDetail(file: DriveFile) {
+        _fileDetail.value = file to null
+        viewModelScope.launch {
+            val detail = runCatching {
+                if (file.isDir) repo.folderStats(file.fid) else repo.fileInfo(file.fid)
+            }.getOrNull()
+            if (_fileDetail.value?.first?.fid == file.fid) _fileDetail.value = file to detail
+        }
+    }
+
+    fun closeFileDetail() {
+        _fileDetail.value = null
+    }
+
+    // ---- Upload / Download / Transfers ----
+
+    fun downloadFiles(files: List<DriveFile>) {
+        val targets = files.filter { !it.isDir }
+        if (targets.isEmpty()) {
+            toast("请先选择要下载的文件")
+            return
+        }
+        viewModelScope.launch {
+            runCatching { repo.enqueueDownload(targets) }
+                .onSuccess {
+                    TransferForegroundService.ensureStarted(app)
+                    toast("已添加 ${targets.size} 个下载任务")
+                    clearSelection()
+                }
+                .onFailure { toast("添加下载失败：${it.message}") }
+        }
+    }
+
+    fun uploadUris(uris: List<Uri>, targetPdirFid: String = _files.value.currentFid) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            toast("正在准备上传 ${uris.size} 个文件…")
+            val stagingRoot = File(appInfo.value.stagingDir.ifBlank { File(app.cacheRootDir, "upload-staging").absolutePath })
+            runCatching {
+                val staged = storage.stageUrisForUpload(uris, stagingRoot)
+                if (staged.isEmpty()) error("未读取到有效文件内容")
+                repo.enqueueUpload(staged, targetPdirFid)
+                staged.size
+            }.onSuccess { count ->
+                TransferForegroundService.ensureStarted(app)
+                toast("已加入上传队列（$count 个文件）")
+            }.onFailure { err ->
+                toast("准备上传失败：${err.message}")
+            }
+        }
+    }
+
+    fun uploadDocumentTree(treeUri: Uri, targetPdirFid: String = _files.value.currentFid) {
+        viewModelScope.launch {
+            toast("正在扫描文件夹准备上传…")
+            val stagingRoot = File(appInfo.value.stagingDir.ifBlank { File(app.cacheRootDir, "upload-staging").absolutePath })
+            runCatching {
+                val stagedDir = storage.stageDocumentTreeForUpload(treeUri, stagingRoot)
+                    ?: error("无法读取所选文件夹")
+                repo.enqueueUpload(listOf(stagedDir), targetPdirFid)
+            }.onSuccess {
+                TransferForegroundService.ensureStarted(app)
+                toast("文件夹已加入上传队列")
+            }.onFailure { err ->
+                toast("文件夹上传失败：${err.message}")
+            }
+        }
+    }
+
+    fun transferAction(action: String, id: String? = null, ids: List<String>? = null) {
+        viewModelScope.launch {
+            runCatching { repo.transferAction(action, id, ids) }
+                .onFailure { toast("操作失败：${it.message}") }
+        }
+    }
+
+    fun exportTaskToDownloads(task: TransferTask) {
+        viewModelScope.launch {
+            runCatching { storage.exportToPublicDownloads(task.localPath) }
+                .onSuccess { uri ->
+                    if (uri != null) toast("已导出到系统「下载/QuarkDriveLite」目录")
+                    else toast("本地文件不存在或已被移除")
+                }
+                .onFailure { toast("导出失败：${it.message}") }
+        }
+    }
+
+    // ---- Preview ----
+
+    fun openPreview(file: DriveFile, quality: String? = null) {
+        viewModelScope.launch {
+            runCatching { repo.openPreview(file, quality) }
+                .onSuccess { session ->
+                    val siblingImages = if (session.kind == "image" &&
+                        settings.value.optBoolean("imageGallery", true) &&
+                        _files.value.items.any { it.fid == file.fid }) {
+                        _files.value.items.filter { it.isImage && it.pdirFid == file.pdirFid }
+                    } else emptyList()
+                    val idx = siblingImages.indexOfFirst { it.fid == file.fid }.coerceAtLeast(0)
+                    _previewSession.value = session.copy(
+                        siblingImages = siblingImages,
+                        currentImageIndex = idx,
+                    )
+                }
+                .onFailure { err ->
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        val (key, title) = when {
+                            file.isImage -> "imagePreview" to "在线图片浏览"
+                            file.isDocument -> "documentPreview" to "在线文档预览"
+                            file.isText -> "textPreview" to "在线文本阅读"
+                            else -> "mediaPlayback" to "在线音视频播放"
+                        }
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = key,
+                            featureTitle = title,
+                            reason = "当前为极简模式，「$title」尚未开启。是否立即开启并打开「${file.name}」？",
+                            onConfirm = {
+                                enableFeatureAndRun(key) { openPreview(file, quality) }
+                            },
+                        )
+                    } else {
+                        toast("无法预览：${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun switchPreviewQuality(quality: String) {
+        val cur = _previewSession.value ?: return
+        val file = DriveFile(cur.fid, "0", cur.name, false, cur.size, 0, 0, 0, cur.mime, "")
+        viewModelScope.launch {
+            repo.closePreview(cur.ticket)
+            openPreview(file, quality)
+        }
+    }
+
+    fun switchPreviewImage(index: Int) {
+        val cur = _previewSession.value ?: return
+        val target = cur.siblingImages.getOrNull(index) ?: return
+        viewModelScope.launch {
+            repo.closePreview(cur.ticket)
+            openPreview(target)
+        }
+    }
+
+    fun playNextMediaInFolder() {
+        val cur = _previewSession.value ?: return
+        if (cur.kind != "video" && cur.kind != "audio") return
+        val current = _files.value.items.find { it.fid == cur.fid } ?: return
+        val siblings = _files.value.items.filter { it.pdirFid == current.pdirFid && (if (cur.kind == "video") it.isVideo else it.isAudio) }
+        val idx = siblings.indexOfFirst { it.fid == cur.fid }
+        val next = if (idx >= 0) siblings.getOrNull(idx + 1) else null
+        if (next != null) {
+            toast("即将连播：${next.name}")
+            viewModelScope.launch {
+                repo.closePreview(cur.ticket)
+                openPreview(next, cur.activeQuality.ifBlank { null })
+            }
+        }
+    }
+
+    fun closePreview() {
+        val cur = _previewSession.value ?: return
+        _previewSession.value = null
+        viewModelScope.launch { repo.closePreview(cur.ticket) }
+    }
+
+    fun dismissFeaturePrompt() {
+        _featurePrompt.value = null
+    }
+
+    fun enableFeatureAndRun(featureKey: String, action: () -> Unit) {
+        _featurePrompt.value = null
+        viewModelScope.launch {
+            runCatching { repo.updateSettings(JSONObject().put(featureKey, true)) }
+                .onSuccess {
+                    toast("已开启该功能模块")
+                    action()
+                }
+                .onFailure { toast("开启失败：${it.message}") }
+        }
+    }
+
+    // ---- Share Links ----
+
+    fun updateShareInputs(url: String? = null, passcode: String? = null) {
+        _share.update { cur ->
+            cur.copy(
+                inputUrl = url ?: cur.inputUrl,
+                passcode = passcode ?: cur.passcode,
+                error = null,
+            )
+        }
+    }
+
+    fun inspectCurrentShare(pdirFid: String = "0", folderName: String? = null) {
+        val raw = _share.value.inputUrl.trim()
+        if (raw.isEmpty()) {
+            toast("请先粘贴夸克网盘分享链接")
+            return
+        }
+        viewModelScope.launch {
+            _share.update { it.copy(loading = true, error = null) }
+            runCatching {
+                val parsed = repo.parseShare(raw)
+                val effectivePass = _share.value.passcode.trim().ifBlank { parsed.passcode }
+                val stoken = if (pdirFid != "0") _share.value.inspected?.stoken.orEmpty() else ""
+                val result = repo.inspectShare(parsed.pwdId, effectivePass, pdirFid, stoken)
+                Triple(result, effectivePass, parsed.pwdId)
+            }.onSuccess { (res, pass, _) ->
+                val crumbs = when {
+                    pdirFid == "0" -> listOf(BreadcrumbItem("0", res.title.ifBlank { "分享根目录" }))
+                    folderName != null -> {
+                        val cur = _share.value.shareBreadcrumbs
+                        val idx = cur.indexOfFirst { it.fid == pdirFid }
+                        if (idx >= 0) cur.take(idx + 1) else cur + BreadcrumbItem(pdirFid, folderName)
+                    }
+                    else -> _share.value.shareBreadcrumbs
+                }
+                _share.update {
+                    it.copy(
+                        passcode = pass,
+                        inspected = res,
+                        shareBreadcrumbs = crumbs,
+                        selectedShareFids = emptySet(),
+                        loading = false,
+                    )
+                }
+            }.onFailure { err ->
+                if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                    _share.update { it.copy(loading = false) }
+                    _featurePrompt.value = FeatureEnablePrompt(
+                        featureKey = "shareLinksEnabled",
+                        featureTitle = "外链导入与免转存直下",
+                        reason = "当前尚未开启「外链导入」模块，是否立即开启并解析该分享链接？",
+                        onConfirm = { enableFeatureAndRun("shareLinksEnabled") { inspectCurrentShare(pdirFid, folderName) } },
+                    )
+                } else {
+                    _share.update { it.copy(loading = false, error = err.message ?: "解析分享链接失败") }
+                }
+            }
+        }
+    }
+
+    fun toggleShareSelect(fid: String) {
+        _share.update { cur ->
+            val next = cur.selectedShareFids.toMutableSet()
+            if (!next.add(fid)) next.remove(fid)
+            cur.copy(selectedShareFids = next)
+        }
+    }
+
+    fun saveSelectedShareToDrive(toPdirFid: String) {
+        val state = _share.value
+        val inspected = state.inspected ?: return
+        val targets = if (state.selectedShareFids.isEmpty()) inspected.files
+        else inspected.files.filter { it.fid in state.selectedShareFids }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.saveShareFiles(inspected.pwdId, inspected.stoken, targets, toPdirFid) }
+                .onSuccess {
+                    toast("已提交 ${targets.size} 项转存请求")
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("转存失败：${it.message}") }
+        }
+    }
+
+    fun directDownloadSelectedShare() {
+        val state = _share.value
+        val inspected = state.inspected ?: return
+        val targets = if (state.selectedShareFids.isEmpty()) inspected.files
+        else inspected.files.filter { it.fid in state.selectedShareFids }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.directDownloadShareFiles(inspected.pwdId, inspected.stoken, targets) }
+                .onSuccess {
+                    TransferForegroundService.ensureStarted(app)
+                    toast("已添加 ${targets.size} 项免转存直连下载")
+                    _activeTab.value = MainTab.TRANSFERS
+                }
+                .onFailure { toast("直连下载失败：${it.message}") }
+        }
+    }
+
+    fun loadMyShares() {
+        viewModelScope.launch {
+            _share.update { it.copy(loadingMyShares = true) }
+            runCatching { repo.listMyShares() }
+                .onSuccess { list -> _share.update { it.copy(myShares = list, loadingMyShares = false) } }
+                .onFailure { err ->
+                    _share.update { it.copy(loadingMyShares = false) }
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = "myShares",
+                            featureTitle = "我的分享",
+                            reason = "查看「我的分享」需要开启我的分享，是否立即开启？",
+                            onConfirm = { enableFeatureAndRun("myShares") { loadMyShares() } },
+                        )
+                    } else {
+                        toast("读取我的分享失败：${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun createShareForSelected(title: String, expiredType: Int, passcode: String) {
+        val selected = _files.value.selectedFids.toList()
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.createShareLink(selected, title, expiredType, passcode) }
+                .onSuccess { res ->
+                    val url = if (!res.isNull("url")) res.optString("url") else ""
+                    if (url.isBlank()) {
+                        toast("分享已提交，请到「我的分享」查看链接")
+                        return@onSuccess
+                    }
+                    val pwd = res.optString("passcode", passcode)
+                    val copyStr = if (pwd.isNotBlank()) "链接：$url 提取码：$pwd" else url
+                    if (copyStr.isNotBlank()) {
+                        storage.copyText("夸克分享链接", copyStr)
+                        toast("分享创建成功，链接已复制到剪贴板")
+                    } else {
+                        toast("分享创建成功")
+                    }
+                    clearSelection()
+                }
+                .onFailure { err ->
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = "myShares",
+                            featureTitle = "我的分享",
+                            reason = "需要先开启「我的分享」。开启后请重新确认分享内容。",
+                            onConfirm = { enableFeatureAndRun("myShares") {} },
+                        )
+                    } else {
+                        toast("创建分享失败：${err.message}")
+                    }
+                }
+        }
+    }
+
+    // ---- Cloud Tools & Settings ----
+
+    fun openStorageBreakdown() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "storage", loading = true)
+        viewModelScope.launch {
+            runCatching { repo.storageBreakdown() }
+                .onSuccess { list -> _cloudTools.update { it.copy(storageCategories = list, loading = false) } }
+                .onFailure { err ->
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        _cloudTools.value = CloudToolsUiState()
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = "storageBreakdownEnabled",
+                            featureTitle = "空间占用分类明细",
+                            reason = "是否开启「空间占用分类明细」查看各类文件容量分布？",
+                            onConfirm = { enableFeatureAndRun("storageBreakdownEnabled") { openStorageBreakdown() } },
+                        )
+                    } else {
+                        _cloudTools.update { it.copy(loading = false, error = err.message) }
+                    }
+                }
+        }
+    }
+
+    fun openRecycleBin() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "recycle", loading = true)
+        viewModelScope.launch {
+            runCatching { repo.listRecycle() }
+                .onSuccess { list -> _cloudTools.update { it.copy(recycleItems = list, loading = false) } }
+                .onFailure { err ->
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        _cloudTools.value = CloudToolsUiState()
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = "recycleBinEnabled",
+                            featureTitle = "回收站管理",
+                            reason = "是否开启「回收站管理」查看并恢复已删除文件？",
+                            onConfirm = { enableFeatureAndRun("recycleBinEnabled") { openRecycleBin() } },
+                        )
+                    } else {
+                        _cloudTools.update { it.copy(loading = false, error = err.message) }
+                    }
+                }
+        }
+    }
+
+    fun restoreRecycleItems(recordIds: List<String>) {
+        if (recordIds.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repo.restoreRecycle(recordIds) }
+                .onSuccess {
+                    toast("已提交 ${recordIds.size} 项还原请求")
+                    openRecycleBin()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("还原失败：${it.message}") }
+        }
+    }
+
+    fun clearRecycleBin() {
+        viewModelScope.launch {
+            runCatching { repo.clearRecycle() }
+                .onSuccess {
+                    toast("已提交清空请求")
+                    openRecycleBin()
+                }
+                .onFailure { toast("清空失败：${it.message}") }
+        }
+    }
+
+    fun openArchive(file: DriveFile, pwd: String = "", path: String = "/") {
+        _cloudTools.value = CloudToolsUiState(
+            activeModal = "archive",
+            archiveFile = file,
+            archivePassword = pwd,
+            archivePath = path,
+            loading = true,
+        )
+        viewModelScope.launch {
+            runCatching { repo.listArchive(file.fid, pwd, path) }
+                .onSuccess { list -> _cloudTools.update { it.copy(archiveEntries = list, loading = false) } }
+                .onFailure { err ->
+                    if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
+                        _cloudTools.value = CloudToolsUiState()
+                        _featurePrompt.value = FeatureEnablePrompt(
+                            featureKey = "cloudArchiveEnabled",
+                            featureTitle = "压缩包云解压",
+                            reason = "是否开启「压缩包云解压」在线浏览并解压压缩包？",
+                            onConfirm = { enableFeatureAndRun("cloudArchiveEnabled") { openArchive(file, pwd, path) } },
+                        )
+                    } else {
+                        _cloudTools.update { it.copy(loading = false, error = err.message) }
+                    }
+                }
+        }
+    }
+
+    fun extractCurrentArchive(toPdirFid: String) {
+        val st = _cloudTools.value
+        val file = st.archiveFile ?: return
+        viewModelScope.launch {
+            runCatching { repo.extractArchive(file.fid, toPdirFid, st.archivePassword) }
+                .onSuccess {
+                    toast("已提交云端解压任务")
+                    closeCloudToolsModal()
+                    refreshCurrentDirectory()
+                }
+                .onFailure { toast("云解压失败：${it.message}") }
+        }
+    }
+
+    fun openFeatureManager() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "features")
+    }
+
+    fun openDiagnostics() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "diagnostics", loading = true)
+        viewModelScope.launch {
+            runCatching { repo.diagnosticsLogs() }
+                .onSuccess { logs -> _cloudTools.update { it.copy(diagLogs = logs, loading = false) } }
+                .onFailure { err -> _cloudTools.update { it.copy(loading = false, error = err.message) } }
+        }
+    }
+
+    fun closeCloudToolsModal() {
+        _cloudTools.value = CloudToolsUiState()
+    }
+
+    fun selectDownloadChannel(fast: Boolean) {
+        if (fast && !auth.value.loggedIn) return toast("请先登录网盘")
+        val patch = JSONObject().put("downloadChannel", if (fast) "fast" else "standard")
+        repo.sessionGeneration?.let { patch.put("channelGeneration", it) }
+        viewModelScope.launch {
+            runCatching { repo.updateSettings(patch) }
+                .onFailure { toast(it.message ?: "无法切换下载通道") }
+        }
+    }
+
+    fun updateSetting(key: String, value: Any) {
+        viewModelScope.launch {
+            runCatching { repo.updateSettings(JSONObject().put(key, value)) }
+                .onFailure { toast("保存设置失败：${it.message}") }
+        }
+    }
+
+    fun applyFeaturePreset(mode: String) {
+        viewModelScope.launch {
+            runCatching { repo.applyFeaturePreset(mode) }
+                .onSuccess { toast("已应用功能预设") }
+                .onFailure { toast("应用预设失败：${it.message}") }
+        }
+    }
+
+    override fun onCleared() {
+        qrPollJob?.cancel()
+        transferSyncJob?.cancel()
+        super.onCleared()
+    }
+}

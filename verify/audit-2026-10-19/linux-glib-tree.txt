@@ -3,7 +3,7 @@ glib v0.18.5
 │   └── gtk v0.18.2
 │       ├── muda v0.20.0
 │       │   └── tauri v2.12.4
-│       │       └── quark-drive-lite-tauri v0.3.0-alpha.1 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/src-tauri)
+│       │       └── quark-drive-lite-tauri v0.3.0-alpha.1 (<workspace>/src-tauri)
 │       ├── tao v0.37.1
 │       │   └── tauri-runtime-wry v2.12.2
 │       │       └── tauri v2.12.4 (*)

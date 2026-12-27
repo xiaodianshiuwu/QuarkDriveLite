@@ -189,7 +189,15 @@ if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
     --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib-compat" \\
     "\$HERE/$sandbox_tool.real" "\$@"
 fi
-exec "\$HERE/$sandbox_tool.real" "\$@"
+for sys_bin in "/usr/bin/$sandbox_tool" "/bin/$sandbox_tool"; do
+  if [ -x "\$sys_bin" ]; then
+    exec "\$sys_bin" "\$@"
+  fi
+done
+exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
+  --inhibit-rpath "" \\
+  --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib-compat" \\
+  "\$HERE/$sandbox_tool.real" "\$@"
 STWRAP
       chmod 755 "$APPDIR/usr/bin/$sandbox_tool"
     else
@@ -244,13 +252,17 @@ def find_host(name):
             return os.path.realpath(p)
     return None
 
+compat_search_dirs = [
+    usr_lib,
+    os.path.join(usr_lib, "x86_64-linux-gnu"),
+    os.path.join(usr_lib, "webkit2gtk-4.1"),
+    os.path.join(usr_lib, "x86_64-linux-gnu", "webkit2gtk-4.1"),
+    compat_lib,
+]
+
 def bundled(name):
-    for root in (usr_lib, compat_lib):
-        if os.path.exists(os.path.join(root, name)):
-            return True
-    # Also check one level down (e.g., webkit2gtk-4.1/ or x86_64-linux-gnu/).
-    for dirpath, _, files in os.walk(usr_lib):
-        if name in files:
+    for d in compat_search_dirs:
+        if os.path.exists(os.path.join(d, name)):
             return True
     return False
 
@@ -330,7 +342,10 @@ for helper in "$REAL_WEBKIT_DIR"/*; do
     cat > "$helper" <<INPLACE
 #!/bin/sh
 HERE=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
-APPDIR=\$(cd "\$HERE/../../../.." && pwd)
+APPDIR="\$HERE"
+while [ "\$APPDIR" != "/" ] && [ ! -d "\$APPDIR/usr/lib-compat" ]; do
+  APPDIR=\$(dirname -- "\$APPDIR")
+done
 if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
   exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
     --inhibit-rpath "" \\
@@ -419,8 +434,24 @@ fi
 # relative to $APPDIR/usr, so switch working directory there before launching either mode.
 cd "$APPDIR/usr"
 
+for arg in "$@"; do
+  if [ "$arg" = "--qdl-compat-info" ]; then
+    echo "Quark Drive Lite AppImage 启动器诊断:"
+    echo "  宿主机 glibc : ${glibc_ver:-未知}"
+    echo "  加载模式     : $([ "$need_compat" -eq 1 ] && echo '内置隔离兼容运行时 (glibc/libstdc++/Mesa 私有栈)' || echo '宿主机原生高速运行时')"
+    echo "  强制兼容开关 : QDL_FORCE_COMPAT_LOADER=${QDL_FORCE_COMPAT_LOADER:-0}"
+    echo "  AppImage 挂载: $APPDIR"
+    echo "  更多参数     : 添加 --help 查看完整 Linux 排障与命令行教程"
+    exit 0
+  fi
+done
+
 if [ "$need_compat" -eq 0 ] && [ -x "$APPDIR/AppRun.native" ]; then
   exec "$APPDIR/AppRun.native" "$@"
+fi
+
+if [ -t 2 ] && [ -z "${QK_SMOKE_REPORT:-}" ]; then
+  echo "[QuarkDriveLite AppImage] 检测到宿主机环境 (glibc=${glibc_ver:-unknown})，已自动启用内置隔离兼容运行时（支持 --help / --linux-diagnostics 查看详情）。" >&2
 fi
 
 # Compat path: isolated private dynamic linker + software-rendered WebKitGTK.
@@ -431,7 +462,7 @@ export QDL_COMPAT_LOADER=1
 export WEBKIT_EXEC_PATH="$APPDIR/usr/libexec-compat/webkit2gtk-4.1"
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 export WEBKIT_DISABLE_COMPOSITING_MODE=1
-export GTK_DATA_PREFIX="$APPDIR"
+export GTK_DATA_PREFIX="$APPDIR/usr"
 export GTK_EXE_PREFIX="$APPDIR/usr"
 export GTK_THEME="${APPIMAGE_GTK_THEME:-Adwaita:light}"
 export GIO_EXTRA_MODULES="$APPDIR/usr/lib/gio/modules"
@@ -444,14 +475,24 @@ if [ -d "$APPDIR/usr/lib-compat/gconv" ]; then
   export GCONV_PATH="$APPDIR/usr/lib-compat/gconv"
 fi
 
-# Generate a relocatable Mesa software EGL ICD JSON pointing at the bundled libEGL_mesa.so.0.
-if [ -f "$APPDIR/usr/lib-compat/libEGL_mesa.so.0" ] && [ -d "$APPDIR/usr/lib-compat/dri" ]; then
+is_cli_only=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|-V|--version|--linux-diagnostics) is_cli_only=1 ;;
+  esac
+done
+
+mount_tag=$(basename "$APPDIR" | tr -cd 'A-Za-z0-9._-')
+[ -n "$mount_tag" ] || mount_tag="$$"
+
+# Generate a relocatable Mesa software EGL ICD JSON keyed by mount instance so concurrent launches never clobber.
+if [ "$is_cli_only" -eq 0 ] && [ -f "$APPDIR/usr/lib-compat/libEGL_mesa.so.0" ] && [ -d "$APPDIR/usr/lib-compat/dri" ]; then
   uid=$(id -u 2>/dev/null || echo 0)
   mesa_dir="${XDG_RUNTIME_DIR:-/tmp}/qdl-mesa-$uid"
   if mkdir -p "$mesa_dir" 2>/dev/null && chmod 700 "$mesa_dir" 2>/dev/null; then
     esc_lib=$(printf '%s' "$APPDIR/usr/lib-compat/libEGL_mesa.so.0" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    mesa_json="$mesa_dir/50_mesa.json"
-    mesa_tmp="$mesa_dir/50_mesa.json.$$"
+    mesa_json="$mesa_dir/50_mesa_${mount_tag}.json"
+    mesa_tmp="$mesa_json.$$"
     if printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "%s"\n  }\n}\n' "$esc_lib" > "$mesa_tmp" 2>/dev/null \
       && mv -f "$mesa_tmp" "$mesa_json" 2>/dev/null; then
       export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa_json"
@@ -466,14 +507,13 @@ fi
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
 export GDK_GL=disable
 
-# Generate a relocatable gdk-pixbuf loaders.cache pointing at this AppDir mount
-# inside a deterministic 0700 per-user directory so repeated launches never leak temp dirs.
-if [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] && [ -x "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" ]; then
+# Generate a relocatable gdk-pixbuf loaders.cache keyed by mount instance.
+if [ "$is_cli_only" -eq 0 ] && [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] && [ -x "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" ]; then
   uid=$(id -u 2>/dev/null || echo 0)
   cache_dir="${XDG_RUNTIME_DIR:-/tmp}/qdl-pixbuf-$uid"
   if mkdir -p "$cache_dir" 2>/dev/null && chmod 700 "$cache_dir" 2>/dev/null; then
-    cache_file="$cache_dir/loaders.cache"
-    cache_tmp="$cache_dir/loaders.cache.$$"
+    cache_file="$cache_dir/loaders_${mount_tag}.cache"
+    cache_tmp="$cache_file.$$"
     if "$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \
       --inhibit-rpath "" \
       --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib-compat" \
@@ -486,7 +526,11 @@ if [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] && [ -x "$APPDIR/usr/bin/gdk-
   fi
 fi
 
-# Point WebKit/GTK at bundled XDG data so MIME/icons/schemas resolve on minimal systems.
+# Point WebKit/GTK at bundled XDG data so MIME/icons/schemas resolve on minimal systems,
+# while preserving original XDG_DATA_DIRS for child host processes and updater handoff.
+if [ -z "${QDL_ORIG_XDG_DATA_DIRS+x}" ]; then
+  export QDL_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS:-}"
+fi
 export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export GTK_PATH="$APPDIR/usr/lib/gtk-3.0"
 

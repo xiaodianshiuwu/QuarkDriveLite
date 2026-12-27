@@ -3,7 +3,7 @@
 //! Security & anti-brick invariants:
 //! 1. Only bundles authorized by an Ed25519-signed Hub manifest with verified SHA-256
 //!    may be installed.
-//! 2. Strict filename allowlist (7 static renderer assets only; zero path traversal,
+//! 2. Strict filename allowlist (allowlisted static renderer assets only; zero path traversal,
 //!    zero executables, zero symlinks).
 //! 3. Every served asset is verified against its pinned SHA-256 before being returned.
 //! 4. Boot watchdog: before navigating to hot-UI, `pendingBootVersion` is persisted.
@@ -30,6 +30,13 @@ const STATE_FILE: &str = "state.json";
 pub const ALLOWED_UI_FILES: &[&str] = &[
     "index.html",
     "app.js",
+    "app-utils.js",
+    "app-dialogs.js",
+    "app-inspector.js",
+    "app-recycle.js",
+    "app-file-ops.js",
+    "app-transfers.js",
+    "app-hub.js",
     "feature-ai.js",
     "feature-archive.js",
     "feature-author.js",
@@ -144,6 +151,33 @@ pub fn save_state(profile_dir: &Path, state: &HotUiState) -> Result<()> {
     Ok(())
 }
 
+fn remove_safe_version_dir(profile_dir: &Path, version: &str) {
+    if is_safe_hotfix_version(version) {
+        let _ = std::fs::remove_dir_all(root_dir(profile_dir).join(version));
+    }
+}
+
+fn cleanup_stale_hot_ui_dirs(profile_dir: &Path, keep_version: Option<&str>) {
+    let root = root_dir(profile_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if keep_version == Some(name.as_str()) {
+            continue;
+        }
+        let removable = is_safe_hotfix_version(&name)
+            || name.starts_with(".stage-")
+            || name.starts_with(".bak-");
+        if removable && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Inspect hot-UI state on startup:
 /// - Purges stale bundles if the binary version changed.
 /// - Auto-blacklists and rolls back if a previous boot never confirmed `uiReady`.
@@ -156,7 +190,7 @@ pub fn prepare_boot(profile_dir: &Path, binary_version: &str) -> Option<String> 
     if !state.binary_version.is_empty() && state.binary_version != binary_version {
         // Binary upgraded/changed: purge old hot-UI bundles cleanly.
         if let Some(old) = state.active_version.take() {
-            let _ = std::fs::remove_dir_all(root_dir(profile_dir).join(&old));
+            remove_safe_version_dir(profile_dir, &old);
         }
         state.pending_boot_version = None;
         state.active_changelog = None;
@@ -164,12 +198,14 @@ pub fn prepare_boot(profile_dir: &Path, binary_version: &str) -> Option<String> 
         state.blacklisted_versions.clear();
         state.binary_version = binary_version.to_string();
         let _ = save_state(profile_dir, &state);
+        cleanup_stale_hot_ui_dirs(profile_dir, None);
         return None;
     }
 
     if let Some(crashed_ver) = state.pending_boot_version.take() {
         // Previous launch entered hot-UI and never confirmed `uiReady` -> rollback & blacklist!
-        if !state.blacklisted_versions.contains(&crashed_ver) {
+        if is_safe_hotfix_version(&crashed_ver) && !state.blacklisted_versions.contains(&crashed_ver)
+        {
             state.blacklisted_versions.push(crashed_ver.clone());
             if state.blacklisted_versions.len() > 20 {
                 let excess = state.blacklisted_versions.len() - 20;
@@ -181,16 +217,21 @@ pub fn prepare_boot(profile_dir: &Path, binary_version: &str) -> Option<String> 
             state.active_changelog = None;
             state.active_files.clear();
         }
-        let _ = std::fs::remove_dir_all(root_dir(profile_dir).join(&crashed_ver));
+        remove_safe_version_dir(profile_dir, &crashed_ver);
         let _ = save_state(profile_dir, &state);
+        cleanup_stale_hot_ui_dirs(profile_dir, state.active_version.as_deref());
         return None;
     }
 
-    let active = state.active_version.clone()?;
+    let Some(active) = state.active_version.clone() else {
+        cleanup_stale_hot_ui_dirs(profile_dir, None);
+        return None;
+    };
     if !is_safe_hotfix_version(&active) || state.blacklisted_versions.contains(&active) {
         state.active_version = None;
         state.active_files.clear();
         let _ = save_state(profile_dir, &state);
+        cleanup_stale_hot_ui_dirs(profile_dir, None);
         return None;
     }
 
@@ -198,14 +239,16 @@ pub fn prepare_boot(profile_dir: &Path, binary_version: &str) -> Option<String> 
         state.active_version = None;
         state.active_changelog = None;
         state.active_files.clear();
-        let _ = std::fs::remove_dir_all(root_dir(profile_dir).join(&active));
+        remove_safe_version_dir(profile_dir, &active);
         let _ = save_state(profile_dir, &state);
+        cleanup_stale_hot_ui_dirs(profile_dir, None);
         return None;
     }
 
     state.binary_version = binary_version.to_string();
     state.pending_boot_version = Some(active.clone());
     let _ = save_state(profile_dir, &state);
+    cleanup_stale_hot_ui_dirs(profile_dir, Some(&active));
     Some(active)
 }
 
@@ -266,10 +309,10 @@ pub fn rollback(profile_dir: &Path, binary_version: &str, blacklist_current: boo
     state.active_changelog = None;
     state.active_files.clear();
     if let Some(ver) = victim {
-        if blacklist_current && !state.blacklisted_versions.contains(&ver) {
+        if blacklist_current && is_safe_hotfix_version(&ver) && !state.blacklisted_versions.contains(&ver) {
             state.blacklisted_versions.push(ver.clone());
         }
-        let _ = std::fs::remove_dir_all(root_dir(profile_dir).join(&ver));
+        remove_safe_version_dir(profile_dir, &ver);
     }
     let _ = save_state(profile_dir, &state);
     state
@@ -433,12 +476,8 @@ pub fn install_verified_bundle(
         let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(Error::new("LOCAL_IO", "切换前端热更新目录失败"));
     }
-    if had_existing && backup_dir.exists() {
-        let _ = std::fs::remove_dir_all(&backup_dir);
-    }
 
     let mut state = load_state(profile_dir);
-    let previous = state.active_version.clone();
     state.binary_version = binary_version.to_string();
     state.active_version = Some(expected_version.to_string());
     state.pending_boot_version = None;
@@ -447,13 +486,19 @@ pub fn install_verified_bundle(
     state
         .blacklisted_versions
         .retain(|v| v != expected_version);
-    save_state(profile_dir, &state)?;
-
-    if let Some(old) = previous {
-        if old != expected_version {
-            let _ = std::fs::remove_dir_all(root.join(old));
+    if let Err(err) = save_state(profile_dir, &state) {
+        let _ = std::fs::remove_dir_all(&final_dir);
+        if had_existing && backup_dir.exists() {
+            let _ = std::fs::rename(&backup_dir, &final_dir);
         }
+        return Err(err);
     }
+    if had_existing && backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+    // Note: intentionally defer purging any previous hot-UI version directory
+    // until the next `prepare_boot`, so a live WebView still loading assets from
+    // the previous version does not lose files underneath it.
 
     Ok(state)
 }
@@ -555,5 +600,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad_sha.code, "CHECKSUM_MISMATCH");
+    }
+
+    #[test]
+    fn unsafe_state_version_never_deletes_outside_directory_and_old_bundle_deferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("do-not-delete");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"safe").unwrap();
+
+        // Poison state.json with a path traversal version; prepare_boot & rollback must never delete outside.
+        let poisoned = HotUiState {
+            binary_version: "1.3.0".into(),
+            active_version: Some("../do-not-delete".into()),
+            pending_boot_version: Some("../do-not-delete".into()),
+            ..HotUiState::default()
+        };
+        save_state(dir.path(), &poisoned).unwrap();
+        assert_eq!(prepare_boot(dir.path(), "1.3.0"), None);
+        assert!(outside.join("keep.txt").exists());
+
+        save_state(dir.path(), &poisoned).unwrap();
+        let _ = rollback(dir.path(), "1.3.0", true);
+        assert!(outside.join("keep.txt").exists());
+
+        // Installing v2 defers purging v1 until next prepare_boot so live WebViews don't lose assets.
+        let make = |ver: &str| {
+            let b = serde_json::to_vec(&json!({
+                "version": ver,
+                "minBinaryVersion": "1.3.0",
+                "maxBinaryVersion": "1.3.99",
+                "files": { "index.html": ver, "app.js": ver }
+            }))
+            .unwrap();
+            let sha = hex::encode(Sha256::digest(&b));
+            (b, sha)
+        };
+        let (b1, s1) = make("1.3.0-ui.1");
+        let (b2, s2) = make("1.3.0-ui.2");
+        install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.1", &s1, None, None, &b1).unwrap();
+        install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.2", &s2, None, None, &b2).unwrap();
+        assert!(root_dir(dir.path()).join("1.3.0-ui.1").exists());
+        assert_eq!(prepare_boot(dir.path(), "1.3.0").as_deref(), Some("1.3.0-ui.2"));
+        assert!(!root_dir(dir.path()).join("1.3.0-ui.1").exists());
     }
 }

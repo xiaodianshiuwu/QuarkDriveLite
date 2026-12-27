@@ -1,9 +1,9 @@
     Blocking waiting for file lock on build directory
-   Compiling quark-core v0.3.0 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/crates/quark-core)
-   Compiling quark-transfer v0.1.0 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/crates/quark-transfer)
-   Compiling quark-backup v0.1.0 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/crates/quark-backup)
-   Compiling quark-agent v0.1.0 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/crates/quark-agent)
-   Compiling quark-drive-lite-tauri v0.3.0-alpha.1 (/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/src-tauri)
+   Compiling quark-core v0.3.0 (<workspace>/crates/quark-core)
+   Compiling quark-transfer v0.1.0 (<workspace>/crates/quark-transfer)
+   Compiling quark-backup v0.1.0 (<workspace>/crates/quark-backup)
+   Compiling quark-agent v0.1.0 (<workspace>/crates/quark-agent)
+   Compiling quark-drive-lite-tauri v0.3.0-alpha.1 (<workspace>/src-tauri)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 9.34s
      Running unittests src/lib.rs (target/debug/deps/quark_agent-3dce85ff319ca02d)
 

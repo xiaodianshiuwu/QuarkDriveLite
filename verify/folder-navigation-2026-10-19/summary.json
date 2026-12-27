@@ -22,7 +22,7 @@
     "bundle_and_extracted_signature_verified": true,
     "extracted_executable_matches": true
   },
-  "zip": "/Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/.work/folder-navigation-20261019/QuarkDrive-Tauri-0.3.0-alpha.1-macOS-arm64-folder-navigation-fix.zip",
+  "zip": "<workspace>/.work/folder-navigation-20261019/QuarkDrive-Tauri-0.3.0-alpha.1-macOS-arm64-folder-navigation-fix.zip",
   "zip_sha256": "8da356b3ccf07526e1f1a52c030f6ed97357e276fb2665b3ff351edf04b8f288",
   "source_sha256": {
     "src/renderer/app.js": "f1662cb9635bc79c0624b1db561ae2673543667c14bbea2331db205f8ed088fc",

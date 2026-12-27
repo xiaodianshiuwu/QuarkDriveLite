@@ -22,6 +22,7 @@ pub(crate) struct Grant {
     mime: &'static str,
     size: u64,
     pub(super) feature: Feature,
+    pub(super) secret: bool,
     playlist: Option<Playlist>,
     touched: Mutex<Instant>,
     slots: Semaphore,
@@ -172,14 +173,28 @@ impl Part {
 }
 
 impl Core {
-    async fn preview_source(&self, fid: &str, generation: u64) -> Result<Value> {
-        let answer = self
-            .post_in_session(
+    async fn preview_source(&self, fid: &str, generation: u64, secret_token: Option<&str>) -> Result<Value> {
+        let headers: Vec<(&str, &str)> = secret_token
+            .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
+            .unwrap_or_default();
+        let answer = match self
+            .request_with_headers(
                 generation,
+                reqwest::Method::POST,
                 "/1/clouddrive/file/download",
-                json!({"fids":[fid],"support_error_code":["41060"]}),
+                &[],
+                Some(json!({"fids":[fid],"support_error_code":["41060"]})),
+                &headers,
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if secret_token.is_some() && e.biz_code == Some(24005) => {
+                self.clear_secret_token();
+                return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请重新输入密码解锁"));
+            }
+            Err(e) => return Err(e),
+        };
         let list = answer["data"]
             .as_array()
             .or_else(|| answer["data"]["list"].as_array())
@@ -201,16 +216,28 @@ impl Core {
         } else {
             feature
         };
+        let is_secret = p["secret"] == true;
         let generation = self.session_generation();
         self.run_feature(feature,async {
             self.account_key().ok_or_else(||Error::new("NEED_LOGIN","请先登录夸克网盘"))?;
+            let secret_token = if is_secret {
+                if !self.feature_enabled(Feature::PrivacySpace) {
+                    return Err(super::features::disabled());
+                }
+                Some(
+                    self.secret_token_in_session(generation)
+                        .ok_or_else(|| Error::new("SECRET_LOCKED", "隐私空间已锁定，请先输入隐私密码解锁"))?,
+                )
+            } else {
+                None
+            };
             if matches!(feature,Feature::Documents){
-                return self.document_pages(fid,generation).await;
+                return self.document_pages(fid,generation,secret_token.as_deref()).await;
             }
             if mime.starts_with("video/") {
-                return self.start_video(fid,generation,&p).await;
+                return self.start_video(fid,generation,&p,secret_token.as_deref()).await;
             }
-            let rec=self.preview_source(fid,generation).await?;
+            let rec=self.preview_source(fid,generation,secret_token.as_deref()).await?;
             let url=validated_url(rec["download_url"].as_str().or_else(||rec["url"].as_str()).unwrap_or(""))?;
             if let Some(name)=rec["file_name"].as_str().or_else(||rec["name"].as_str()).filter(|n|!n.is_empty()){
                 if matches!(feature,Feature::Subtitles) && !is_subtitle(name){return Err(bad());}
@@ -219,7 +246,7 @@ impl Core {
             let size=rec["size"].as_u64().or_else(||rec["size"].as_str()?.parse().ok()).or_else(||p["size"].as_u64()).filter(|n|*n>0).ok_or_else(bad)?;
             if matches!(feature,Feature::Images) && size>IMAGE{return Err(Error::new("PREVIEW_SIZE","图片超过 16 MiB，请下载后查看"));}
             let token=uuid::Uuid::new_v4().simple().to_string();
-            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url:Mutex::new(url),mime,size,feature,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
+            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url:Mutex::new(url),mime,size,feature,secret:is_secret,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
             if matches!(feature,Feature::Subtitles){
                 if size>2*1024*1024{return Err(Error::new("PREVIEW_SIZE","请选择小于 2 MiB 的字幕文件"));}
                 let data=self.fetch_part(&grant,0,size-1).await?;
@@ -287,7 +314,12 @@ impl Core {
                         url = current;
                         continue;
                     }
-                    let rec = self.preview_source(&g.fid, g.generation).await?;
+                    let sec = if g.secret {
+                        Some(self.secret_token_in_session(g.generation).ok_or_else(gone)?)
+                    } else {
+                        None
+                    };
+                    let rec = self.preview_source(&g.fid, g.generation, sec.as_deref()).await?;
                     let refreshed = validated_url(
                         rec["download_url"]
                             .as_str()
@@ -397,7 +429,7 @@ impl Core {
                 } else {
                     self.fetch_part(g, start, end).await?
                 };
-                let partial = header.is_some();
+                let partial = header.is_some() || (end - start + 1) < g.size;
                 Ok(Part {
                     status: if partial { 206 } else { 200 },
                     mime: g.mime,
@@ -408,7 +440,15 @@ impl Core {
                 })
             }))
             .await;
-        output.unwrap_or_else(|e| Part::error(if e.code == "PREVIEW" { 502 } else { 410 }))
+        output.unwrap_or_else(|e| {
+            let status = match e.code.as_str() {
+                "ABORTED" | "FEATURE_DISABLED" | "NEED_LOGIN" => 410,
+                "RATE_LIMIT" => 503,
+                "PREVIEW" | "NETWORK" | "TIMEOUT" | "SERVER" => 502,
+                _ => 502,
+            };
+            Part::error(status)
+        })
     }
 }
 
@@ -494,14 +534,27 @@ fn playlist(base: &Url, body: &str) -> Result<Playlist> {
     })
 }
 
-fn playable_url(row: &Value) -> Option<Url> {
-    if row["accessable"] != true
-        || row["trans_status"] != "success"
-        || row["video_info"]["format"] != "m3u8"
-    {
+fn playable_stream(row: &Value) -> Option<(Url, bool, u64)> {
+    if row["accessable"] != true || row["trans_status"] != "success" {
         return None;
     }
-    validated_url(row["video_info"]["url"].as_str()?).ok()
+    let info = &row["video_info"];
+    let url = validated_url(info["url"].as_str()?).ok()?;
+    match info["format"].as_str() {
+        Some("m3u8") => Some((url, true, 0)),
+        Some("mp4") => {
+            let size = info["size"]
+                .as_u64()
+                .or_else(|| info["size"].as_str()?.parse::<u64>().ok())
+                .filter(|&n| n > 0)?;
+            Some((url, false, size))
+        }
+        _ => None,
+    }
+}
+
+fn playable_url(row: &Value) -> Option<Url> {
+    playable_stream(row).map(|(url, _, _)| url)
 }
 
 fn choices(data: &Value) -> Vec<Value> {
@@ -594,7 +647,7 @@ impl Core {
 
     pub(crate) async fn small_digest(&self, generation: u64, fid: &str) -> Result<Value> {
         use sha2::{Digest, Sha256};
-        let rec = self.preview_source(fid, generation).await?;
+        let rec = self.preview_source(fid, generation, None).await?;
         let size = super::files::number(&rec["size"], -1);
         if !(1..=4 * 1024 * 1024).contains(&size) {
             return Err(Error::new("PREVIEW_SIZE", "仅支持核对 4 MiB 以内的小文件"));
@@ -608,6 +661,7 @@ impl Core {
             mime: "application/octet-stream",
             size,
             feature: Feature::Duplicates,
+            secret: false,
             playlist: None,
             touched: Mutex::new(Instant::now()),
             slots: Semaphore::new(1),
@@ -617,14 +671,28 @@ impl Core {
         Ok(json!({"sha256":hex::encode(Sha256::digest(data)),"size":size}))
     }
 
-    async fn document_pages(&self, fid: &str, generation: u64) -> Result<Value> {
-        let env = self
-            .post_in_session(
+    async fn document_pages(&self, fid: &str, generation: u64, secret_token: Option<&str>) -> Result<Value> {
+        let headers: Vec<(&str, &str)> = secret_token
+            .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
+            .unwrap_or_default();
+        let env = match self
+            .request_with_headers(
                 generation,
+                reqwest::Method::POST,
                 "/1/clouddrive/doc/preview_image",
-                json!({"fetch_page_img_cnt":50,"fid":fid}),
+                &[],
+                Some(json!({"fetch_page_img_cnt":50,"fid":fid})),
+                &headers,
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if secret_token.is_some() && e.biz_code == Some(24005) => {
+                self.clear_secret_token();
+                return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请重新输入密码解锁"));
+            }
+            Err(e) => return Err(e),
+        };
         let data = &env["data"];
         let pending = data["trans_status"] == "RUNNING";
         let parts = data["page_images"]
@@ -654,6 +722,7 @@ impl Core {
             mime: "application/x-quark-pages",
             size: 0,
             feature: Feature::Documents,
+            secret: secret_token.is_some(),
             playlist: Some(Playlist {
                 local: vec![],
                 parts,
@@ -667,9 +736,28 @@ impl Core {
         )
     }
 
-    async fn start_video(&self, fid: &str, generation: u64, p: &Value) -> Result<Value> {
-        let env=self.post_in_session(generation,"/1/clouddrive/file/v2/play",
-            json!({"fid":fid,"resolutions":"low,normal,high,super,2k,4k,origin","supports":"fmp4"})).await?;
+    async fn start_video(&self, fid: &str, generation: u64, p: &Value, secret_token: Option<&str>) -> Result<Value> {
+        let headers: Vec<(&str, &str)> = secret_token
+            .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
+            .unwrap_or_default();
+        let env = match self
+            .request_with_headers(
+                generation,
+                reqwest::Method::POST,
+                "/1/clouddrive/file/v2/play",
+                &[],
+                Some(json!({"fid":fid,"resolutions":"low,normal,high,super,2k,4k,origin","supports":"fmp4"})),
+                &headers,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if secret_token.is_some() && e.biz_code == Some(24005) => {
+                self.clear_secret_token();
+                return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请重新输入密码解锁"));
+            }
+            Err(e) => return Err(e),
+        };
         let data = &env["data"];
         let options = choices(data);
         let requested = p["quality"].as_str().unwrap_or("");
@@ -680,34 +768,72 @@ impl Core {
         else {
             return Ok(json!({"mime":"video/mp4","qualities":options,"unavailable":true}));
         };
-        let url = data["video_list"]
-            .as_array()
-            .ok_or_else(bad)?
+        let rows = data["video_list"].as_array().ok_or_else(bad)?;
+        // Prefer HLS (`m3u8`) when both HLS and MP4 exist for the chosen resolution,
+        // and fall back cleanly to direct Range-streamed `mp4` when Quark only provides MP4.
+        let matching: Vec<_> = rows
             .iter()
             .take(24)
             .filter(|row| row["resolution"] == best["code"])
-            .find_map(playable_url)
+            .filter_map(playable_stream)
+            .collect();
+        let (url, is_hls, direct_size) = matching
+            .iter()
+            .find(|(_, hls, _)| *hls)
+            .or_else(|| matching.first())
+            .cloned()
             .ok_or_else(bad)?;
-        let manifest = self.media_bytes(&url, generation, 4 * 1024 * 1024).await?;
-        let hls = playlist(&url, std::str::from_utf8(&manifest).map_err(|_| bad())?)?;
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let grant = Arc::new(Grant {
-            token: token.clone(),
-            generation,
-            fid: fid.to_owned(),
-            url: Mutex::new(url),
-            mime: "application/vnd.apple.mpegurl",
-            size: 0,
-            playlist: Some(hls),
-            feature: Feature::Media,
-            touched: Mutex::new(Instant::now()),
-            slots: Semaphore::new(2),
-            active: Default::default(),
-        });
-        self.publish(grant)?;
-        Ok(
-            json!({"ticket":token,"source":"hls","mime":"video/mp4","quality":best["code"],"qualities":options}),
-        )
+        if is_hls {
+            let manifest = self.media_bytes(&url, generation, 4 * 1024 * 1024).await?;
+            let hls = playlist(&url, std::str::from_utf8(&manifest).map_err(|_| bad())?)?;
+            let grant = Arc::new(Grant {
+                token: token.clone(),
+                generation,
+                fid: fid.to_owned(),
+                url: Mutex::new(url),
+                mime: "application/vnd.apple.mpegurl",
+                size: 0,
+                playlist: Some(hls),
+                feature: Feature::Media,
+                secret: secret_token.is_some(),
+                touched: Mutex::new(Instant::now()),
+                slots: Semaphore::new(2),
+                active: Default::default(),
+            });
+            self.publish(grant)?;
+            Ok(json!({
+                "ticket": token,
+                "source": "hls",
+                "mime": "video/mp4",
+                "quality": best["code"],
+                "qualities": options,
+            }))
+        } else {
+            let grant = Arc::new(Grant {
+                token: token.clone(),
+                generation,
+                fid: fid.to_owned(),
+                url: Mutex::new(url),
+                mime: "video/mp4",
+                size: direct_size,
+                playlist: None,
+                feature: Feature::Media,
+                secret: secret_token.is_some(),
+                touched: Mutex::new(Instant::now()),
+                slots: Semaphore::new(3),
+                active: Default::default(),
+            });
+            self.publish(grant)?;
+            Ok(json!({
+                "ticket": token,
+                "source": "direct",
+                "mime": "video/mp4",
+                "size": direct_size,
+                "quality": best["code"],
+                "qualities": options,
+            }))
+        }
     }
 
     fn publish(&self, grant: Arc<Grant>) -> Result<()> {
@@ -716,6 +842,7 @@ impl Core {
             || !grant
                 .feature
                 .enabled(&super::session::settings(&state.document))
+            || (grant.secret && !Feature::PrivacySpace.enabled(&super::session::settings(&state.document)))
         {
             return Err(gone());
         }
@@ -813,6 +940,21 @@ mod tests {
         assert!(options[..4].iter().all(|q| q["enabled"] == false));
         assert_eq!(options[4]["enabled"], true);
         assert!(!json!(options).to_string().contains("hidden"));
+
+        // Direct MP4 stream with valid positive size is supported when no m3u8 is provided.
+        let mp4_row = json!({
+            "resolution": "origin",
+            "accessable": true,
+            "trans_status": "success",
+            "video_info": { "format": "mp4", "url": "https://a.quark.cn/v.mp4", "size": 1048576 }
+        });
+        let (url, is_hls, size) = playable_stream(&mp4_row).expect("direct mp4 with size should be playable");
+        assert!(!is_hls);
+        assert_eq!(size, 1048576);
+        assert_eq!(url.as_str(), "https://a.quark.cn/v.mp4");
+        let mp4_choices = choices(&json!({"video_list": [mp4_row]}));
+        assert_eq!(mp4_choices.len(), 1);
+        assert_eq!(mp4_choices[0]["enabled"], true);
     }
 
     #[tokio::test]
@@ -830,6 +972,7 @@ mod tests {
                 mime: "application/vnd.apple.mpegurl",
                 size: 0,
                 feature: Feature::Media,
+                secret: false,
                 touched: Mutex::new(Instant::now()),
                 slots: Semaphore::new(2),
                 active: Default::default(),
@@ -925,6 +1068,7 @@ mod tests {
             mime: "audio/mpeg",
             size: 8,
             feature: Feature::Media,
+            secret: false,
             playlist: None,
             touched: Mutex::new(Instant::now()),
             slots: Semaphore::new(2),

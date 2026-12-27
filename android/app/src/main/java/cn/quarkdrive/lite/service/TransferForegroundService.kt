@@ -1,0 +1,387 @@
+package cn.quarkdrive.lite.service
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import cn.quarkdrive.lite.MainActivity
+import cn.quarkdrive.lite.QuarkApplication
+import cn.quarkdrive.lite.data.Formatters
+import cn.quarkdrive.lite.data.TransferSummary
+import cn.quarkdrive.lite.data.TransferTask
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Pure formatting snapshot for transfer notifications, kept separate so JVM tests
+ * can verify progress bar math, direction badges, ETA and multi-task expansion cleanly.
+ */
+data class TransferNotificationSnapshot(
+    val title: String,
+    val contentText: String,
+    val subText: String?,
+    val expandedLines: List<String>,
+    val progress: Int,
+    val indeterminate: Boolean,
+    val isUploadOnly: Boolean,
+)
+
+object TransferNotificationFormatter {
+    fun formatActive(activeTasks: List<TransferTask>, summary: TransferSummary): TransferNotificationSnapshot {
+        val downloads = activeTasks.count { !it.isUpload }
+        val uploads = activeTasks.count { it.isUpload }
+        val totalSize = activeTasks.sumOf { it.size.coerceAtLeast(0L) }
+        val totalDone = activeTasks.sumOf { it.transferred.coerceAtLeast(0L) }
+        val pct = if (totalSize > 0L) ((totalDone * 100L) / totalSize).toInt().coerceIn(0, 100) else 0
+        val totalSpeed = (summary.downSpeed + summary.upSpeed).coerceAtLeast(0L)
+        val remainingBytes = (totalSize - totalDone).coerceAtLeast(0L)
+        val etaLabel = if (totalSpeed > 0L && remainingBytes > 0L) {
+            Formatters.eta(remainingBytes, totalSpeed).takeIf { it.isNotBlank() && it != "--" }
+        } else {
+            null
+        }
+
+        val dirTag = when {
+            downloads > 0 && uploads > 0 -> "↓$downloads · ↑$uploads"
+            uploads > 0 -> if (uploads == 1) "上传中" else "上传 $uploads 项"
+            else -> if (downloads == 1) "下载中" else "下载 $downloads 项"
+        }
+
+        val speedParts = buildList {
+            if (summary.downSpeed > 0) add("↓ ${Formatters.speed(summary.downSpeed)}")
+            if (summary.upSpeed > 0) add("↑ ${Formatters.speed(summary.upSpeed)}")
+        }.joinToString(" · ").ifBlank { "连接中…" }
+
+        val title = if (totalSize > 0L) "$dirTag $pct% · $speedParts" else "$dirTag · $speedParts"
+
+        val primary = activeTasks.firstOrNull { it.status == "running" } ?: activeTasks.firstOrNull()
+        val contentText = buildString {
+            val headName = primary?.name.orEmpty()
+            if (headName.isNotBlank()) {
+                append(headName)
+                if (activeTasks.size > 1) append(" 等 ${activeTasks.size} 项")
+            } else {
+                append("总进度 $pct%")
+            }
+        }
+
+        val subParts = buildList {
+            if (totalSize > 0L) {
+                add("${Formatters.bytes(totalDone)} / ${Formatters.bytes(totalSize)}")
+            }
+            if (etaLabel != null) {
+                add("剩余 $etaLabel")
+            }
+        }
+        val subText = subParts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+
+        val expandedLines = activeTasks.take(4).map { task ->
+            val arrow = if (task.isUpload) "↑" else "↓"
+            val itemPct = (task.progress * 100f).toInt().coerceIn(0, 100)
+            val spd = if (task.speed > 0L) " · ${Formatters.speed(task.speed)}" else ""
+            val stateLabel = if (task.status == "pending") "排队中" else "$itemPct%$spd"
+            "$arrow ${task.name.ifBlank { task.id }}  ($stateLabel)"
+        } + if (activeTasks.size > 4) listOf("… 还有 ${activeTasks.size - 4} 项任务") else emptyList()
+
+        return TransferNotificationSnapshot(
+            title = title,
+            contentText = contentText,
+            subText = subText,
+            expandedLines = expandedLines,
+            progress = pct,
+            indeterminate = totalSize <= 0L,
+            isUploadOnly = uploads > 0 && downloads == 0,
+        )
+    }
+}
+
+class TransferForegroundService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var monitorJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        acquireLocks()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val repo = (application as QuarkApplication).repository
+
+        val initialNotification = buildActiveNotification(
+            TransferNotificationSnapshot(
+                title = "夸克网盘后台传输中",
+                contentText = "正在同步传输队列…",
+                subText = null,
+                expandedLines = emptyList(),
+                progress = 0,
+                indeterminate = true,
+                isUploadOnly = false,
+            ),
+        )
+        val startedForeground = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    initialNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, initialNotification)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!startedForeground) {
+            // Android 12+ may reject background FGS start; avoid crashing and stop cleanly.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (intent?.action) {
+            ACTION_PAUSE_ALL -> {
+                monitorJob?.cancel()
+                monitorJob = null
+                serviceScope.launch {
+                    runCatching { repo.transferAction("transfer.pauseAll") }
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(
+                        DONE_NOTIFICATION_ID,
+                        buildStatusNotification(
+                            title = "传输已全部暂停",
+                            text = "点击打开应用或直接恢复传输",
+                            withResumeAction = true,
+                        ),
+                    )
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RESUME_ALL -> {
+                serviceScope.launch {
+                    runCatching { repo.transferAction("transfer.resumeAll") }
+                }
+            }
+        }
+
+        if (monitorJob?.isActive != true) {
+            monitorJob = serviceScope.launch {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                var idleTicks = 0
+                val trackedActiveIds = LinkedHashSet<String>()
+                while (isActive) {
+                    val tasks = runCatching { repo.syncTransfers(force = false) }.getOrElse { repo.transfers.value }
+                    val summary = repo.transferSummary.value
+                    val activeTasks = tasks.filter { it.isActive }
+                    activeTasks.forEach { trackedActiveIds.add(it.id) }
+
+                    if (activeTasks.isEmpty()) {
+                        idleTicks++
+                        if (idleTicks >= 3) {
+                            if (trackedActiveIds.isNotEmpty()) {
+                                val doneInSession = tasks.count { it.id in trackedActiveIds && it.status == "done" }
+                                val failedInSession = tasks.count { it.id in trackedActiveIds && it.status == "error" }
+                                if (doneInSession > 0 || failedInSession > 0) {
+                                    val title = if (failedInSession > 0 && doneInSession == 0) {
+                                        "传输未全部完成"
+                                    } else {
+                                        "后台传输已完成"
+                                    }
+                                    val msg = buildList {
+                                        if (doneInSession > 0) add("成功 $doneInSession 项")
+                                        if (failedInSession > 0) add("失败 $failedInSession 项（点此重试）")
+                                    }.joinToString(" · ")
+                                    nm.notify(
+                                        DONE_NOTIFICATION_ID,
+                                        buildStatusNotification(title, msg, withResumeAction = false),
+                                    )
+                                }
+                            }
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            break
+                        }
+                    } else {
+                        idleTicks = 0
+                        val snapshot = TransferNotificationFormatter.formatActive(activeTasks, summary)
+                        nm.notify(NOTIFICATION_ID, buildActiveNotification(snapshot))
+                    }
+                    delay(1000L)
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    // Android 15 (API 35) enforces a 6h/24h quota on dataSync foreground services; pause & notify gracefully.
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        monitorJob?.cancel()
+        monitorJob = null
+        val repo = (application as QuarkApplication).repository
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        serviceScope.launch {
+            runCatching { repo.transferAction("transfer.pauseAll") }
+        }
+        runCatching {
+            nm.notify(
+                DONE_NOTIFICATION_ID,
+                buildStatusNotification(
+                    title = "已达系统后台时长上限，传输已暂停",
+                    text = "点此回到应用一键续传（已保存断点进度）",
+                    withResumeAction = true,
+                ),
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QuarkDriveLite:TransferWake").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L)
+            }
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "QuarkDriveLite:TransferWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        wifiLock = null
+    }
+
+    private fun buildActiveNotification(snapshot: TransferNotificationSnapshot): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_TAB, "transfers")
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val pauseIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, TransferForegroundService::class.java).setAction(ACTION_PAUSE_ALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val smallIcon = if (snapshot.isUploadOnly) {
+            android.R.drawable.stat_sys_upload
+        } else {
+            android.R.drawable.stat_sys_download
+        }
+
+        val builder = NotificationCompat.Builder(this, QuarkApplication.CHANNEL_TRANSFERS_ACTIVE)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(snapshot.title)
+            .setContentText(snapshot.contentText)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setProgress(100, snapshot.progress, snapshot.indeterminate)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "全部暂停", pauseIntent)
+
+        snapshot.subText?.let { builder.setSubText(it) }
+        if (snapshot.expandedLines.isNotEmpty()) {
+            val inbox = NotificationCompat.InboxStyle().setBigContentTitle(snapshot.title)
+            snapshot.expandedLines.forEach { inbox.addLine(it) }
+            snapshot.subText?.let { inbox.setSummaryText(it) }
+            builder.setStyle(inbox)
+        }
+        return builder.build()
+    }
+
+    private fun buildStatusNotification(
+        title: String,
+        text: String,
+        withResumeAction: Boolean,
+    ): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_TAB, "transfers")
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(this, QuarkApplication.CHANNEL_TRANSFERS_DONE)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+        if (withResumeAction) {
+            val resumeIntent = PendingIntent.getForegroundService(
+                this,
+                3,
+                Intent(this, TransferForegroundService::class.java).setAction(ACTION_RESUME_ALL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(android.R.drawable.ic_media_play, "继续传输", resumeIntent)
+        }
+        return builder.build()
+    }
+
+    companion object {
+        const val NOTIFICATION_ID = 4101
+        const val DONE_NOTIFICATION_ID = 4102
+        const val ACTION_START = "cn.quarkdrive.lite.action.TRANSFER_START"
+        const val ACTION_PAUSE_ALL = "cn.quarkdrive.lite.action.TRANSFER_PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "cn.quarkdrive.lite.action.TRANSFER_RESUME_ALL"
+
+        fun ensureStarted(context: Context) {
+            val intent = Intent(context, TransferForegroundService::class.java).setAction(ACTION_START)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+    }
+}

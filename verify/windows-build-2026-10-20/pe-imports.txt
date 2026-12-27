@@ -1,5 +1,5 @@
 
-File: /Users/xiaodianshinengyoushenmehuaixinsi/zongh/repos/quark-drive-lite-alpha/target/x86_64-pc-windows-msvc/release/quark-drive-lite-tauri.exe
+File: <workspace>/target/x86_64-pc-windows-msvc/release/quark-drive-lite-tauri.exe
 Format: COFF-x86-64
 Arch: x86_64
 AddressSize: 64bit

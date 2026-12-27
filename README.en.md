@@ -6,28 +6,29 @@
 
 [**简体中文**](README.md) · **English**
 
-**A lightweight, ad-free, cross-platform Quark Cloud Drive client built with Tauri 2 & Rust**  
-Native desktop installers (typically **3–6 MiB**, larger for the AppImage with bundled libraries) for **Windows, macOS, and Linux (DEB · RPM · AppImage)** plus a headless **Linux Web server (`x64` / `ARM64`)**
+**A lightweight, ad-free, fully open-source (AGPL-3.0-only) cross-platform Quark Cloud Drive client**  
+Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS, Linux (DEB · RPM · AppImage), Headless Static Linux Web (`x64` / `ARM64`), and Native Android 8.0–16**
 
-[![Release](https://img.shields.io/badge/release-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
+[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.1-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1)
+[![Release](https://img.shields.io/badge/stable-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/xiaodianshiuwu/QuarkDriveLite/total?style=flat-square&color=0ea5e9)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases)
-[![Stack](https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#architecture--security)
+[![Stack](https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20Android-f97316?style=flat-square)](#architecture--security)
 [![Privacy](https://img.shields.io/badge/stable%20default-zero%20telemetry-10b981?style=flat-square)](#architecture--security)
-[![License](https://img.shields.io/badge/license-AGPL--3.0--only%20(Open%20Core)-2563eb?style=flat-square)](LICENSING.md)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**Download v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Architecture**](#architecture--security) · [**Contributing**](CONTRIBUTING.md) · [**Changelog**](CHANGELOG.md)
+[**Try v1.6.0-beta.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
 
 </div>
 
 ---
 
-> ### Licensing & Open Core Boundary
+> ### Licensing & Open-Source Scope
 >
-> **Quark Drive Lite uses an Open Core model.** All project-owned code in this public repository — including the desktop UI, Tauri shell, Quark API client, encrypted local storage, cloud utilities, transfer queue/orchestration layer, headless Web runtime, and MCP/Agent subsystem — is licensed under **[GNU AGPL-3.0-only](LICENSE)**.
+> **All client-owned code in Quark Drive Lite is publicly open-sourced under [GNU AGPL-3.0-only](LICENSE)** — including the desktop/Web UI, Tauri shell, Android native client & JNI bridge, Quark API client, encrypted local storage, cloud utilities, **full high-speed download/upload & Fast Transfer engine (`crates/quark-transfer/src/engine/`)**, headless Web runtime, and AI Lab / MCP subsystem.
 >
-> The in-house high-speed transfer engine (`crates/quark-transfer/src/engine_private/`) and private official online-service components (update/announcement/diagnostic hub overlay) are **proprietary** and are not included in this public repository. Official prebuilt releases bundle both open and proprietary components under a separate end-user license ([`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)) and are **not** pure open-source software. Developers with genuine learning, research, auditing, or collaboration needs may request proprietary engine source access from the maintainer.
+> **Only the author's optional private online Hub service overlay** (private `hub.rs` client overlay for optional signed updates, announcements, two-way feedback & opt-in PII-stripped diagnostics, plus private backend/anti-abuse infrastructure) remains separate and proprietary. Official prebuilt releases additionally bundle this optional Hub overlay (disabled by default in stable builds) under [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md). Building directly from this public repository gives you the complete client with the full high-speed transfer engine and zero remote author-server dependencies.
 >
 > Full details: [**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md) · [**`CLA.md`**](CLA.md)
 
@@ -56,9 +57,9 @@ Official cloud-drive desktop clients often ship heavy Electron runtimes, splash 
 | **Modular Feature Manager & Previews** | 23 opt-in switches. Double-click on-demand previews for video, audio, images, UTF-8 text, PDF, and Office files; video playback supports immersive fullscreen, keyboard seek, progress resume, sequential folder playback, speed control, SRT/VTT subtitles, adaptive quality, and automatic direct-link renewal. |
 | **Unified QR Login & Optional Fast Transfer** | Offline vector SVG QR login authorizes both standard cloud drive access and Fast Transfer in one scan (with web/SMS login and manual cookie fallback). Standard high-speed download is the default; users can opt into **Fast Transfer Priority** in Feature Manager (`<= 2 MiB` files stay on standard channel automatically, with seamless fallback if unavailable). |
 | **Share Link Import & Direct Download** | Top-bar share importer (`Ctrl+Shift+V` / `⌘⇧V`) with strictly local clipboard detection (never uploads clipboard text). Browse shared subfolders, save to your drive, or download directly without saving first; `41020/41060` direct-download restrictions offer a one-click "Save to Drive" action persisted across restarts. |
-| **Reliable Transfers & Folder Uploads** | Recursive folder upload with streaming directory traversal, dedicated concurrency lane for `< 2 MiB` small files, local zero-byte publishing, true single-stream and chunked resume (`Range` + `If-Range`), checksum validation (`CONTENT_MISMATCH` protection without overwriting existing files), and virtualized queues for thousands of tasks. |
+| **Open-Source High-Speed Transfers & Folder Uploads** | Fully open-source `AGPL-3.0-only` transfer engine featuring **4-regime adaptive download concurrency**, **multi-IPv4 round-robin + per-IP EWMA slow-IP deprioritization**, **hard `< 384 MiB` chunking**, **tail-only speculative hedging**, and **pipelined pre-auth uploads**. Also includes recursive streaming folder upload, dedicated `< 2 MiB` small-file lane, local zero-byte publishing, true single-stream/chunked resume (`Range` + `If-Range`), checksum validation (`CONTENT_MISMATCH` protection without overwriting existing files), and virtualized queues for thousands of tasks. |
 | **Cloud Utilities** | Accurate `88VIP` / `SVIP` membership detection, folder size calculation, cloud archive extraction (password support + background status notifications), storage breakdown, version history recovery, dedicated recycle bin, and opt-in **AI Lab** (local MCP gateway + built-in chat, disabled by default). |
-| **Cross-Platform & Headless Web** | Native builds for Windows 10/11 x64, macOS Apple Silicon & Intel, Linux x64 (`.deb`, `.rpm`, `.AppImage`), and headless Linux `quark-web` (`x64` & `ARM64`). |
+| **Cross-Platform, Android & Headless Web** | Native builds for Windows 10/11 x64, macOS Apple Silicon & Intel, Linux x64 (`.deb`, `.rpm`, `.AppImage`), headless Linux `quark-web` (`x64` & `ARM64`, with `--help` / `--port` / `--profile` CLI tutorials), and a **native Android client** (`Kotlin + Jetpack Compose + shared Rust JNI core`, 16KB page-aligned, Desktop-UA WebView login, Media3 ExoPlayer & ForegroundService — see [`docs/ANDROID.md`](docs/ANDROID.md)). |
 
 ---
 
@@ -146,6 +147,7 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 | **Linux x64 (Universal Smart AppImage)** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled runtime on older systems such as Ubuntu 20.04 and Debian 10–11 |
 | **Linux x64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (tested in Alpine, Debian 10 and Rocky 8 containers): `tar -xzf ... && ./quark-web` |
 | **Linux ARM64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (Raspberry Pi / ARM servers / Alpine): `tar -xzf ... && ./quark-web` |
+| **Android 8.0–16 (Universal APK)** | `QuarkDriveLite-<ver>-Android-universal.apk` | Native Jetpack Compose + shared Rust core (`arm64-v8a` + `armeabi-v7a`, 16KB aligned), A1 modern UI, real-time notification progress bar & 1-tap OEM keep-alive guide |
 
 > **Verification & Platform Notes**:
 > - **Checksums & signed updates**: Every release includes `SHA256SUMS.txt` and `BUILD_INPUTS.sha256`. In-app updates verify **Ed25519 manifest signatures + SHA-256 checksums** before installing.
@@ -176,7 +178,7 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 
 ## Architecture & Security
 
-Quark Drive Lite is organized as a single Rust workspace with clean separation between public `AGPL-3.0-only` crates and the optional proprietary build overlay:
+Quark Drive Lite is organized as a single Rust workspace where all client crates — including the complete high-speed transfer engine — are open-source under `AGPL-3.0-only`, cleanly separated from the optional private official Hub overlay:
 
 ```text
 QuarkDriveLite/
@@ -184,10 +186,12 @@ QuarkDriveLite/
 ├── src-tauri/             # Tauri 2 native shell, restricted IPC bridge, single-instance lock, updater (AGPL-3.0-only)
 ├── crates/
 │   ├── quark-core/        # Quark API client, QCK2 AES-256-GCM encrypted storage, cloud tools, offline hub stub
-│   ├── quark-transfer/    # Persistent transfer queue, protocol sanitizers & public adapter (private engine injected at official release time)
+│   ├── quark-transfer/    # Persistent transfer queue, protocol sanitizers & full open-source high-speed transfer engine (`src/engine/`)
 │   ├── quark-agent/       # Opt-in AI Lab: 20 drive/transfer tools, directory allowlist, local MCP gateway (Unix socket / Named Pipe)
-│   ├── quark-app/         # Shared application & feature lifecycle layer used by Desktop and Web
-│   └── quark-web/         # Standalone headless HTTP/RPC server embedding the same UI & Rust core
+│   ├── quark-app/         # Shared application & feature lifecycle layer used by Desktop, Web, and Android
+│   ├── quark-web/         # Standalone headless HTTP/RPC server embedding the same UI & Rust core
+│   └── quark-android/     # 16KB page-aligned Android JNI bridge & loopback media proxy sharing the Rust core
+├── android/               # Native Android client (Kotlin 2.1 + Jetpack Compose Material 3 + Media3 + Coil + SAF/MediaStore)
 ├── test/                  # Contract, UI, headless Chrome DOM, and quark-web integration suites
 └── docs/                  # Architecture, IPC contract, platform evidence, and EULA/licensing docs
 ```
@@ -215,7 +219,7 @@ npm ci --ignore-scripts
 npm start
 ```
 
-> **Public Source Build Boundary**: Building directly from this public repository requires **no proprietary source code or private servers**. It gives you the full UI, authentication, file management, share browsing/saving, previews, cloud utilities, AI Lab/MCP, queue persistence, and the entire automated test suite. High-speed transfers default to the public adapter (`crates/quark-transfer/src/engine_public.rs`, returning `ENGINE_UNAVAILABLE` on transfer execution); for daily use with the full engine, download the [official prebuilt releases](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest).
+> **Full Public Source Builds**: Building directly from this public repository requires **no proprietary source code or private servers** and compiles the **complete client with the full open-source `AGPL-3.0-only` high-speed & Fast Transfer engine** (`crates/quark-transfer/src/engine/`, `engineKind = "open-source"`), along with the full UI, authentication, file management, share browsing/direct download, previews, cloud utilities, AI Lab/MCP, queue persistence, and automated tests. Only the author's optional private online Hub service overlay is excluded (replaced by the offline `hub.rs` stub). Ready-to-run installers with optional signed update checks are available on [GitHub Releases](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest).
 
 ### Verification & Test Commands
 
@@ -227,6 +231,7 @@ node test/web-headless.test.js # Headless quark-web HTTP/Auth/RPC & origin isola
 npm run verify:native          # Native OS WebView end-to-end smoke test
 npm run verify:all             # Run full public verification suite
 npm run build                  # Build public-source bundle for the current platform
+node scripts/build-android.mjs --abi arm64-v8a --release --test  # Build Android ARM64 APK & run JVM unit tests
 ```
 
 ---
@@ -250,8 +255,8 @@ Quark Drive Lite has been actively maintained since **October 2026**, with lates
 - **Code of Conduct**: Participation is governed by [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 - **Community & Feedback**: Open a [GitHub Issue](https://github.com/xiaodianshiuwu/QuarkDriveLite/issues), use in-app `Settings -> Feedback`, or join QQ Group **`1054152586`** (optional).
 - **Licensing**:
-  - Public repository project-owned code: **[GNU AGPL-3.0-only](LICENSE)** (details in [`LICENSING.md`](LICENSING.md) & [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)).
-  - Official prebuilt full releases: **[`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)** (non-pure open source; bundles proprietary engine and private official service components).
+  - Public repository project-owned code (including the complete high-speed transfer engine): **[GNU AGPL-3.0-only](LICENSE)** (details in [`LICENSING.md`](LICENSING.md) & [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)).
+  - Official prebuilt releases: **[`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)** (additionally bundles only the author's optional private online Hub service overlay).
   - Historical `v1.3.6` and earlier public releases remain under their originally granted MIT license.
 
 If you find Quark Drive Lite useful, consider starring the repository or contributing a PR! Thanks to `@JingYu520626`, `@HuskeyDev`, and everyone who filed bug reports and suggestions.

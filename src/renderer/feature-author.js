@@ -342,6 +342,8 @@ window.QDLFeatureFactories.author = function (context, signal) {
       if (state.hub.downloadedPath && state.hub.downloadedVersion && res && res.latestVersion && String(res.latestVersion) !== String(state.hub.downloadedVersion)) {
         state.hub.downloadedPath = '';
         state.hub.downloadedVersion = '';
+        state.hub.downloadedAssetKey = '';
+        state.hub.downloadedManaged = false;
       }
       var rollback = isHubRollback(res);
       var hasRec = !!(res && res.recommendedAsset && res.recommendedAsset.filename);
@@ -403,9 +405,8 @@ window.QDLFeatureFactories.author = function (context, signal) {
             } }
           ];
           if (autoInstall) {
-            bannerBtns.unshift({ label: rollback ? '立即回退' : '立即更新', primary: true, onClick: function () {
+            bannerBtns.unshift({ label: rollback ? '一键回退' : '一键更新', primary: true, onClick: function () {
               clearBanner('hub-update');
-              openUpdateSettings();
               downloadHubUpdate(true);
             } });
           }
@@ -482,31 +483,51 @@ window.QDLFeatureFactories.author = function (context, signal) {
     }
   }
 
+  var oneClickRunning = false;
+
   function handleHubUpdateProgress(prog) {
-    if (!prog || !el.hubDlProgress) return;
-    el.hubDlProgress.hidden = false;
+    if (!prog) return;
     var pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
-    if (el.hubDlFill) el.hubDlFill.style.width = pct + '%';
-    if (el.hubDlLabel) {
-      if (prog.phase === 'done') {
-        el.hubDlLabel.textContent = '下载完成并已通过 SHA-256 完整性校验：' + (prog.filename || '');
-      } else {
-        var totalStr = prog.total > 0 ? (' / ' + fmtBytes(prog.total)) : '';
-        el.hubDlLabel.textContent = '正在直链下载 ' + (prog.filename || '') + '：' + fmtBytes(prog.downloaded || 0) + totalStr + ' (' + pct + '%)';
-      }
+    var msg = prog.phase === 'done'
+      ? ('下载完成并已通过 SHA-256 校验：' + (prog.filename || ''))
+      : ('正在下载 ' + (prog.filename || '更新包') + '：' + fmtBytes(prog.downloaded || 0)
+        + (prog.total > 0 ? (' / ' + fmtBytes(prog.total)) : '') + ' (' + pct + '%)');
+    if (el.hubDlProgress) {
+      el.hubDlProgress.hidden = false;
+      if (el.hubDlFill) el.hubDlFill.style.width = pct + '%';
+      if (el.hubDlLabel) el.hubDlLabel.textContent = msg;
+    }
+    if (oneClickRunning) {
+      banner('hub-update', 'info', prog.phase === 'done'
+        ? '更新包校验通过，正在自动退出、替换旧版并打开新版本…'
+        : ('一键更新进行中：' + msg), []);
     }
   }
 
   async function downloadHubUpdate(install) {
     if (!hubBridgeReady() || !state.settings.serverOptIn || state.hub.downloading || state.hub.installing) return;
     var info = state.hub.latest;
+    var targetVer = info && info.latestVersion ? String(info.latestVersion) : '';
     var assetKey = info && info.recommendedAssetKey ? info.recommendedAssetKey : undefined;
+    // Only reuse an already-downloaded package when it came from private managed storage for the exact same version & assetKey.
+    if (install === true && state.hub.downloadedPath && state.hub.downloadedManaged === true
+      && (!targetVer || state.hub.downloadedVersion === targetVer)
+      && (!assetKey || state.hub.downloadedAssetKey === assetKey)) {
+      await installHubUpdate(true, true);
+      return;
+    }
+    oneClickRunning = install === true;
     state.hub.downloading = true;
     state.hub.downloadedPath = '';
+    state.hub.downloadedAssetKey = '';
+    state.hub.downloadedManaged = false;
     renderHubUpdateResult(info);
     if (el.hubDlProgress) el.hubDlProgress.hidden = false;
     if (el.hubDlFill) el.hubDlFill.style.width = '4%';
-    if (el.hubDlLabel) el.hubDlLabel.textContent = '正在下载安装包…';
+    if (el.hubDlLabel) el.hubDlLabel.textContent = install === true ? '正在下载并校验更新包，完成后将自动替换并重启…' : '正在下载安装包…';
+    if (oneClickRunning) {
+      banner('hub-update', 'info', '一键更新已启动：正在下载并校验 v' + (targetVer || '新版本') + '…', []);
+    }
     try {
       var res = await API.hub.downloadUpdate({
         assetKey: assetKey,
@@ -515,9 +536,11 @@ window.QDLFeatureFactories.author = function (context, signal) {
       });
       if (signal.aborted) return;
       state.hub.downloadedPath = res && res.path ? String(res.path) : '';
-      state.hub.downloadedVersion = (res && res.version) ? String(res.version) : (info && info.latestVersion ? String(info.latestVersion) : '');
+      state.hub.downloadedVersion = (res && res.version) ? String(res.version) : targetVer;
+      state.hub.downloadedAssetKey = assetKey || '';
+      state.hub.downloadedManaged = install === true;
       if (install && state.hub.downloadedPath) {
-        await installHubUpdate(true);
+        await installHubUpdate(true, true);
         if (signal.aborted) return;
       } else {
         toast('ok', '更新包已下载并通过 SHA-256 校验：' + ((res && res.filename) || ''));
@@ -525,9 +548,11 @@ window.QDLFeatureFactories.author = function (context, signal) {
       renderHubUpdateResult(state.hub.latest || info);
     } catch (err) {
       if (signal.aborted) return;
+      if (oneClickRunning) clearBanner('hub-update');
       if (el.hubDlLabel) el.hubDlLabel.textContent = err && err.message ? err.message : '下载更新包失败';
       toast('warn', err && err.message ? err.message : '直链下载更新包失败');
     } finally {
+      oneClickRunning = false;
       if (!signal.aborted) {
         state.hub.downloading = false;
         renderHubUpdateResult(state.hub.latest || info);
@@ -535,17 +560,24 @@ window.QDLFeatureFactories.author = function (context, signal) {
     }
   }
 
-  async function installHubUpdate(silent) {
+  async function installHubUpdate(silent, cleanupSource) {
     if (!state.hub.downloadedPath || state.hub.installing) return;
     state.hub.installing = true;
     renderHubUpdateResult(state.hub.latest);
     try {
-      if (silent && el.hubDlLabel) el.hubDlLabel.textContent = '正在安装更新。若系统要求授权，请在系统提示中确认。';
+      var prepMsg = silent ? '正在自动退出、替换旧版并打开新版本（如系统请求授权请确认）…' : '正在打开安装包…';
+      if (el.hubDlLabel) el.hubDlLabel.textContent = prepMsg;
+      if (silent) banner('hub-update', 'info', prepMsg, []);
       if (API.has('hub', 'installUpdate')) {
-        var result = await API.hub.installUpdate({ path: state.hub.downloadedPath, silent: silent === true });
+        var result = await API.hub.installUpdate({
+          path: state.hub.downloadedPath,
+          silent: silent === true,
+          cleanupSource: cleanupSource === true
+        });
         if (signal.aborted) return;
         if (result && result.message) {
           if (el.hubDlLabel) el.hubDlLabel.textContent = result.message;
+          if (result.restarting) banner('hub-update', 'info', result.message, []);
           toast('ok', result.message);
         }
       } else {
@@ -553,6 +585,7 @@ window.QDLFeatureFactories.author = function (context, signal) {
       }
     } catch (error) {
       if (signal.aborted) return;
+      clearBanner('hub-update');
       if (el.hubDlLabel) el.hubDlLabel.textContent = error && error.message ? error.message : '启动更新失败';
       reportError(error, '启动更新失败');
     } finally {

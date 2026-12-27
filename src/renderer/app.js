@@ -8,6 +8,16 @@
 
 (function () {
   var API = window.QKAPI;
+  // UI-only preferences. Default to the new P1 layout while preserving a 1-click switch
+  // back to Classic in Settings without losing view state or running transfers.
+  var layoutKey = 'qdl.renderer.layout.v1';
+  var denseKey = 'qdl.renderer.dense.v1';
+  var useP1 = true, compactQueue = true, shortcutRevision = 0;
+  try {
+    useP1 = window.localStorage.getItem(layoutKey) !== 'classic';
+    compactQueue = window.localStorage.getItem(denseKey) !== 'no';
+  } catch (_) { /* A restricted webview can still switch for this session. */ }
+  document.documentElement.dataset.layout = useP1 ? 'p1' : 'classic';
 
   /* ================================================================== *
    * 常量与状态
@@ -69,6 +79,7 @@
       downloadChannel: 'standard',
       backgroundMetadataTimeoutSeconds: 10,
       uploadPartConcurrency: 4,
+      allowHttpTransfer: false,
       theme: 'light',
       aiBetaEnabled: false,
       serverOptIn: false,
@@ -147,8 +158,6 @@
   var el = {};
   var rowMap = new Map();          // fid -> row element (currently mounted)
   var rowPool = [];                // 离屏行节点复用池（减少快速滚动 GC）
-  var transferMap = new Map();     // id  -> element
-  var transferSigs = new Map();    // id  -> last render signature
   var dirCache = new Map();        // cacheKey -> { items, total, page, hasMore, ts }
   var dirDetailCache = new Map();  // fid -> { size, items, finished, ts }
   var dirDetailInflight = new Map(); // fid -> Promise
@@ -157,27 +166,17 @@
   var unsubs = [];
   var toastSeq = 0;
   var listSeq = 0;
-  var recycleSeq = 0;
   var bulkDockTimer = null;
   var deferBulkDockOnce = false;
   var listVersion = 0;
   var lastRenderKey = '';
   var cachedRowHeight = 46;
   var listFrame = null;
-  var transferSeq = 0;
-  var transferRevision = null;
-  var transferCache = new Map();
-  var transferRefresh = null;
-  var transferRefreshAgain = false;
-  var transferSyncSupported = true;
-  var transferSelected = new Set();
-  var transferPage = 1;
   var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
   var autoRefreshTimer = null;
   var quotaRefreshTimer = null;
   var hubPollTimer = null;
-  var hubStartupTimer = null;
   var hubUpdatePoll = { nextAt: 0, failures: 0 };
   var hubFeedbackPoll = { nextAt: 0, failures: 0 };
   var lastQuotaAttemptAt = 0;
@@ -190,12 +189,9 @@
   var transferRefreshLastAt = 0;
   var transferBatchWasBulk = false;
   var pendingFilesRefresh = false;
-  var pendingRecycleRefresh = false;
-  var pendingRecycleTimer = null;
   var crumbEllipsisBtn = null;
   var topSpacer = null;
   var bottomSpacer = null;
-  var inspectorSeq = 0;
   var shareTaskOrigin = new Map();
   var activeUnarchivePolls = new Map();
 
@@ -205,114 +201,14 @@
     return !!(API && API.runtime === 'web');
   }
 
-  function sanitizeDownloadSize(item) {
-    if (!item || item.sizeKnown === false) return null;
-    if (typeof item.size !== 'number' || !isFinite(item.size) || item.size < 0) return null;
-    return Math.floor(item.size);
-  }
-
-  function trimMapLimit(map, limit) {
-    while (map.size > limit) {
-      var oldestKey = map.keys().next().value;
-      if (oldestKey === undefined) break;
-      map.delete(oldestKey);
-    }
-  }
-
-  /* ================================================================== *
-   * 工具函数
-   * ================================================================== */
-
-  function h(tag, cls, text) {
-    var n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text !== undefined && text !== null) n.textContent = text;
-    return n;
-  }
-
-  function icon(name, cls) {
-    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('class', 'ic' + (cls ? ' ' + cls : ''));
-    svg.setAttribute('aria-hidden', 'true');
-    var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-    use.setAttribute('href', '#i-' + name);
-    svg.appendChild(use);
-    return svg;
-  }
-
-  function pad2(n) { return String(n).length < 2 ? '0' + n : String(n); }
-
-  function fmtSize(bytes) {
-    if (bytes === null || bytes === undefined || bytes === '') return '—';
-    var b = Number(bytes);
-    if (!isFinite(b) || b < 0) return '—';
-    if (b === 0) return '0 B';
-    var units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    var i = 0;
-    while (b >= 1024 && i < units.length - 1) { b /= 1024; i += 1; }
-    var v = i === 0 ? b : b.toFixed(b >= 100 ? 0 : (b >= 10 ? 1 : 2));
-    return v + ' ' + units[i];
-  }
-
-  function fmtTime(ts) {
-    var t = Number(ts);
-    if (!isFinite(t) || t <= 0) return '—';
-    var d = new Date(t);
-    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
-      ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-  }
-
-  function fmtSpeed(bps) {
-    var v = Number(bps);
-    if (!isFinite(v) || v <= 0) return '';
-    return fmtSize(v) + '/s';
-  }
-
-  function fmtEta(sec) {
-    var s = Number(sec);
-    if (!isFinite(s) || s < 0) return '';
-    if (s < 60) return '剩余 ' + Math.max(1, Math.round(s)) + ' 秒';
-    if (s < 3600) return '剩余 ' + Math.round(s / 60) + ' 分钟';
-    return '剩余 ' + (s / 3600).toFixed(1) + ' 小时';
-  }
-
-  /** 根据扩展名/分类选择图标。分类见契约：1 视频 2 图片 3 文档 4 音频 5 压缩包。 */
-  function iconFor(item) {
-    if (item.dir) return 'folder';
-    var ext = String(item.ext || (String(item.name || '').includes('.') && String(item.name).split('.').pop()) || '').toLowerCase();
-    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic', 'tiff', 'avif'].indexOf(ext) >= 0) return 'file-image';
-    if (['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v'].indexOf(ext) >= 0) return 'file-video';
-    if (ext === 'ts' && item.category === 1) return 'file-video';
-    if (['mp3', 'flac', 'wav', 'aac', 'ogg', 'm4a', 'wma', 'oga'].indexOf(ext) >= 0) return 'file-audio';
-    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso'].indexOf(ext) >= 0) return 'file-archive';
-    if (['js', 'ts', 'json', 'html', 'css', 'py', 'java', 'go', 'c', 'cpp', 'cs', 'sh', 'xml', 'yml', 'yaml', 'sql'].indexOf(ext) >= 0) return 'file-code';
-    if (['txt', 'md', 'doc', 'docx', 'pdf', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'rtf'].indexOf(ext) >= 0) return 'file-doc';
-    if (item.category === 1) return 'file-video';
-    if (item.category === 2) return 'file-image';
-    if (item.category === 3) return 'file-doc';
-    if (item.category === 4) return 'file-audio';
-    if (item.category === 5) return 'file-archive';
-    return 'file';
-  }
-
-  function catClass(item) {
-    if (item.dir) return 'cat-dir';
-    var ic = iconFor(item);
-    return 'cat-' + ic.replace('file-', '') || 'cat-other';
-  }
-
-  function itemFilterKey(item) {
-    if (!item) return 'other';
-    if (item.dir) return 'dir';
-    var ic = iconFor(item);
-    if (ic === 'file-image') return 'image';
-    if (ic === 'file-video') return 'video';
-    if (ic === 'file-audio') return 'audio';
-    if (ic === 'file-archive') return 'archive';
-    if (ic === 'file-doc' || ic === 'file-code') return 'doc';
-    return 'other';
-  }
+  var _utils = window.QDLCoreUtils || {};
+  var sanitizeDownloadSize = _utils.sanitizeDownloadSize, trimMapLimit = _utils.trimMapLimit,
+    h = _utils.h, icon = _utils.icon, pad2 = _utils.pad2, fmtInt = _utils.fmtInt, fmtBytes = _utils.fmtBytes,
+    fmtSize = _utils.fmtSize, fmtTime = _utils.fmtTime, fmtSpeed = _utils.fmtSpeed,
+    fmtEta = _utils.fmtEta, iconFor = _utils.iconFor, catClass = _utils.catClass,
+    itemFilterKey = _utils.itemFilterKey, fmtDuration = _utils.fmtDuration,
+    fmtSource = _utils.fmtSource, STORAGE_SRC_META = _utils.STORAGE_SRC_META,
+    friendlyFallbackReason = _utils.friendlyFallbackReason;
 
   // Replace on reset, append incrementally, invalidate on an in-place rename.
   // A selection, focus change or scroll never rebuilds the category index.
@@ -458,49 +354,6 @@
     if (['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'cbz', 'cbr'].indexOf(ext) >= 0) return true;
     return item.category === 5;
   }
-
-  function fmtDuration(sec) {
-    var s = Math.round(Number(sec) || 0);
-    if (!isFinite(s) || s <= 0) return '';
-    var hPart = Math.floor(s / 3600);
-    var mPart = Math.floor((s % 3600) / 60);
-    var sPart = s % 60;
-    return hPart > 0
-      ? (hPart + ':' + pad2(mPart) + ':' + pad2(sPart))
-      : (pad2(mPart) + ':' + pad2(sPart));
-  }
-
-  function fmtSource(src) {
-    var raw = String(src || '').trim();
-    if (!raw) return '';
-    var map = {
-      UPLOAD: '手动上传',
-      SAVE_AS: '分享转存',
-      SAVE_AS_ALL: '分享转存',
-      UNARCHIVE: '云端解压',
-      BACKUP: '自动备份',
-      BACKUP_ALL: '自动备份',
-      SAVE_TO: '网盘收藏',
-      AUTO: '自动归档',
-      PC: '桌面端上传',
-      WEB: '网页端上传',
-      ANDROID: 'Android 上传',
-      IOS: 'iOS 上传'
-    };
-    return map[raw.toUpperCase()] || raw;
-  }
-
-  var STORAGE_SRC_META = {
-    UPLOAD: { label: '手动上传', color: '#336DF4' },
-    SAVE_AS_ALL: { label: '分享转存', color: '#199E63' },
-    BACKUP_ALL: { label: '设备备份', color: '#E08B19' },
-    UNARCHIVE: { label: '云端解压', color: '#7B61FF' },
-    SAVE_TO: { label: '收藏与保存', color: '#0EA5E9' },
-    AUTO: { label: '自动保存', color: '#14B8A6' },
-    SECRET_SPACE: { label: '私密空间', color: '#EC4899' },
-    SHARED_ALBUM: { label: '共享相册', color: '#F97316' },
-    OTHER: { label: '其他文件', color: '#64748B' }
-  };
 
   function invalidateDirCache(fid) {
     if (fid === undefined || fid === null) {
@@ -1172,20 +1025,17 @@
   function resetSessionViews() {
     sessionViewId++;
     refreshGates = Object.create(null);
-    detailServiceFailures = 0;
+    _inspectorMod.resetDetailFailures();
     clearBanner('coupon');
     // Invalidate outstanding write decisions before another account can confirm.
-    overlayStack.slice().reverse().forEach(function (ui) {
-      if (ui.panel.matches('.dlg-confirm, .dlg-prompt, .dlg-picker, .dlg-storage')) ui.close(null);
-    });
+    closeSessionOverlays();
     state.transferQuery = '';
     if (el.transferQuery) el.transferQuery.value = '';
     if (pendingHint) pendingHint.close();
     prevTaskStatus.clear();
     transferBatchWasBulk = false;
     pendingFilesRefresh = false;
-    pendingRecycleRefresh = false;
-    if (pendingRecycleTimer) { clearTimeout(pendingRecycleTimer); pendingRecycleTimer = null; }
+    _recycleMod.resetRecycleState();
     resetTransferView();
     quotaRefresh = null;
     profileRefresh = null;
@@ -1195,7 +1045,7 @@
     uploadQuotaDue = false;
     dirDetailCache.clear();
     dirDetailInflight.clear();
-    dirPrefetchQueue.length = 0;
+    _inspectorMod.clearDirPrefetchQueue();
     disposeOptional('share');
     disposeOptional('archive');
     disposeOptional('preview');
@@ -1207,7 +1057,7 @@
     if (author && author.view) author.view.clearDrafts();
     activeCouponTaskIds = null;
     shareTaskOrigin.clear();
-    if (activeFolderScan) activeFolderScan.abort();
+    if (_fileOpsMod) _fileOpsMod.abortFolderScan();
     state.recycle.items = [];
     state.recycle.selected.clear();
     state.recycle.page = 0;
@@ -1216,12 +1066,9 @@
     state.recycle.loading = false;
     state.recycle.loadedOnce = false;
     state.recycle.error = '';
-    recycleSeq += 1;
     if (el.recycleList) renderRecycle();
     var ai = optionalViews.get('ai');
     if (ai && ai.view) ai.view.resetChat();
-    disposeOptional('share');
-    disposeOptional('archive');
   }
 
   /* ================================================================== *
@@ -1350,6 +1197,7 @@
   }
 
   function renderAccount() {
+    updateShortcuts();
     var ai = optionalViews.get('ai');
     if (ai && ai.view) ai.view.renderAgent();
     renderSidebarQuota();
@@ -1533,506 +1381,22 @@
     return quota;
   }
 
-  /* ================================================================== *
-   * 自绘对话框
-   * ================================================================== */
-
-  function closeOverlay(node) {
-    if (!node || !node.parentNode) return;
-    node.classList.add('overlay-out');
-    setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 140);
-  }
-
-  var overlayStack = [];
   var selectAllCanceled = false;
-
-  var OVERLAY_FOCUSABLE_SELECTOR = 'button, input, select, textarea, a[href], video[controls], audio[controls], summary, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
-
-  function getOverlayFocusables(panel) {
-    if (!panel || typeof panel.querySelectorAll !== 'function') return [];
-    return Array.prototype.slice.call(panel.querySelectorAll(OVERLAY_FOCUSABLE_SELECTOR))
-      .filter(function (n) { return !n.disabled && !n.hidden && n.offsetParent !== null; });
-  }
-
-  function openOverlay(build, signal) {
-    closeCtx();
-    closeCrumbMenu();
-    var prevFocus = document.activeElement;
-    var wrap = h('div', 'overlay');
-    var panel = h('div', 'dlg');
-    panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-modal', 'true');
-    wrap.appendChild(panel);
-    Array.prototype.slice.call(el.overlayRoot.querySelectorAll('.overlay-out')).forEach(function (n) {
-      if (n.parentNode) n.parentNode.removeChild(n);
-    });
-    el.overlayRoot.appendChild(wrap);
-    requestAnimationFrame(function () { wrap.classList.add('overlay-in'); });
-    var closed = false;
-    var resolveFn = null;
-    var api = { wrap: wrap, panel: panel, close: close, setResolve: function (fn) { resolveFn = fn; } };
-    overlayStack.push(api);
-    function close(result) {
-      if (closed) return;
-      closed = true;
-      var sIdx = overlayStack.indexOf(api);
-      if (sIdx >= 0) overlayStack.splice(sIdx, 1);
-      document.removeEventListener('keydown', onKey, true);
-      if (signal) signal.removeEventListener('abort', abort);
-      closeOverlay(wrap);
-      if (prevFocus && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus(); } catch (_) {}
-      }
-      if (resolveFn) resolveFn(result);
-    }
-    function abort() { close(null); }
-    wrap.addEventListener('mousedown', function (e) {
-      if (e.target === wrap && overlayStack[overlayStack.length - 1] === api) api.close(null);
-    });
-    function onKey(e) {
-      if (overlayStack[overlayStack.length - 1] !== api) return;
-      if (e.key === 'Escape') {
-        if (e.isComposing || e.keyCode === 229) return;
-        var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-        if (fsEl) {
-          e.preventDefault();
-          e.stopPropagation();
-          var exit = document.exitFullscreen || document.webkitExitFullscreen;
-          if (typeof exit === 'function') Promise.resolve(exit.call(document)).catch(function () {});
-          return;
-        }
-        e.preventDefault(); e.stopPropagation(); api.close(null); return;
-      }
-      if (e.key === 'Tab') {
-        var all = getOverlayFocusables(panel);
-        if (all.length === 0) {
-          e.preventDefault();
-          if (typeof panel.focus === 'function') {
-            if (!panel.hasAttribute('tabindex')) panel.tabIndex = -1;
-            try { panel.focus({ preventScroll: true }); } catch (_) {}
-          }
-          return;
-        }
-        if (all.length === 1) {
-          e.preventDefault();
-          all[0].focus();
-          return;
-        }
-        var idx = all.indexOf(document.activeElement);
-        if (idx < 0) {
-          e.preventDefault();
-          (e.shiftKey ? all[all.length - 1] : all[0]).focus();
-        } else if (e.shiftKey && idx === 0) {
-          e.preventDefault();
-          all[all.length - 1].focus();
-        } else if (!e.shiftKey && idx === all.length - 1) {
-          e.preventDefault();
-          all[0].focus();
-        }
-      }
-    }
-    document.addEventListener('keydown', onKey, true);
-    try {
-      build(api);
-    } catch (err) {
-      close(null);
-      throw err;
-    }
-    if (signal) {
-      if (signal.aborted) abort();
-      else signal.addEventListener('abort', abort, { once: true });
-    }
-    var autoTarget = panel.querySelector('[data-autofocus="1"]');
-    var autoOk = autoTarget && !autoTarget.disabled && !autoTarget.hidden && autoTarget.offsetParent !== null;
-    var visibleFocusables = getOverlayFocusables(panel);
-    var focusable = autoOk ? autoTarget : (
-      visibleFocusables.find(function (n) { return n.tagName === 'INPUT' || n.tagName === 'TEXTAREA' || n.tagName === 'SELECT'; })
-      || visibleFocusables[0]
-      || panel
-    );
-    if (focusable === panel && !panel.hasAttribute('tabindex')) panel.tabIndex = -1;
-    if (focusable && typeof focusable.focus === 'function') {
-      setTimeout(function () {
-        if (closed || overlayStack[overlayStack.length - 1] !== api) return;
-        try { focusable.focus({ preventScroll: true }); } catch (_) { try { focusable.focus(); } catch (__) {} }
-      }, 30);
-    }
-    return api;
-  }
-
-  /** 二次确认对话框。danger=true 时确认按钮为红色，且默认焦点停在「取消」防止误按 Enter 删除。 */
-  function confirmDialog(opts) {
-    var o = opts || {};
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-confirm');
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon(o.danger ? 'warn' : 'info', 'dlg-ic' + (o.danger ? ' danger' : '')));
-        head.appendChild(h('h3', 'dlg-title', o.title || '请确认'));
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'dlg-body');
-        body.appendChild(h('p', 'dlg-msg', o.message || ''));
-        if (o.detail) body.appendChild(h('p', 'dlg-detail', o.detail));
-        if (o.list && o.list.length) {
-          var ul = h('ul', 'dlg-list');
-          o.list.slice(0, 12).forEach(function (t) { ul.appendChild(h('li', null, t)); });
-          if (o.list.length > 12) ul.appendChild(h('li', 'muted', '…等共 ' + o.list.length + ' 项'));
-          body.appendChild(ul);
-        }
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = o.cancelText || '取消';
-        cancel.addEventListener('click', function () { ui.close(false); });
-        var ok = h('button', 'btn ' + (o.danger ? 'btn-danger' : 'btn-primary'));
-        ok.type = 'button';
-        ok.textContent = o.confirmText || '确定';
-        ok.addEventListener('click', function () { ui.close(true); });
-        foot.appendChild(cancel);
-        foot.appendChild(ok);
-        ui.panel.appendChild(foot);
-        if (o.danger) cancel.dataset.autofocus = '1';
-        else ok.dataset.autofocus = '1';
-      }, o.signal);
-      api.wrap.addEventListener('keydown', function (e) {
-        // 绝不拦截按钮自身的原生 Enter（否则危险操作焦点在「取消」时按 Enter 会误删！）
-        if (e.key === 'Enter' && !e.isComposing && !o.danger) {
-          var tag = (e.target && e.target.tagName) || '';
-          if (tag === 'BUTTON') return;
-          var ok = api.panel.querySelector('.dlg-foot .btn:last-child');
-          if (ok) ok.click();
-        }
-      });
-    });
-  }
-
-  /** 文本输入对话框（新建文件夹 / 重命名）。validate 返回错误文案或 null。 */
-  function promptDialog(opts) {
-    var o = opts || {};
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-prompt');
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon(o.icon || 'rename', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', o.title || '请输入'));
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'dlg-body');
-        if (o.message) body.appendChild(h('p', 'dlg-msg', o.message));
-        var input = h('input', 'input dlg-input');
-        input.type = 'text';
-        input.value = o.value || '';
-        input.placeholder = o.placeholder || '';
-        input.spellcheck = false;
-        input.autocomplete = 'off';
-        body.appendChild(input);
-        var err = h('p', 'dlg-error');
-        err.hidden = true;
-        body.appendChild(err);
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = '取消';
-        cancel.addEventListener('click', function () { ui.close(null); });
-        var ok = h('button', 'btn btn-primary');
-        ok.type = 'button';
-        ok.textContent = o.confirmText || '确定';
-        ok.addEventListener('click', submit);
-        foot.appendChild(cancel);
-        foot.appendChild(ok);
-        ui.panel.appendChild(foot);
-
-        input.addEventListener('keydown', function (e) {
-          if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); }
-        });
-        input.addEventListener('input', function () { err.hidden = true; });
-
-        function submit() {
-          var v = input.value.trim();
-          if (!v) { err.textContent = '不能为空'; err.hidden = false; input.focus(); return; }
-          if (o.validate) {
-            var msg = o.validate(v);
-            if (msg) { err.textContent = msg; err.hidden = false; input.focus(); return; }
-          }
-          ui.close(v);
-        }
-        setTimeout(function () {
-          if (overlayStack[overlayStack.length - 1] !== ui || !input.isConnected) return;
-          input.focus();
-          var dot = input.value.lastIndexOf('.');
-          if (dot > 0 && !o.selectAll) input.setSelectionRange(0, dot); else input.select();
-        }, 30);
-      });
-    });
-  }
-
-  /**
-   * 目录选择器：支持独立「上一级」按钮、面包屑、新建文件夹与键盘浏览，根目录 fid 恒为 '0'。
-   * 返回选中的目标目录 fid，取消返回 null。
-   */
-  function pickDirDialog(opts) {
-    var o = opts || {};
-    var cur = { fid: ROOT_FID, name: '全部文件' };
-    var crumbs = [{ fid: ROOT_FID, name: '全部文件' }];
-    var exclude = o.excludeFids || [];
-    var chosen = null;
-    var chosenName = '';
-    var listBox, crumbBox, confirmBtn, upBtn, mkdirBtn, hintEl, loadSeq = 0, loadingMore = false;
-
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-picker');
-
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon('move', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', o.title || '选择目标目录'));
-        ui.panel.appendChild(head);
-
-        var toolbar = h('div', 'picker-toolbar');
-        upBtn = h('button', 'btn btn-sm');
-        upBtn.type = 'button';
-        upBtn.title = '返回上一级（Alt+↑ / Backspace）';
-        upBtn.appendChild(icon('arrow-up'));
-        upBtn.appendChild(h('span', null, '上一级'));
-        upBtn.disabled = true;
-        upBtn.addEventListener('click', pickerGoUp);
-        toolbar.appendChild(upBtn);
-
-        crumbBox = h('div', 'picker-crumbs');
-        toolbar.appendChild(crumbBox);
-
-        mkdirBtn = h('button', 'btn btn-sm btn-ghost');
-        mkdirBtn.type = 'button';
-        mkdirBtn.title = '在此处新建文件夹';
-        mkdirBtn.appendChild(icon('folder-plus'));
-        mkdirBtn.appendChild(h('span', null, '新建'));
-        mkdirBtn.addEventListener('click', pickerMkdir);
-        toolbar.appendChild(mkdirBtn);
-        ui.panel.appendChild(toolbar);
-
-        listBox = h('div', 'picker-list');
-        var loading = h('div', 'picker-loading', '加载中…');
-        listBox.appendChild(loading);
-        ui.panel.appendChild(listBox);
-
-        hintEl = h('div', 'picker-hint', '目标目录：全部文件');
-        ui.panel.appendChild(hintEl);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = '取消';
-        cancel.addEventListener('click', function () { ui.close(null); });
-        confirmBtn = h('button', 'btn btn-primary');
-        confirmBtn.type = 'button';
-        confirmBtn.textContent = o.confirmText || '移动到此处';
-        confirmBtn.addEventListener('click', function () {
-          ui.close(chosen === null ? cur.fid : chosen);
-        });
-        foot.appendChild(cancel);
-        foot.appendChild(confirmBtn);
-        ui.panel.appendChild(foot);
-
-        ui.wrap.addEventListener('keydown', function (e) {
-          var tag = (e.target && e.target.tagName) || '';
-          if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-          if ((e.altKey && e.key === 'ArrowUp') || (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey)) {
-            e.preventDefault();
-            pickerGoUp();
-          }
-        });
-
-        loadDir(ROOT_FID);
-      }, o.signal);
-
-      function updateHint() {
-        if (!hintEl) return;
-        hintEl.textContent = chosen !== null
-          ? ('已选目标：' + (chosenName || cur.name))
-          : ('目标目录：' + cur.name);
-      }
-
-      function pickerGoUp() {
-        if (crumbs.length <= 1) return;
-        crumbs = crumbs.slice(0, crumbs.length - 1);
-        var target = crumbs[crumbs.length - 1];
-        cur = { fid: target.fid, name: target.name };
-        chosen = null;
-        chosenName = '';
-        loadDir(target.fid);
-      }
-
-      async function pickerMkdir() {
-        var writeAccount = state.account;
-        var name = await promptDialog({
-          title: '新建文件夹',
-          message: '将在「' + cur.name + '」下创建文件夹。',
-          placeholder: '请输入文件夹名称',
-          confirmText: '创建',
-          icon: 'folder-plus',
-          validate: validateName
-        });
-        if (name === null || !sameAccountSession(writeAccount)) return;
-        try {
-          var targetFid = cur.fid;
-          var accepted = await API.fs.mkdir({ _expectedSessionGeneration: writeAccount.sessionGeneration, pdirFid: targetFid, name: name });
-          if (!sameAccountSession(writeAccount)) return;
-          await waitAcceptedTask(accepted, writeAccount);
-          invalidateDirCache(targetFid);
-          toast('ok', '已创建「' + name + '」');
-          if (String(cur.fid) === String(targetFid)) {
-            var expectedFid = accepted && accepted.fid ? String(accepted.fid) : '';
-            loadDir(targetFid, 1, false, { expectedFid: expectedFid, expectedName: name });
-          }
-        } catch (err) {
-          reportError(err, '新建文件夹失败');
-        }
-      }
-
-      function renderPickerCrumbs() {
-        if (upBtn) upBtn.disabled = crumbs.length <= 1;
-        crumbBox.textContent = '';
-        crumbs.forEach(function (c, i) {
-          if (i > 0) crumbBox.appendChild(icon('chevron', 'crumb-sep'));
-          var b = h('button', 'crumb-item');
-          b.type = 'button';
-          b.textContent = c.name;
-          b.disabled = i === crumbs.length - 1;
-          b.addEventListener('click', function () {
-            crumbs = crumbs.slice(0, i + 1);
-            cur = { fid: c.fid, name: c.name };
-            chosen = null;
-            chosenName = '';
-            loadDir(c.fid);
-          });
-          crumbBox.appendChild(b);
-        });
-        crumbBox.scrollLeft = crumbBox.scrollWidth;
-        updateHint();
-      }
-
-      async function loadDir(fid, page, append, opts) {
-        if (append && loadingMore) return;
-        page = page || 1;
-        opts = opts || {};
-        var silent = !!(opts.silent && !append);
-        var seq = append ? loadSeq : ++loadSeq;
-        loadingMore = !!append;
-        var more = listBox.querySelector('.picker-more');
-        if (more && more.parentNode) more.parentNode.removeChild(more);
-        var indicator = null;
-        if (!silent) {
-          if (!append) listBox.textContent = '';
-          indicator = h('div', 'picker-loading', '加载中…');
-          listBox.appendChild(indicator);
-        }
-        renderPickerCrumbs();
-        try {
-          var res = await API.fs.list({ pdirFid: fid, page: page, size: 100, sort: 'file_type:asc,file_name:asc' });
-          if (pickerClosed || seq !== loadSeq) return;
-          if (seq !== loadSeq) return;
-          loadingMore = false;
-          var dirs = (res && res.list ? res.list : []).filter(function (it) { return it && it.dir; });
-          if (silent) {
-            listBox.textContent = '';
-          } else if (indicator && indicator.parentNode) {
-            indicator.parentNode.removeChild(indicator);
-          }
-          if (dirs.length) {
-            var oldEmpty = listBox.querySelector('.picker-empty');
-            if (oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
-          }
-          if (!dirs.length && !append && !listBox.querySelector('.picker-row')) {
-            listBox.appendChild(h('div', 'picker-empty', '当前目录下没有子文件夹'));
-          } else {
-            dirs.forEach(function (d) {
-              var row = h('button', 'picker-row');
-              row.type = 'button';
-              row.dataset.fid = d.fid;
-              var disabled = exclude.indexOf(String(d.fid)) >= 0;
-              if (disabled) { row.disabled = true; row.title = '不能选择该项自身'; }
-              row.appendChild(icon('folder', 'picker-ic'));
-              var nameSpan = h('span', 'picker-name', d.name);
-              nameSpan.title = d.name;
-              row.appendChild(nameSpan);
-              var enter = h('span', 'picker-enter', '进入');
-              row.appendChild(enter);
-              row.addEventListener('click', function (e) {
-                if (e.target && e.target.classList && e.target.classList.contains('picker-enter')) return;
-                if (disabled) return;
-                if (chosen === d.fid) { chosen = null; chosenName = ''; }
-                else { chosen = d.fid; chosenName = d.name; }
-                Array.prototype.forEach.call(listBox.querySelectorAll('.picker-row'), function (r) {
-                  r.classList.toggle('selected', r.dataset.fid === chosen);
-                });
-                updateHint();
-              });
-              function enterSubdir() {
-                if (disabled) return;
-                crumbs = crumbs.concat([{ fid: d.fid, name: d.name }]);
-                cur = { fid: d.fid, name: d.name };
-                chosen = null;
-                chosenName = '';
-                loadDir(d.fid);
-              }
-              row.addEventListener('dblclick', enterSubdir);
-              enter.addEventListener('click', function (e) {
-                e.stopPropagation();
-                enterSubdir();
-              });
-              listBox.appendChild(row);
-            });
-          }
-          if (res && res.hasMore) {
-            var next = h('button', 'btn picker-more', '加载更多目录');
-            next.type = 'button';
-            next.addEventListener('click', function () { loadDir(fid, page + 1, true); });
-            listBox.appendChild(next);
-          }
-          if (!append && (opts.expectedFid || opts.expectedName)) {
-            var expectedFound = dirs.some(function (d) {
-              return (opts.expectedFid && String(d.fid) === opts.expectedFid)
-                || (opts.expectedName && d.name === opts.expectedName);
-            });
-            var delays = [650, 1400, 2600];
-            var retryIndex = opts._retryIndex || 0;
-            if (!expectedFound && retryIndex < delays.length) {
-              setTimeout(function () {
-                if (pickerClosed || !api || !api.wrap || !api.wrap.isConnected) return;
-                if (seq !== loadSeq || String(cur.fid) !== String(fid)) return;
-                invalidateDirCache(fid);
-                loadDir(fid, 1, false, {
-                  expectedFid: opts.expectedFid,
-                  expectedName: opts.expectedName,
-                  silent: true,
-                  _retryIndex: retryIndex + 1
-                });
-              }, delays[retryIndex]);
-            }
-          }
-        } catch (err) {
-          if (seq !== loadSeq) return;
-          loadingMore = false;
-          if (!silent) {
-            listBox.textContent = '';
-            var e2 = reportError(err, '读取目录失败');
-            listBox.appendChild(h('div', 'picker-empty', e2.message || '读取目录失败'));
-          }
-        }
-      }
-    });
-  }
+  var _dialogsMod = window.QDLCoreModules.dialogs({
+    API: API, ROOT_FID: ROOT_FID, STORAGE_SRC_META: STORAGE_SRC_META, el: el, state: state,
+    h: h, icon: icon, fmtInt: fmtInt, fmtSize: fmtSize, toast: toast, reportError: reportError,
+    closeCtx: function () { return closeCtx.apply(null, arguments); },
+    closeCrumbMenu: function () { return closeCrumbMenu.apply(null, arguments); },
+    validateName: function () { return validateName.apply(null, arguments); },
+    invalidateDirCache: invalidateDirCache, sameAccountSession: sameAccountSession,
+    waitAcceptedTask: function () { return waitAcceptedTask.apply(null, arguments); },
+    freeBytesOf: freeBytesOf, needsLoginState: needsLoginState,
+    refreshQuota: refreshQuota, setView: function () { return setView.apply(null, arguments); }
+  });
+  var closeOverlay = _dialogsMod.closeOverlay, getOverlayFocusables = _dialogsMod.getOverlayFocusables,
+    openOverlay = _dialogsMod.openOverlay, closeSessionOverlays = _dialogsMod.closeSessionOverlays,
+    confirmDialog = _dialogsMod.confirmDialog, promptDialog = _dialogsMod.promptDialog,
+    pickDirDialog = _dialogsMod.pickDirDialog, openStorageDetailModal = _dialogsMod.openStorageDetailModal;
 
   /* ================================================================== *
    * 右键菜单
@@ -2184,8 +1548,9 @@
   function makeCrumbBtn(c, last, extraClass) {
     var b = h('button', 'crumb-item' + (last ? ' current' : '') + (extraClass ? ' ' + extraClass : ''));
     b.type = 'button';
-    b.textContent = c.name;
-    b.title = last ? c.name : ('返回 ' + c.name);
+    var label = useP1 && c.fid === ROOT_FID ? '我的文件' : c.name;
+    b.textContent = label;
+    b.title = last ? label : ('返回 ' + label);
     b.disabled = last;
     if (!last) {
       b.addEventListener('click', function () {
@@ -2341,6 +1706,7 @@
     [el.directoryNav, el.searchBox, el.btnMkdir, el.btnUpload, el.btnUploadDir, el.btnRefresh].forEach(function (n) {
       if (n) n.hidden = !filesView;
     });
+    $('p1-add').hidden = !useP1;
     if (el.btnShareImport) el.btnShareImport.hidden = !filesView || !state.settings.shareLinksEnabled;
   }
 
@@ -2440,7 +1806,7 @@
     if (persist) saveLayout({ sortBy: sortBy });
     // Reissue the query so ordering includes results outside the loaded page.
     resetList();
-    loadPage({ reset: true });
+    loadPage({ reset: true, skipLayoutRestore: !!persist });
   }
 
   function toggleSortColumn(col) {
@@ -2584,7 +1950,7 @@
     closeCtx();
     closeCrumbMenu();
     listSeq += 1;
-    inspectorSeq += 1;
+    _inspectorMod.bumpInspectorSeq();
     silentLoadSeq += 1;
     state.silentLoading = false;
     listVersion += 1;
@@ -2718,7 +2084,7 @@
     }
     var nextPage = o.reset ? 1 : state.page + 1;
     var targetFid = state.fid;
-    if (o.reset && !silent && state.mode === 'browse' && state.settings.folderLayout && !layoutState) {
+    if (o.reset && !silent && !o.skipLayoutRestore && state.mode === 'browse' && state.settings.folderLayout && !layoutState) {
       await restoreLayout(targetFid);
       if (seq !== listSeq) return false;
     }
@@ -2790,10 +2156,14 @@
           hasMore: state.hasMore
         });
       }
+      var initialScroll = el.listwrap ? el.listwrap.scrollTop : 0;
       renderRows(seq, true);
       if (typeof o.restoreScroll === 'number' && isFinite(o.restoreScroll) && el.listwrap) {
-        el.listwrap.scrollTop = o.restoreScroll;
-        renderRows(seq, true);
+        var userMoved = typeof o.initialScrollAtRequest === 'number' && Math.abs(initialScroll - o.initialScrollAtRequest) > 4;
+        if (!userMoved) {
+          el.listwrap.scrollTop = o.restoreScroll;
+          renderRows(seq, true);
+        }
       }
       updateSelectAll();
       loadOk = true;
@@ -2845,7 +2215,7 @@
     var savedScroll = el.listwrap ? el.listwrap.scrollTop : 0;
     pendingFilesRefresh = false;
     invalidateDirCache(state.fid);
-    loadPage({ reset: true, silent: true, preserveSelection: true, restoreScroll: savedScroll });
+    loadPage({ reset: true, silent: true, preserveSelection: true, restoreScroll: savedScroll, initialScrollAtRequest: savedScroll });
   }
 
   function startAutoRefreshLoop() {
@@ -2898,10 +2268,7 @@
   }
 
   function stopHubPollLoop() {
-    if (hubStartupTimer !== null) {
-      clearTimeout(hubStartupTimer);
-      hubStartupTimer = null;
-    }
+    if (_hubMod) _hubMod.clearStartupTimer();
     if (hubPollTimer) {
       clearInterval(hubPollTimer);
       hubPollTimer = null;
@@ -3494,2765 +2861,123 @@
     state.lastIndex = index;
   }
 
-  /* ================================================================== *
-   * 文件详情侧栏（Inspector）+ 文件夹大小自动回填 + 历史版本
-   * ================================================================== */
-
-  function formatFullPath(fp) {
-    if (!fp) return '';
-    if (Array.isArray(fp)) {
-      var names = fp.map(function (c) { return c && c.name ? String(c.name) : ''; }).filter(Boolean);
-      return names.length ? ('/' + names.join('/')) : '';
-    }
-    return String(fp);
-  }
-
-  var runtimeTuning = {
-    version: 0,
-    dirDetailNegCacheMs: 300000,
-    dirDetailConcurrency: 2
-  };
-  function applyRuntimeTuning(t) {
-    if (!t || typeof t !== 'object') return;
-    if (typeof t.version === 'number' && isFinite(t.version)) runtimeTuning.version = t.version;
-    if (typeof t.dirDetailNegCacheMs === 'number' && isFinite(t.dirDetailNegCacheMs)) {
-      runtimeTuning.dirDetailNegCacheMs = Math.max(10000, Math.min(3600000, t.dirDetailNegCacheMs));
-    }
-    if (typeof t.dirDetailConcurrency === 'number' && isFinite(t.dirDetailConcurrency)) {
-      runtimeTuning.dirDetailConcurrency = Math.max(1, Math.min(4, Math.round(t.dirDetailConcurrency)));
-    }
-  }
-
-  var detailServiceFailures = 0;
-  function folderRetryDelay(entry) {
-    return Math.min(3600000, runtimeTuning.dirDetailNegCacheMs * Math.pow(2, Math.min(6, Math.max(0, (entry.failures || 1) - 1))));
-  }
-
-  async function fetchDirDetail(fid, opts) {
-    var key = String(fid || '');
-    var o = opts || {};
-    if (!key || !API.has('fs', 'dirDetail')) return null;
-    var cached = dirDetailCache.get(key);
-    var now = Date.now();
-    if (!o.force && !o.manual && cached && cached.failed && (now - cached.ts) < folderRetryDelay(cached)) {
-      return null;
-    }
-    if (!o.force && cached && !cached.failed && cached.finished && (now - cached.ts) < 60000) {
-      return cached;
-    }
-    var inflight = dirDetailInflight.get(key);
-    if (inflight && (inflight.manual || !o.manual)) return inflight.promise;
-    var account = state.account;
-    if (!o.manual && (document.hidden || !canRefresh('detail'))) return null;
-    var request = { manual: !!o.manual, promise: null };
-    dirDetailInflight.set(key, request);
-    request.promise = (async function () {
-      try {
-        var res = await API.fs.dirDetail(key, o.manual ? undefined : { background: true });
-        if (dirDetailInflight.get(key) !== request || !sameAccountSession(account)) return null;
-        var validSize = res && res.size != null && Number.isFinite(Number(res.size));
-        if (!res || typeof res !== 'object' || (!validSize && res.finished !== false)) {
-          throw new Error('目录详情缺少有效大小');
-        }
-        var entry = {
-          fid: key,
-          size: validSize ? Math.max(0, Number(res.size)) : cached && cached.size,
-          items: Math.max(0, Number(res.items) || 0),
-          finished: res.finished !== false,
-          failed: false,
-          ts: Date.now()
-        };
-        detailServiceFailures = 0;
-        delete refreshGates.detail;
-        dirDetailCache.set(key, entry);
-        trimMapLimit(dirDetailCache, 500);
-        var row = rowMap.get(key);
-        var it = findItem(key);
-        if (row && it) updateRow(row, it);
-        if (state.inspectorOpen && state.inspectorFid === key && it) {
-          renderInspector(it);
-        }
-        return entry;
-      } catch (error) {
-        if (dirDetailInflight.get(key) === request && sameAccountSession(account)) {
-          // Suppress a whole screen of failed requests during an outage. A
-          // single unavailable folder should only cool down its own entry.
-          var code = API.normalizeError(error).code;
-          var transient = /^(NETWORK|TIMEOUT|SERVER|RATE_LIMIT|RATE_LIMITED)$/.test(code);
-          if (!o.manual && transient) {
-            detailServiceFailures += 1;
-            if ((detailServiceFailures >= 2 || /^RATE_LIMIT/.test(code)) && canRefresh('detail')) {
-              refreshFailed('detail', 15000);
-            }
-          }
-          dirDetailCache.set(key, Object.assign({}, cached, { fid: key, failed: true, retryOnReconnect: transient, failures: Math.min(7, ((cached && cached.failures) || 0) + 1), ts: Date.now() }));
-          trimMapLimit(dirDetailCache, 500);
-          var failedItem = findItem(key);
-          var failedRow = rowMap.get(key);
-          if (failedItem && failedRow) updateRow(failedRow, failedItem);
-          if (failedItem && state.inspectorOpen && state.inspectorFid === key) renderInspector(failedItem);
-        }
-        return null;
-      } finally {
-        if (dirDetailInflight.get(key) === request) dirDetailInflight.delete(key);
-      }
-    })();
-    return request.promise;
-  }
-
-  /**
-   * 自动后台统计当前可视区内的文件夹真实大小并即时回填列表「大小」列，
-   * 无需点开详情抽屉；并发受远端热配置控制（默认 2），对 500/超时目录自动负缓存冷却。
-   */
-  var dirPrefetchQueue = [];
-  var dirPrefetchActive = 0;
-
-  function drainFolderPrefetch() {
-    while (dirPrefetchQueue.length && dirPrefetchActive < runtimeTuning.dirDetailConcurrency) {
-      var job = dirPrefetchQueue.shift();
-      if (document.hidden || !canRefresh('detail') || job.seq !== listSeq || state.view !== 'files' || needsLoginState() || !rowMap.has(job.fid)) continue;
-      if (dirDetailInflight.has(job.fid)) continue;
-      dirPrefetchActive += 1;
-      (async function (activeJob) {
-        try {
-          await fetchDirDetail(activeJob.fid);
-        } finally {
-          dirPrefetchActive -= 1;
-          drainFolderPrefetch();
-        }
-      })(job);
-    }
-  }
-
-  function prefetchFolderSizes(dirs, seq) {
-    if (!API.injected || needsLoginState() || !API.has('fs', 'dirDetail')) return;
-    var now = Date.now();
-    dirPrefetchQueue = dirs.map(function (dir) { return { fid: String(dir.fid), seq: seq }; }).filter(function (job) {
-      if (dirDetailInflight.has(job.fid)) return false;
-      var cached = dirDetailCache.get(job.fid);
-      var ttl = !cached ? 0 : cached.failed ? folderRetryDelay(cached) : cached.finished ? 60000 : 8000;
-      return !cached || now - cached.ts >= ttl;
-    });
-    drainFolderPrefetch();
-  }
-
-  function setInspectorOpen(open) {
-    state.inspectorOpen = !!open;
-    if (el.fileInspector) el.fileInspector.hidden = !state.inspectorOpen;
-    if (el.btnInspector) {
-      el.btnInspector.classList.toggle('active', state.inspectorOpen);
-      el.btnInspector.setAttribute('aria-pressed', state.inspectorOpen ? 'true' : 'false');
-    }
-    if (state.inspectorOpen) renderInspector();
-  }
-
-  function renderInspector(detailedItem) {
-    if (!state.inspectorOpen || !el.inspectorBody) return;
-    var body = el.inspectorBody;
-    body.textContent = '';
-    var sel = selectedItems();
-    if (!detailedItem && sel.length > 1) {
-      state.inspectorFid = null;
-      var selDirs = sel.filter(function (x) { return x.dir; });
-      var selFiles = sel.filter(function (x) { return !x.dir; });
-      var fileBytes = selFiles.reduce(function (acc, x) { return acc + (Number(x.size) || 0); }, 0);
-      var dirs = selDirs.length;
-      var files = selFiles.length;
-      var multiHero = h('div', 'inspector-hero');
-      var mic = h('span', 'fileicon cat-dir');
-      mic.appendChild(icon('folder'));
-      multiHero.appendChild(mic);
-      multiHero.appendChild(h('div', 'inspector-name', '已选中 ' + sel.length + ' 个项目'));
-      body.appendChild(multiHero);
-
-      var multiMeta = h('div', 'inspector-meta');
-      function addMultiKv(k, v) {
-        var row = h('div', 'inspector-kv');
-        row.appendChild(h('span', 'inspector-k', k));
-        row.appendChild(h('span', 'inspector-v', v));
-        multiMeta.appendChild(row);
-      }
-      addMultiKv('文件夹', dirs + ' 个');
-      addMultiKv('文件', files + ' 个');
-      if (files > 0) addMultiKv('已选文件大小', fmtSize(fileBytes));
-
-      if (dirs > 0 && API.has('fs', 'dirDetail')) {
-        var allCached = selDirs.every(function (d) {
-          var cached = dirDetailCache.get(String(d.fid));
-          return cached && !cached.failed && cached.finished && Number.isFinite(cached.size);
-        });
-        if (allCached) {
-          var dirBytes = 0;
-          var dirItems = 0;
-          selDirs.forEach(function (d) {
-            var c = dirDetailCache.get(String(d.fid));
-            if (c) { dirBytes += c.size; dirItems += c.items; }
-          });
-          addMultiKv('含文件夹总大小', fmtSize(fileBytes + dirBytes));
-          addMultiKv('文件夹内含项数', fmtInt(dirItems) + ' 项');
-        }
-        var calcBtn = h('button', 'btn btn-sm inspector-calc-btn');
-        calcBtn.type = 'button';
-        calcBtn.id = 'btn-inspector-calc-multi';
-        calcBtn.appendChild(icon('refresh'));
-        calcBtn.appendChild(h('span', null, allCached ? '重新统计含文件夹大小' : '统计含文件夹的总大小'));
-        calcBtn.addEventListener('click', async function () {
-          calcBtn.disabled = true;
-          calcBtn.lastChild.textContent = '正在统计文件夹大小…';
-          var selectionAccount = state.account;
-          var queue = selDirs.slice();
-          var workers = [];
-          var concurrency = Math.min(4, queue.length);
-          for (var w = 0; w < concurrency; w++) {
-            workers.push((async function () {
-              while (queue.length && sameAccountSession(selectionAccount)) {
-                var next = queue.shift();
-                if (next) await fetchDirDetail(next.fid, { force: true, manual: true });
-              }
-            })());
-          }
-          await Promise.all(workers);
-          if (sameAccountSession(selectionAccount) && state.inspectorOpen) renderInspector();
-        });
-        multiMeta.appendChild(calcBtn);
-      }
-      body.appendChild(multiMeta);
-
-      var mActs = h('div', 'inspector-actions');
-      if (sel.length > 0) {
-        var dlAll = h('button', 'btn btn-sm btn-primary');
-        dlAll.type = 'button';
-        dlAll.appendChild(icon('download'));
-        dlAll.appendChild(h('span', null, dirs > 0 ? ('下载已选项目 (' + sel.length + ')') : ('下载已选文件 (' + selFiles.length + ')')));
-        dlAll.addEventListener('click', function () { downloadItems(sel); });
-        mActs.appendChild(dlAll);
-
-        var dlAllPick = h('button', 'btn btn-sm');
-        dlAllPick.type = 'button';
-        dlAllPick.appendChild(icon('folder-open'));
-        dlAllPick.appendChild(h('span', null, '下载到指定位置…'));
-        dlAllPick.addEventListener('click', function () { downloadItems(sel, { pickDir: true }); });
-        mActs.appendChild(dlAllPick);
-      }
-      var mvAll = h('button', 'btn btn-sm');
-      mvAll.type = 'button';
-      mvAll.appendChild(icon('move'));
-      mvAll.appendChild(h('span', null, '移动到…'));
-      mvAll.addEventListener('click', function () { doTransferOp('move', sel); });
-      mActs.appendChild(mvAll);
-
-      var cpAll = h('button', 'btn btn-sm');
-      cpAll.type = 'button';
-      cpAll.appendChild(icon('copy'));
-      cpAll.appendChild(h('span', null, '复制到…'));
-      cpAll.addEventListener('click', function () { doTransferOp('copy', sel); });
-      mActs.appendChild(cpAll);
-
-      var rmAll = h('button', 'btn btn-sm btn-danger');
-      rmAll.type = 'button';
-      rmAll.appendChild(icon('trash'));
-      rmAll.appendChild(h('span', null, '删除已选'));
-      rmAll.addEventListener('click', function () { doRemove(sel, { bulk: true }); });
-      mActs.appendChild(rmAll);
-
-      body.appendChild(mActs);
-      return;
-    }
-    var item = detailedItem || (sel.length === 1 ? sel[0] : (state.inspectorFid ? findItem(state.inspectorFid) : null));
-    if (!item) {
-      body.appendChild(h('div', 'inspector-empty', '单击任意文件或文件夹可在此查看详细信息与快捷操作。'));
-      return;
-    }
-    var fidStr = String(item.fid);
-    state.inspectorFid = fidStr;
-    var hero = h('div', 'inspector-hero');
-    var ic = h('span', 'fileicon ' + catClass(item));
-    ic.appendChild(icon(iconFor(item)));
-    hero.appendChild(ic);
-    hero.appendChild(h('div', 'inspector-name', item.name));
-    body.appendChild(hero);
-
-    var meta = h('div', 'inspector-meta');
-    function addKv(k, v, opts) {
-      if (v === undefined || v === null || v === '') return;
-      var o = typeof opts === 'boolean' ? { mono: opts } : (opts || {});
-      var row = h('div', 'inspector-kv');
-      row.appendChild(h('span', 'inspector-k', k));
-      if (o.copyLabel || o.actionBtn) {
-        var line = h('div', 'inspector-kv-line');
-        line.appendChild(h('span', 'inspector-v' + (o.mono ? ' mono' : ''), String(v)));
-        if (o.copyLabel) {
-          var cb = h('button', 'inspector-mini-btn');
-          cb.type = 'button';
-          cb.title = '复制' + o.copyLabel;
-          cb.setAttribute('aria-label', '复制' + o.copyLabel);
-          cb.appendChild(icon('copy'));
-          cb.addEventListener('click', function () { copyText(String(v), o.copyLabel); });
-          line.appendChild(cb);
-        }
-        if (o.actionBtn) line.appendChild(o.actionBtn);
-        row.appendChild(line);
-      } else {
-        row.appendChild(h('span', 'inspector-v' + (o.mono ? ' mono' : ''), String(v)));
-      }
-      meta.appendChild(row);
-    }
-
-    var typeDesc = item.dir
-      ? '文件夹'
-      : ((item.ext ? item.ext.toUpperCase() + ' 文件' : '文件') + (item.formatType ? ' · ' + item.formatType : ''));
-    addKv('类型', typeDesc);
-
-    if (item.dir) {
-      var dInfo = dirDetailCache.get(fidStr);
-      var refreshDirBtn = h('button', 'inspector-mini-btn');
-      refreshDirBtn.type = 'button';
-      refreshDirBtn.id = 'btn-inspector-dir-refresh';
-      refreshDirBtn.title = '重新统计文件夹大小';
-      refreshDirBtn.setAttribute('aria-label', '重新统计文件夹大小');
-      refreshDirBtn.appendChild(icon('refresh'));
-      refreshDirBtn.addEventListener('click', function () {
-        fetchDirDetail(fidStr, { force: true, manual: true }).then(function () {
-          if (state.inspectorOpen && state.inspectorFid === fidStr) renderInspector(item);
-        });
-      });
-      if (dInfo && !Number.isFinite(dInfo.size)) {
-        addKv('文件夹大小', dInfo.failed ? '暂未取得 · 可点击重试' : '正在统计…', { actionBtn: refreshDirBtn });
-      } else if (dInfo) {
-        var sizeStr = (dInfo.size > 0 ? fmtSize(dInfo.size) : '0 B') + '（' + fmtInt(dInfo.size) + ' 字节）';
-        addKv('文件夹大小', dInfo.failed ? ('上次统计 · ' + sizeStr) : (dInfo.finished ? sizeStr : ('统计中 · 当前 ' + fmtSize(dInfo.size))), { actionBtn: refreshDirBtn });
-        addKv('内含项目', fmtInt(dInfo.items) + ' 项' + (dInfo.finished ? '' : '（扫描中…）'));
-      } else if (API.has('fs', 'dirDetail')) {
-        addKv('文件夹大小', canRefresh('detail') ? '正在统计…' : '自动统计已暂停 · 可手动重试', { actionBtn: refreshDirBtn });
-        if (item.includeItems > 0) addKv('直接子项', fmtInt(item.includeItems) + ' 项');
-      } else if (item.includeItems > 0) {
-        addKv('直接子项', fmtInt(item.includeItems) + ' 项');
-      }
-    } else {
-      addKv('大小', fmtSize(item.size) + '（' + fmtInt(item.size) + ' 字节）');
-    }
-
-    var fullPathText = formatFullPath(item.fullPath);
-    if (fullPathText) {
-      var pathRow = h('div', 'inspector-kv');
-      pathRow.appendChild(h('span', 'inspector-k', '云端位置'));
-      if (item.pdirFid && (state.mode === 'search' || String(item.pdirFid) !== String(state.fid))) {
-        var pathBtn = h('button', 'inspector-path-link', fullPathText);
-        pathBtn.type = 'button';
-        pathBtn.title = '前往所在目录';
-        pathBtn.addEventListener('click', function () {
-          navigate(item.pdirFid, item.pdirFid === ROOT_FID ? '全部文件' : '上级目录');
-        });
-        pathRow.appendChild(pathBtn);
-      } else {
-        pathRow.appendChild(h('span', 'inspector-v', fullPathText));
-      }
-      meta.appendChild(pathRow);
-    }
-
-    var durText = fmtDuration(item.duration);
-    if (durText || (item.fps && item.fps > 0)) {
-      var mediaParts = [];
-      if (durText) mediaParts.push('时长 ' + durText);
-      if (item.fps && item.fps > 0) mediaParts.push(Math.round(item.fps * 10) / 10 + ' fps');
-      addKv('媒体参数', mediaParts.join(' · '));
-    }
-    var srcText = fmtSource(item.source);
-    if (srcText) addKv('文件来源', srcText);
-    addKv('修改时间', fmtTime(item.updatedAt || item.createdAt));
-    if (item.createdAt) addKv('创建时间', fmtTime(item.createdAt));
-    if (item.operatedAt && item.operatedAt !== item.updatedAt) addKv('最近操作', fmtTime(item.operatedAt));
-    addKv('云端 ID (fid)', fidStr, { mono: true, copyLabel: '云端 ID' });
-    if (item.md5) addKv('MD5', String(item.md5), { mono: true, copyLabel: 'MD5' });
-    if (item.sha1) addKv('SHA-1', String(item.sha1), { mono: true, copyLabel: 'SHA-1' });
-    body.appendChild(meta);
-
-    var acts = h('div', 'inspector-actions');
-    var primary = h('button', 'btn btn-sm btn-primary');
-    primary.type = 'button';
-    primary.appendChild(icon(item.dir ? 'folder-open' : previewKey(item) ? 'preview' : 'download'));
-    primary.appendChild(h('span', null, item.dir ? '打开文件夹' : previewKey(item) ? previewLabel(item) : '下载到本地'));
-    primary.addEventListener('click', function () { openItem(item); });
-    acts.appendChild(primary);
-
-    if (isArchiveItem(item) && API.has('archive', 'preview')) {
-      var unzipBtn = h('button', 'btn btn-sm');
-      unzipBtn.type = 'button';
-      unzipBtn.id = 'btn-inspector-unarchive';
-      unzipBtn.appendChild(icon('file-archive'));
-      unzipBtn.appendChild(h('span', null, '云解压 / 浏览内容'));
-      unzipBtn.addEventListener('click', function () { openArchiveModal(item); });
-      acts.appendChild(unzipBtn);
-    }
-
-    if (item.dir) {
-      var dlDirBtn = h('button', 'btn btn-sm');
-      dlDirBtn.type = 'button';
-      dlDirBtn.appendChild(icon('download'));
-      dlDirBtn.appendChild(h('span', null, '下载文件夹'));
-      dlDirBtn.addEventListener('click', function () { downloadItems([item]); });
-      acts.appendChild(dlDirBtn);
-    }
-
-    var dlAsBtn = h('button', 'btn btn-sm');
-    dlAsBtn.type = 'button';
-    dlAsBtn.appendChild(icon('folder-open'));
-    dlAsBtn.appendChild(h('span', null, '下载到指定位置…'));
-    dlAsBtn.addEventListener('click', function () { downloadItems([item], { pickDir: true }); });
-    acts.appendChild(dlAsBtn);
-
-    var renameBtn = h('button', 'btn btn-sm');
-    renameBtn.type = 'button';
-    renameBtn.appendChild(icon('rename'));
-    renameBtn.appendChild(h('span', null, '重命名'));
-    renameBtn.addEventListener('click', function () { onRename(item); });
-    acts.appendChild(renameBtn);
-
-    var copyNameBtn = h('button', 'btn btn-sm');
-    copyNameBtn.type = 'button';
-    copyNameBtn.appendChild(icon('copy'));
-    copyNameBtn.appendChild(h('span', null, '复制名称'));
-    copyNameBtn.addEventListener('click', function () { copyText(item.name, '文件名'); });
-    acts.appendChild(copyNameBtn);
-
-    var delBtn = h('button', 'btn btn-sm btn-ghost');
-    delBtn.type = 'button';
-    delBtn.appendChild(icon('trash'));
-    delBtn.appendChild(h('span', null, '删除'));
-    delBtn.addEventListener('click', function () { doRemove([item]); });
-    acts.appendChild(delBtn);
-    body.appendChild(acts);
-
-    // 历史版本（仅普通文件，按需展开查询）
-    if (!item.dir && API.has('fs', 'revisions')) {
-      var revSec = h('div', 'inspector-rev-section');
-      var revBtn = h('button', 'btn btn-sm btn-ghost inspector-rev-toggle');
-      revBtn.type = 'button';
-      revBtn.id = 'btn-inspector-revisions';
-      var revLeft = h('span', null);
-      revLeft.style.display = 'inline-flex';
-      revLeft.style.alignItems = 'center';
-      revLeft.style.gap = '6px';
-      revLeft.appendChild(icon('history'));
-      revLeft.appendChild(h('span', null, '历史版本'));
-      revBtn.appendChild(revLeft);
-      var revChevron = h('span', 'muted', '展开');
-      revBtn.appendChild(revChevron);
-      var revBox = h('div', 'inspector-rev-box');
-      revBox.hidden = true;
-      var revLoaded = false;
-      var revBusy = false;
-      var revSeen = new Set();
-
-      revBtn.addEventListener('click', async function () {
-        if (!revBox.hidden) {
-          revBox.hidden = true;
-          revChevron.textContent = '展开';
-          return;
-        }
-        revBox.hidden = false;
-        revChevron.textContent = '收起';
-        if (!revLoaded && !revBusy) await revisionPage(1);
-      });
-      async function revisionPage(page) {
-        if (revBusy) return;
-        revBusy = true;
-        if (page === 1) { revBox.textContent = ''; revSeen.clear(); }
-        var note = h('div', 'inspector-rev-empty', '正在读取历史版本…');
-        revBox.appendChild(note);
-        function more(label, number) {
-          var next = h('button', 'btn btn-sm inspector-rev-next', label);
-          next.type = 'button';
-          next.addEventListener('click', function () { next.remove(); revisionPage(number); });
-          revBox.appendChild(next);
-        }
-        try {
-          var res = await API.fs.revisions({ fid: fidStr, page: page, size: 50 });
-          if (!revBox.isConnected) return;
-          var list = (res && Array.isArray(res.list)) ? res.list.filter(function (item) {
-            if (revSeen.has(item.version)) return false;
-            revSeen.add(item.version);
-            return true;
-          }) : [];
-          revLoaded = true;
-          note.remove();
-          if (!list.length && page === 1) {
-            revBox.appendChild(h('div', 'inspector-rev-empty', '暂无可用的历史版本记录'));
-            return;
-          }
-          list.forEach(function (rv) {
-            var row = h('div', 'inspector-rev-item');
-            var left = h('div', 'inspector-rev-meta');
-            left.appendChild(h('div', 'inspector-rev-time', fmtTime(rv.updatedAt) || ('版本 #' + rv.version)));
-            var sub = h('div', 'inspector-rev-sub');
-            sub.appendChild(h('span', null, fmtSize(rv.size)));
-            if (rv.version) sub.appendChild(h('span', null, 'v' + rv.version));
-            if (rv.current) sub.appendChild(h('span', 'inspector-rev-tag', '当前'));
-            left.appendChild(sub);
-            row.appendChild(left);
-            if (!rv.current && API.has('fs', 'revertRevision')) {
-              var rb = h('button', 'btn btn-sm', '恢复');
-              rb.type = 'button';
-              rb.addEventListener('click', async function () {
-                var writeAccount = state.account;
-                var ok = await confirmDialog({
-                  title: '恢复历史版本',
-                  message: '确认将「' + item.name + '」恢复到 ' + (fmtTime(rv.updatedAt) || ('版本 v' + rv.version)) + '？',
-                  detail: '恢复后当前版本内容会被替换为该历史版本。',
-                  confirmText: '恢复此版本'
-                });
-                if (!ok || !sameAccountSession(writeAccount)) return;
-                try {
-                  await API.fs.revertRevision({ _expectedSessionGeneration: writeAccount.sessionGeneration, fid: fidStr, version: rv.version });
-                  if (!sameAccountSession(writeAccount)) return;
-                  toast('ok', '已恢复到所选历史版本');
-                  invalidateDirCache(state.fid);
-                  item._infoLoaded = false;
-                  reloadCurrent();
-                  revLoaded = false;
-                  revBox.hidden = true;
-                  revChevron.textContent = '展开';
-                } catch (err) {
-                  reportError(err, '恢复历史版本失败');
-                }
-              });
-              row.appendChild(rb);
-            }
-            revBox.appendChild(row);
-          });
-          if (list.length && res.hasMore) more('更多历史版本', page + 1);
-        } catch (err) {
-          note.remove();
-          var e2 = API.normalizeError(err, '读取历史版本失败');
-          more((e2.message || '读取失败') + ' · 重试', page);
-        } finally { revBusy = false; }
-      }
-      revSec.appendChild(revBtn);
-      revSec.appendChild(revBox);
-      body.appendChild(revSec);
-    }
-
-    // 后台自动补齐文件夹真实大小 + 完整元信息（fs.info），同 fid 重复渲染不取消在途请求
-    if (item.dir && API.has('fs', 'dirDetail') && !item._dirDetailPending) {
-      var curDir = dirDetailCache.get(fidStr);
-      if (!curDir) {
-        item._dirDetailPending = true;
-        var dirSeq = ++inspectorSeq;
-        fetchDirDetail(fidStr).then(function (d) {
-          item._dirDetailPending = false;
-          if (!state.inspectorOpen || state.inspectorFid !== fidStr) return;
-          if (d) {
-            renderInspector(item);
-            if (!d.finished) {
-              setTimeout(function () {
-                if (dirSeq !== inspectorSeq || !state.inspectorOpen || state.inspectorFid !== fidStr) return;
-                fetchDirDetail(fidStr, { force: true }).then(function (d2) {
-                  if (!state.inspectorOpen || state.inspectorFid !== fidStr) return;
-                  if (d2) renderInspector(item);
-                });
-              }, 1200);
-            }
-          }
-        }).catch(function () { item._dirDetailPending = false; });
-      }
-    }
-    if (!item._infoLoaded && !item._infoPending && API.has('fs', 'info')) {
-      item._infoPending = true;
-      var infoListSeq = listSeq;
-      var infoAccount = state.account;
-      API.fs.info(fidStr).then(function (full) {
-        item._infoPending = false;
-        item._infoLoaded = true;
-        if (full && typeof full === 'object') {
-          Object.assign(item, full);
-          item._infoLoaded = true;
-          if (infoListSeq === listSeq && sameAccountSession(infoAccount) && state.inspectorOpen && state.inspectorFid === fidStr) {
-            renderInspector(item);
-          }
-        }
-      }).catch(function () { item._infoPending = false; });
-    }
-  }
-
-  /* ================================================================== *
-   * 云解压 / 在线浏览压缩包（支持目录钻取、密码解锁、勾选解压与同名覆盖）
-   * ================================================================== */
-
-  /* ================================================================== *
-   * 空间占用明细弹窗（点击侧边栏空间卡片打开）
-   * ================================================================== */
-
-  function openStorageDetailModal() {
-    if (!API.injected || needsLoginState()) return;
-    var alive = true;
-    openOverlay(function (ui) {
-      ui.setResolve(function () { alive = false; });
-      ui.panel.classList.add('dlg-storage');
-
-      var head = h('div', 'dlg-head');
-      head.appendChild(icon('cloud', 'dlg-ic'));
-      head.appendChild(h('h3', 'dlg-title', '云盘空间占用明细'));
-      ui.panel.appendChild(head);
-
-      var body = h('div', 'dlg-body');
-      var sumRow = h('div', 'storage-summary');
-      var statFree = h('div', 'storage-stat');
-      statFree.appendChild(h('span', 'storage-stat-k', '剩余可用空间'));
-      var statFreeVal = h('span', 'storage-stat-v primary', '—');
-      statFree.appendChild(statFreeVal);
-      var statUsed = h('div', 'storage-stat');
-      statUsed.appendChild(h('span', 'storage-stat-k', '已使用空间'));
-      var statUsedVal = h('span', 'storage-stat-v', '—');
-      statUsed.appendChild(statUsedVal);
-      var statTotal = h('div', 'storage-stat');
-      statTotal.appendChild(h('span', 'storage-stat-k', '账号总容量'));
-      var statTotalVal = h('span', 'storage-stat-v', '—');
-      statTotal.appendChild(statTotalVal);
-      sumRow.appendChild(statFree);
-      sumRow.appendChild(statUsed);
-      sumRow.appendChild(statTotal);
-      body.appendChild(sumRow);
-
-      var stack = h('div', 'storage-stack');
-      body.appendChild(stack);
-
-      var rowsBox = h('div', 'storage-rows');
-      rowsBox.appendChild(h('div', 'picker-loading', '正在读取各来源空间占用…'));
-      body.appendChild(rowsBox);
-      ui.panel.appendChild(body);
-
-      var foot = h('div', 'dlg-foot');
-      var recycleBtn = h('button', 'btn btn-sm', '打开回收站释放空间');
-      recycleBtn.type = 'button';
-      recycleBtn.id = 'storage-btn-recycle';
-      recycleBtn.addEventListener('click', function () {
-        ui.close(null);
-        setView('recycle');
-      });
-      var refreshBtn = h('button', 'btn btn-sm', '刷新数据');
-      refreshBtn.type = 'button';
-      refreshBtn.id = 'storage-btn-refresh';
-      var closeBtn = h('button', 'btn btn-primary', '关闭');
-      closeBtn.type = 'button';
-      closeBtn.addEventListener('click', function () { ui.close(null); });
-      foot.appendChild(recycleBtn);
-      foot.appendChild(refreshBtn);
-      foot.appendChild(closeBtn);
-      ui.panel.appendChild(foot);
-
-      function paintSummary() {
-        var q = state.quota;
-        if (q && q.total > 0) {
-          statFreeVal.textContent = fmtSize(freeBytesOf(q));
-          statUsedVal.textContent = fmtSize(Math.max(0, Number(q.used) || 0));
-          statTotalVal.textContent = fmtSize(q.total);
-        }
-      }
-
-      async function loadBreakdown() {
-        paintSummary();
-        refreshBtn.disabled = true;
-        rowsBox.textContent = '';
-        rowsBox.appendChild(h('div', 'picker-loading', '正在读取各来源空间占用…'));
-        refreshQuota(true).then(function () { if (alive) paintSummary(); });
-        var detail = API.has('fs', 'storageDetail') ? await API.fs.storageDetail().catch(function () { return null; }) : null;
-        if (!alive) return;
-        refreshBtn.disabled = false;
-        paintSummary();
-        var rawList = (detail && Array.isArray(detail.items))
-          ? detail.items
-          : ((detail && Array.isArray(detail.list)) ? detail.list : []);
-        var list = rawList.slice();
-        list = list.filter(function (x) { return (Number(x.size) || 0) > 0 || (Number(x.count) || 0) > 0; });
-        list.sort(function (a, b) { return (Number(b.size) || 0) - (Number(a.size) || 0); });
-
-        stack.textContent = '';
-        rowsBox.textContent = '';
-        if (!list.length) {
-          rowsBox.appendChild(h('div', 'picker-empty', '暂无空间分类明细，已为你刷新最新剩余容量。'));
-          return;
-        }
-        var sumSize = list.reduce(function (acc, x) { return acc + (Number(x.size) || 0); }, 0);
-        var base = Math.max(sumSize, (state.quota && state.quota.used) || 0, 1);
-        list.forEach(function (entry) {
-          var key = String(entry.key || entry.srcName || '').toUpperCase();
-          var mapped = STORAGE_SRC_META[key];
-          var meta = {
-            label: (mapped && mapped.label) || entry.label || entry.key || entry.srcName || '其他',
-            color: (mapped && mapped.color) || '#64748B'
-          };
-          var sz = Number(entry.size) || 0;
-          var pct = (sz / base) * 100;
-          if (sz > 0) {
-            var seg = h('div', 'storage-stack-seg');
-            seg.style.width = Math.max(1.2, pct).toFixed(2) + '%';
-            seg.style.background = meta.color;
-            seg.title = meta.label + '：' + fmtSize(sz);
-            stack.appendChild(seg);
-          }
-          var row = h('div', 'storage-row');
-          var dot = h('span', 'storage-dot');
-          dot.style.background = meta.color;
-          row.appendChild(dot);
-          row.appendChild(h('span', 'storage-name', meta.label));
-          row.appendChild(h('span', 'storage-count', entry.count > 0 ? (fmtInt(entry.count) + ' 项') : ''));
-          row.appendChild(h('span', 'storage-size', sz > 0 ? fmtSize(sz) : '0 B'));
-          rowsBox.appendChild(row);
-        });
-      }
-
-      refreshBtn.addEventListener('click', loadBreakdown);
-      loadBreakdown();
-    });
-  }
-
-  /* ================================================================== *
-   * 回收站视图（极简查看、还原、彻底删除、清空释放空间）
-   * ================================================================== */
-
-  function updateRecycleControls() {
-    if (!el.recycleCheckAll) return;
-    var items = state.recycle.items || [];
-    var selCount = state.recycle.selected.size;
-    el.recycleCheckAll.checked = items.length > 0 && selCount >= items.length;
-    el.recycleCheckAll.indeterminate = selCount > 0 && selCount < items.length;
-    el.recycleCheckAll.disabled = items.length === 0;
-    if (el.btnRecycleRecover) el.btnRecycleRecover.disabled = selCount === 0;
-    if (el.btnRecycleRemove) el.btnRecycleRemove.disabled = selCount === 0;
-    if (el.btnRecycleClear) el.btnRecycleClear.disabled = items.length === 0 && !state.recycle.total;
-    if (el.recycleSummary) {
-      if (!API.injected) el.recycleSummary.textContent = '未连接后端';
-      else if (needsLoginState()) el.recycleSummary.textContent = '请先登录';
-      else if (selCount > 0) el.recycleSummary.textContent = '已选 ' + selCount + ' / ' + (state.recycle.total || items.length) + ' 项';
-      else if (state.recycle.loadedOnce) el.recycleSummary.textContent = '共 ' + (state.recycle.total || items.length) + ' 项 · 到期自动清理';
-      else el.recycleSummary.textContent = '';
-    }
-  }
-
-  function renderRecycle() {
-    if (!el.recycleList) return;
-    var box = el.recycleList;
-    box.textContent = '';
-    if (el.recycleFoot) el.recycleFoot.textContent = '';
-    updateRecycleControls();
-
-    if (!API.injected) {
-      var nb = h('div', 'empty');
-      nb.appendChild(icon('trash', 'empty-ic'));
-      nb.appendChild(h('div', 'empty-title', '未注入桥接层，无法访问回收站'));
-      box.appendChild(nb);
-      return;
-    }
-    if (needsLoginState()) {
-      var nl = h('div', 'empty');
-      nl.appendChild(icon('cloud', 'empty-ic'));
-      nl.appendChild(h('div', 'empty-title', '登录夸克账号后可查看并还原回收站文件'));
-      var lb = h('button', 'btn btn-primary empty-action', '登录夸克账号');
-      lb.type = 'button';
-      lb.addEventListener('click', doQrLogin);
-      nl.appendChild(lb);
-      box.appendChild(nl);
-      return;
-    }
-    if (state.recycle.loading && !state.recycle.items.length) {
-      box.appendChild(h('div', 'picker-loading', '正在加载回收站…'));
-      return;
-    }
-    var items = state.recycle.items || [];
-    if (!items.length) {
-      if (state.recycle.error) {
-        var er = h('div', 'empty empty-error');
-        er.appendChild(icon('warn', 'empty-ic'));
-        er.appendChild(h('div', 'empty-title', '回收站加载失败'));
-        er.appendChild(h('div', 'empty-sub', state.recycle.error));
-        var retryRec = h('button', 'btn btn-primary empty-action', '重新加载');
-        retryRec.type = 'button';
-        retryRec.addEventListener('click', function () { loadRecycle({ reset: true }); });
-        er.appendChild(retryRec);
-        box.appendChild(er);
-        return;
-      }
-      var em = h('div', 'empty');
-      em.appendChild(icon('trash', 'empty-ic'));
-      em.appendChild(h('div', 'empty-title', '回收站是空的'));
-      em.appendChild(h('div', 'empty-sub', '已删除的文件会暂存在这里，支持随时还原或彻底清理释放空间。'));
-      box.appendChild(em);
-      return;
-    }
-
-    items.forEach(function (it) {
-      var rid = String(it.recordId || it.fid);
-      var selected = state.recycle.selected.has(rid);
-      var row = h('div', 'recycle-row' + (selected ? ' selected' : ''));
-      row.dataset.recordId = rid;
-      row.setAttribute('role', 'listitem');
-
-      var cbCell = h('span', 'cb-cell');
-      var cbLabel = h('label', 'cb');
-      var cb = h('input');
-      cb.type = 'checkbox';
-      cb.checked = selected;
-      cb.setAttribute('aria-label', '选择 ' + it.name);
-      cb.addEventListener('change', function () {
-        if (cb.checked) state.recycle.selected.add(rid);
-        else state.recycle.selected.delete(rid);
-        row.classList.toggle('selected', cb.checked);
-        updateRecycleControls();
-      });
-      cbLabel.appendChild(cb);
-      cbLabel.appendChild(h('i'));
-      cbCell.appendChild(cbLabel);
-      row.appendChild(cbCell);
-
-      var nameCol = h('span', 'col-name');
-      var icWrap = h('span', 'fileicon ' + catClass(it));
-      icWrap.appendChild(icon(iconFor(it)));
-      var fname = h('span', 'fname', it.name);
-      fname.title = it.name;
-      nameCol.appendChild(icWrap);
-      nameCol.appendChild(fname);
-      row.appendChild(nameCol);
-
-      var originText = it.pdirName || '全部文件';
-      var originEl = h('span', 'recycle-origin', originText);
-      originEl.title = originText;
-      row.appendChild(originEl);
-
-      row.appendChild(h('span', 'col-size', it.dir ? '—' : fmtSize(it.size)));
-
-      var days = it.remainMs > 0 ? Math.max(1, Math.ceil(it.remainMs / 86400000)) : 0;
-      var remainText = days > 0 ? (days + ' 天') : '即将清理';
-      row.appendChild(h('span', 'recycle-remain' + (days <= 3 ? ' soon' : ''), remainText));
-
-      var ops = h('span', 'col-ops');
-      var recBtn = h('button', 'op');
-      recBtn.type = 'button';
-      recBtn.title = '还原到原位置';
-      recBtn.setAttribute('aria-label', '还原 ' + it.name);
-      recBtn.appendChild(icon('restore'));
-      recBtn.addEventListener('click', function () { doRecycleRecover([it]); });
-      ops.appendChild(recBtn);
-
-      var delBtn = h('button', 'op danger');
-      delBtn.type = 'button';
-      delBtn.title = '彻底删除';
-      delBtn.setAttribute('aria-label', '彻底删除 ' + it.name);
-      delBtn.appendChild(icon('trash'));
-      delBtn.addEventListener('click', function () { doRecycleRemove([it]); });
-      ops.appendChild(delBtn);
-      row.appendChild(ops);
-
-      box.appendChild(row);
-    });
-
-    if (el.recycleFoot) {
-      if (state.recycle.hasMore) {
-        var more = h('button', 'btn btn-sm', state.recycle.loading ? '加载中…' : '加载更多');
-        more.type = 'button';
-        more.disabled = !!state.recycle.loading;
-        more.addEventListener('click', function () {
-          if (more.disabled || state.recycle.loading) return;
-          more.disabled = true;
-          more.textContent = '加载中…';
-          loadRecycle({ append: true });
-        });
-        var wrap = h('div', 'foot-line');
-        wrap.appendChild(more);
-        el.recycleFoot.appendChild(wrap);
-      } else {
-        el.recycleFoot.appendChild(h('div', 'foot-line muted', '共 ' + items.length + ' 项'));
-      }
-    }
-  }
-
-  function clearPendingRecycleTimer() {
-    if (pendingRecycleTimer) {
-      clearTimeout(pendingRecycleTimer);
-      pendingRecycleTimer = null;
-    }
-  }
-
-  function scheduleRecycleFollowUp(delayMs, accountSnap) {
-    clearPendingRecycleTimer();
-    if (!(delayMs > 0)) return;
-    pendingRecycleTimer = setTimeout(function () {
-      pendingRecycleTimer = null;
-      if (accountSnap && !sameAccountSession(accountSnap)) return;
-      if (state.view === 'recycle' && !needsLoginState()) {
-        loadRecycle({ reset: true, silent: true });
-      }
-    }, delayMs);
-  }
-
-  function scheduleRecycleSync(followUpDelayMs, accountSnap) {
-    clearPendingRecycleTimer();
-    if (accountSnap && !sameAccountSession(accountSnap)) return;
-    if (state.view === 'recycle') {
-      pendingRecycleRefresh = false;
-      loadRecycle({ reset: true, silent: true });
-      scheduleRecycleFollowUp(followUpDelayMs, accountSnap);
-    } else {
-      pendingRecycleRefresh = true;
-    }
-  }
-
-  async function loadRecycle(opts) {
-    var o = opts || {};
-    var silent = !!o.silent;
-    if (!API.injected || needsLoginState() || !API.has('recycle', 'list')) {
-      renderRecycle();
-      return;
-    }
-    if (o.append && state.recycle.loading) return;
-    var seq = o.append ? recycleSeq : ++recycleSeq;
-    var nextPage = o.append ? (state.recycle.page + 1) : 1;
-    state.recycle.loading = true;
-    if (!o.append) state.recycle.error = '';
-    if (!o.append && !silent) {
-      state.recycle.selected.clear();
-      renderRecycle();
-    }
-    try {
-      if (!o.append && !silent && state.settings.expiryNotice) checkExpiry();
-      var res = await API.recycle.list({ page: nextPage, size: 50 });
-      if (seq !== recycleSeq) return;
-      var list = (res && Array.isArray(res.list)) ? res.list : [];
-      var previousCount = o.append ? state.recycle.items.length : 0;
-      if (o.append) {
-        var seenIds = new Set(state.recycle.items.map(function (x) { return String(x.recordId || x.fid); }));
-        list.forEach(function (it) {
-          var id = String(it.recordId || it.fid);
-          if (!seenIds.has(id)) {
-            seenIds.add(id);
-            state.recycle.items.push(it);
-          }
-        });
-      } else {
-        state.recycle.items = list;
-      }
-      state.recycle.page = nextPage;
-      state.recycle.error = '';
-      state.recycle.total = (res && typeof res.total === 'number' && res.total > 0) ? res.total : state.recycle.items.length;
-      state.recycle.hasMore = !!(res && res.hasMore) && state.recycle.items.length > previousCount;
-      if (res && res.hasMore && !state.recycle.hasMore) {
-        recordDiag('warn', 'recycle', 'PAGE_NO_PROGRESS');
-        toast('warn', '回收站没有返回新项目，已停止翻页。');
-      }
-      state.recycle.loadedOnce = true;
-      if (silent && !o.append && state.recycle.selected.size) {
-        var presentIds = new Set(state.recycle.items.map(function (x) { return String(x.recordId || x.fid); }));
-        Array.from(state.recycle.selected).forEach(function (rid) {
-          if (!presentIds.has(rid)) state.recycle.selected.delete(rid);
-        });
-      }
-    } catch (err) {
-      if (seq !== recycleSeq) return;
-      var ne = API.normalizeError(err, '读取回收站失败');
-      if (!o.append && !state.recycle.items.length) {
-        state.recycle.error = friendlyErrorMessage(ne, '读取回收站失败');
-      }
-      if (!silent) reportError(err, '读取回收站失败');
-    } finally {
-      if (seq === recycleSeq) {
-        state.recycle.loading = false;
-        renderRecycle();
-      }
-    }
-  }
-
-  async function waitAcceptedTask(accepted, account) {
-    if (!accepted || accepted.done === true || !accepted.taskId) return { status: 'done' };
-    for (var i = 0; i < TASK_POLL_MAX; i++) {
-      await sleep(TASK_POLL_MS);
-      if (account && !sameAccountSession(account)) return { status: 'canceled' };
-      var arr = await API.fs.taskStatus({ taskIds: [accepted.taskId], _expectedSessionGeneration: account && account.sessionGeneration });
-      var st = Array.isArray(arr) ? arr[0] : arr;
-      if (st && (st.failed === true || st.status === 3)) {
-        throw API.normalizeError({ code: 'TASK_FAILED', message: st.message || '云端任务执行失败' });
-      }
-      if (st && st.done === true) return { status: 'done' };
-    }
-    return { status: 'timeout' };
-  }
-
-  function removeRecycleLocally(recordIds) {
-    var drop = new Set((recordIds || []).map(String));
-    if (!drop.size) return;
-    state.recycle.items = state.recycle.items.filter(function (x) { return !drop.has(String(x.recordId)); });
-    drop.forEach(function (id) { state.recycle.selected.delete(id); });
-    state.recycle.total = Math.max(0, state.recycle.total - drop.size);
-    renderRecycle();
-  }
-
-  async function doRecycleRecover(items) {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite('还原')) return;
-    var list = (items || []).filter(Boolean);
-    if (!list.length) return;
-    var rids = list.map(function (x) { return x.recordId; });
-    var waitingToast = null;
-    try {
-      var accepted = await API.recycle.recover({ _expectedSessionGeneration: writeAccount.sessionGeneration, recordIds: rids });
-      if (!sameAccountSession(writeAccount)) return;
-      invalidateDirCache();
-      if (accepted && accepted.taskId && accepted.done !== true) {
-        waitingToast = toast('info', '正在提交还原请求并等待云端确认…', 30000, { dedup: false });
-      }
-      var res = await waitAcceptedTask(accepted, writeAccount);
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
-        toast('warn', '还原任务仍在云端后台处理中，请稍后刷新查看');
-      } else {
-        removeRecycleLocally(rids);
-        toast('ok', '已还原 ' + list.length + ' 个项目到原目录');
-      }
-      loadRecycle({ reset: true });
-      silentRefreshAccountAndQuota({ force: true });
-    } catch (err) {
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      reportError(err, '还原失败');
-      loadRecycle({ reset: true, silent: true });
-    }
-  }
-
-  async function doRecycleRemove(items) {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite('彻底删除')) return;
-    var list = (items || []).filter(Boolean);
-    if (!list.length) return;
-    var ok = await confirmDialog({
-      title: '确认彻底删除',
-      message: '即将彻底删除选中的 ' + list.length + ' 个项目，删除后无法找回。',
-      detail: '彻底删除将释放对应的云盘空间。',
-      confirmText: '彻底删除',
-      danger: true,
-      list: list.map(function (i) { return i.name + (i.dir ? '（文件夹）' : ''); })
-    });
-    if (!ok || !sameAccountSession(writeAccount)) return;
-    var rids = list.map(function (x) { return x.recordId; });
-    var waitingToast = null;
-    try {
-      var accepted = await API.recycle.remove({ _expectedSessionGeneration: writeAccount.sessionGeneration, recordIds: rids, clearAll: false });
-      if (!sameAccountSession(writeAccount)) return;
-      if (accepted && accepted.taskId && accepted.done !== true) {
-        waitingToast = toast('info', '正在提交删除请求并等待云端确认…', 30000, { dedup: false });
-      }
-      var res = await waitAcceptedTask(accepted, writeAccount);
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
-        toast('warn', '删除任务仍在云端后台处理中，请稍后刷新查看');
-      } else {
-        removeRecycleLocally(rids);
-        toast('ok', '已彻底删除 ' + list.length + ' 个项目');
-      }
-      loadRecycle({ reset: true });
-      silentRefreshAccountAndQuota({ force: true });
-    } catch (err) {
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      reportError(err, '彻底删除失败');
-      loadRecycle({ reset: true, silent: true });
-    }
-  }
-
-  async function doRecycleClearAll() {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite('清空回收站')) return;
-    var ok = await confirmDialog({
-      title: '确认清空回收站',
-      message: '即将永久清空回收站中的全部文件，此操作不可撤销！',
-      detail: '清空后所有文件将无法恢复，并会立即释放云盘占用空间。',
-      confirmText: '清空回收站',
-      danger: true
-    });
-    if (!ok || !sameAccountSession(writeAccount)) return;
-    var waitingToast = null;
-    try {
-      var accepted = await API.recycle.remove({ _expectedSessionGeneration: writeAccount.sessionGeneration, clearAll: true });
-      if (!sameAccountSession(writeAccount)) return;
-      if (accepted && accepted.taskId && accepted.done !== true) {
-        waitingToast = toast('info', '正在清空回收站并等待云端确认…', 30000, { dedup: false });
-      }
-      var res = await waitAcceptedTask(accepted, writeAccount);
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
-        toast('warn', '清空回收站任务仍在云端后台处理中，请稍后刷新查看');
-      } else {
-        state.recycle.items = [];
-        state.recycle.selected.clear();
-        state.recycle.total = 0;
-        renderRecycle();
-        toast('ok', '回收站已清空');
-      }
-      loadRecycle({ reset: true });
-      silentRefreshAccountAndQuota({ force: true });
-    } catch (err) {
-      if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      reportError(err, '清空回收站失败');
-      loadRecycle({ reset: true, silent: true });
-    }
-  }
-
-  /* ================================================================== *
-   * 文件操作
-   * ================================================================== */
-
-  var OPS = [
-    { key: 'preview', title: '预览', icon: 'preview' },
-    { key: 'unarchive', title: '云解压 / 浏览', icon: 'file-archive' },
-    { key: 'download', title: '下载', icon: 'download' },
-    { key: 'rename', title: '重命名', icon: 'rename' },
-    { key: 'move', title: '移动到', icon: 'move' },
-    { key: 'copy', title: '复制到', icon: 'copy' },
-    { key: 'remove', title: '删除', icon: 'trash', danger: true }
-  ];
-
-  function currentDirName() {
-    var c = state.crumbs[state.crumbs.length - 1];
-    return c ? c.name : '全部文件';
-  }
-
-  function previewType(item) {
-    if (!item || item.dir || !API.has('preview','open')) return '';
-    var key = /\.(mp4|m4v|webm|mov|mkv|mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name) ? 'mediaPlayback'
-      : /\.(png|jpe?g|gif|webp|avif)$/i.test(item.name) ? 'imagePreview'
-      : /\.(pdf|docx?|pptx?|xlsx?)$/i.test(item.name) ? 'documentPreview'
-      : /\.(txt|log|md|csv|json|lrc|srt|vtt)$/i.test(item.name) ? 'textPreview' : '';
-    return key;
-  }
-  function previewKey(item) {
-    var key = previewType(item);
-    return state.settings[key] ? key : '';
-  }
-  function previewLabel(item) { return previewKey(item) === 'mediaPlayback' ? '在线播放' : '预览'; }
-
-  async function openItem(item, suggest) {
-    if (!item) return;
-    if (item.dir) { navigate(item.fid, item.name, item.pdirFid); return; }
-    var sessionId = sessionViewId;
-    var key = previewKey(item);
-    if (!key && suggest) {
-      var type = previewType(item);
-      if (type && (suggest === 'manual' || !mutedHints.has(type)) && API.has('settings', 'set') &&
-          !(type === 'imagePreview' && item.size > 16 * 1024 * 1024)) {
-        offerPreview(item, type);
-        return;
-      }
-    }
-    if (key) {
-      var preview = await getOptional('preview', { API, recordDiag, h, icon, state, loadPage, previewKey, toast, openOverlay, downloadItems, fmtSize, memberLabel: function () { return state.account && state.account.memberLabel; } });
-      if (preview && sessionId === sessionViewId && previewKey(item)) preview.open(item, key);
-      return;
-    }
-    downloadItems([item]);
-  }
-
-  /** 从当前视图中即时移除已删除/已移走的项目，让界面立即响应无需等待异步任务轮询结束。 */
-  function removeItemsLocally(fids) {
-    if (!Array.isArray(fids) || !fids.length) return 0;
-    var drop = new Set(fids.map(function (id) { return String(id); }));
-    var removed = 0;
-    var next = [];
-    for (var i = 0; i < state.items.length; i++) {
-      var it = state.items[i];
-      var key = it && it.fid !== undefined && it.fid !== null ? String(it.fid) : '';
-      if (key && drop.has(key)) {
-        delete state.itemMap[key];
-        state.selected.delete(key);
-        dirDetailCache.delete(key);
-        removed += 1;
-      } else {
-        next.push(it);
-      }
-    }
-    dirDetailCache.delete(String(state.fid));
-    if (state.inspectorFid && drop.has(String(state.inspectorFid))) {
-      state.inspectorFid = null;
-    }
-    if (!removed) return 0;
-    state.items = next;
-    fileIndex = null;
-    if (typeof state.total === 'number' && state.total >= 0) {
-      state.total = Math.max(0, state.total - removed);
-    }
-    listVersion += 1;
-    renderRows(listSeq, true);
-    if (!state.items.length && !state.hasMore) {
-      renderEmpty(state.mode === 'search' ? '没有找到匹配的文件' : '此文件夹为空', false);
-    }
-    updateSelectAll();
-    renderStatusBar();
-    renderInspector();
-    return removed;
-  }
-
-  /** 目录分页加载：把一条异步任务受理结果轮询到结束，失效缓存并按需刷新当前目录。 */
-  async function awaitTask(accepted, what, originFid, extraInvalidateFid, opts) {
-    var srcFid = originFid !== undefined ? String(originFid) : String(state.fid);
-    var accountSnap = state.account;
-    var o = opts || {};
-    var removedSet = (Array.isArray(o.removedFids) && o.removedFids.length)
-      ? new Set(o.removedFids.map(function (id) { return String(id); }))
-      : null;
-    var expectedFid = o.expectedFid ? String(o.expectedFid) : '';
-    var expectedName = o.expectedName ? String(o.expectedName) : '';
-    var hasExpectedFolder = function () {
-      if (expectedFid && state.itemMap[expectedFid]) return true;
-      if (expectedName) {
-        return state.items.some(function (it) { return it && it.dir && it.name === expectedName; });
-      }
-      return false;
-    };
-    var maybeRefresh = function (allowRetry) {
-      if (!sameAccountSession(accountSnap)) return;
-      invalidateDirCache(srcFid);
-      dirDetailCache.delete(srcFid);
-      if (extraInvalidateFid !== undefined && extraInvalidateFid !== null) {
-        invalidateDirCache(String(extraInvalidateFid));
-        dirDetailCache.delete(String(extraInvalidateFid));
-      }
-      var inTargetDir = state.view === 'files' && (state.mode === 'search' || String(state.fid) === srcFid);
-      if (inTargetDir) {
-        var refreshPromise = reloadCurrentAsync();
-        // 云端删除/移动大文件夹偶发短暂最终一致性延迟：若刷新后仍出现已删 fid，1.2s 后静默再校对一次
-        if (allowRetry && removedSet && removedSet.size) {
-          setTimeout(function () {
-            if (!sameAccountSession(accountSnap)) return;
-            if (state.view !== 'files' || (state.mode !== 'search' && String(state.fid) !== srcFid)) return;
-            var stillPresent = false;
-            removedSet.forEach(function (fid) {
-              if (state.itemMap[fid]) stillPresent = true;
-            });
-            if (stillPresent) {
-              invalidateDirCache(srcFid);
-              loadPage({ reset: true, silent: true, preserveSelection: true });
-            }
-          }, 1200);
-        }
-        // 新建文件夹偶发短暂云端最终一致性延迟：若首刷未包含新建目录，按退避静默校对直到出现或达到上限
-        if (allowRetry && (expectedFid || expectedName)) {
-          Promise.resolve(refreshPromise).catch(function () {}).then(async function () {
-            if (!sameAccountSession(accountSnap)) return;
-            if (state.view !== 'files' || state.mode !== 'browse' || String(state.fid) !== srcFid) return;
-            if (hasExpectedFolder()) return;
-            var delays = [650, 1400, 2600];
-            for (var r = 0; r < delays.length; r++) {
-              await sleep(delays[r]);
-              if (!sameAccountSession(accountSnap)) return;
-              if (state.view !== 'files' || state.mode !== 'browse' || String(state.fid) !== srcFid) return;
-              if (hasExpectedFolder()) return;
-              invalidateDirCache(srcFid);
-              dirDetailCache.delete(srcFid);
-              try {
-                await loadPage({ reset: true, silent: true, preserveSelection: true });
-              } catch (_) {
-                return;
-              }
-              if (hasExpectedFolder()) return;
-            }
-          });
-        }
-      } else {
-        pendingFilesRefresh = true;
-      }
-      if (what === '删除' || what === '复制') {
-        silentRefreshAccountAndQuota({ force: true });
-      }
-      if (what === '删除') {
-        scheduleRecycleSync(allowRetry ? 1500 : 0, accountSnap);
-      }
-    };
-    if (!accepted) { setTimeout(function () { maybeRefresh(true); }, 700); return; }
-    if (accepted.done === true) { setTimeout(function () { maybeRefresh(true); }, 260); return; }
-    var taskId = accepted.taskId;
-    if (!taskId) { setTimeout(function () { maybeRefresh(true); }, 900); return; }
-    for (var i = 0; i < TASK_POLL_MAX; i++) {
-      await sleep(TASK_POLL_MS);
-      if (!sameAccountSession(accountSnap)) return;
-      try {
-        var arr = await API.fs.taskStatus({ taskIds: [taskId] });
-        var st = Array.isArray(arr) ? arr[0] : arr;
-        if (st && (st.failed === true || st.status === 3)) {
-          if (o && typeof o.onFailed === 'function') o.onFailed(st);
-          reportError({ code: 'TASK_FAILED', message: st.message || ((what || '任务') + '执行失败') });
-          maybeRefresh(false);
-          return;
-        }
-        if (st && st.done === true) {
-          maybeRefresh(true);
-          if (what) toast('ok', what + '完成');
-          return;
-        }
-      } catch (err) {
-        reportError(err, '任务状态查询失败，尚未确认操作完成');
-        maybeRefresh(false);
-        return;
-      }
-    }
-    toast('warn', '尚未确认任务完成，请刷新后检查结果');
-    maybeRefresh(false);
-  }
-
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-  function ensureLoggedInForWrite(actionName) {
-    if (!API.injected) { toast('warn', '未注入桥接层，无法' + actionName); return false; }
-    if (needsLoginState()) {
-      toast('warn', state.expired ? '登录状态已失效，请重新登录后再' + actionName : '请先登录夸克账号后再' + actionName);
-      return false;
-    }
-    return true;
-  }
-
-  var FOLDER_DOWNLOAD_CONFIRM_THRESHOLD = 200;
-  var folderDownloadScanning = false;
-  var activeFolderScan = null;
-
-  /** Add pages and children as requests finish, including when only one root was selected. */
-  async function collectDownloadEntries(items, signal, account, onProgress) {
-    var entries = [];
-    var queue = [];
-    var seenDirs = new Set();
-    var seenRootNames = new Set();
-    var scannedDirs = 0;
-    var failedDirs = 0;
-
-    function addFolder(item, parent) {
-      var fid = String(item.fid);
-      if (seenDirs.has(fid)) return;
-      seenDirs.add(fid);
-      var name = String(item.name || '未命名文件夹').trim() || '未命名文件夹';
-      if (!parent.length) {
-        var base = name;
-        var suffix = 2;
-        while (seenRootNames.has(name)) name = base + ' (' + suffix++ + ')';
-        seenRootNames.add(name);
-      }
-      queue.push({ fid: fid, relDir: parent.concat(name), page: 1, pages: new Set(), files: new Set() });
-    }
-
-    items.filter(function (item) { return item && item.fid; }).forEach(function (item) {
-      if (item.dir) addFolder(item, []);
-      else entries.push({
-        fid: String(item.fid),
-        name: item.name || String(item.fid),
-        size: sanitizeDownloadSize(item),
-        relDir: []
-      });
-    });
-
-    return new Promise(function (resolve, reject) {
-      var active = 0;
-      var failure = null;
-      var head = 0;
-      var reportedAt = 0;
-      function canceled() { return signal.aborted || !sameAccountSession(account); }
-      function finish() {
-        signal.removeEventListener('abort', finish);
-        if (failure && !canceled()) reject(failure);
-        else resolve({ entries: entries, scannedDirs: scannedDirs, failedDirs: failedDirs, canceled: canceled() });
-      }
-      signal.addEventListener('abort', finish, { once: true });
-      async function readPage(job) {
-        if (job.page === 1) scannedDirs += 1;
-        try {
-          var response = await API.fs.list({ pdirFid: job.fid, page: job.page, size: 100 });
-          if (canceled() || failure) return;
-          var list = response && response.list;
-          if (!Array.isArray(list)) { failedDirs += 1; return; }
-          var fingerprint = JSON.stringify(list.map(function (item) { return item && item.fid; }));
-          if (job.pages.has(fingerprint) || (!list.length && response.hasMore)) {
-            failedDirs += 1;
-            return;
-          }
-          if (response.hasMore) job.pages.add(fingerprint);
-          list.forEach(function (item) {
-            if (!item || !item.fid) return;
-            var fid = String(item.fid);
-            if (item.dir) addFolder(item, job.relDir);
-            else if (!job.files.has(fid)) {
-              job.files.add(fid);
-              entries.push({
-                fid: fid,
-                name: item.name || fid,
-                size: sanitizeDownloadSize(item),
-                relDir: job.relDir
-              });
-            }
-          });
-          if (response.hasMore && list.length) {
-            job.page += 1;
-            queue.push(job);
-          }
-          if (Date.now() - reportedAt >= 250) {
-            reportedAt = Date.now();
-            onProgress(scannedDirs, entries.length);
-          }
-        } catch (err) {
-          if (canceled()) return;
-          if (API.isNeedLogin(err)) failure = err;
-          else failedDirs += 1;
-        }
-      }
-      function feed() {
-        while (!failure && !canceled() && active < 4 && head < queue.length) {
-          var job = queue[head];
-          queue[head++] = null;
-          active += 1;
-          readPage(job).finally(function () { active -= 1; feed(); });
-        }
-        if (head >= 1024) {
-          queue = queue.slice(head);
-          head = 0;
-        }
-        if (!active) finish();
-      }
-      feed();
-    });
-  }
-
-  function extractQuarkShareLinks(rawText) {
-    var text = String(rawText || '').slice(0, 16384);
-    var re = /pan\.quark\.cn\/s\/([A-Za-z0-9_-]{6,64})/gi;
-    var hits = [];
-    var m;
-    while ((m = re.exec(text)) !== null) {
-      hits.push({ start: m.index, end: m.index + m[0].length, pwdId: m[1] });
-    }
-    var byId = Object.create(null);
-    var out = [];
-    var pickPwdFromQuery = function (tail) {
-      var seg = tail.split(/[\s"'()>\]]|[，。！]/)[0] || '';
-      var qm = seg.match(/[?&]pwd=([A-Za-z0-9]{4})(?![A-Za-z0-9])/i);
-      return qm ? qm[1] : '';
-    };
-    var pickPwdFromText = function (slice) {
-      var km = String(slice || '').match(/(?:提取码|访问码|密码|pwd|码)[\s:：=为是【\[（(]*([A-Za-z0-9]{4})(?![A-Za-z0-9])/i);
-      return km ? km[1] : '';
-    };
-    for (var i = 0; i < hits.length; i++) {
-      var h0 = hits[i];
-      var nextStart = (i + 1 < hits.length) ? hits[i + 1].start : text.length;
-      var tail = text.slice(h0.end);
-      var afterSlice = text.slice(h0.end, Math.min(nextStart, h0.end + 160));
-      var passcode = pickPwdFromQuery(tail) || pickPwdFromText(afterSlice);
-      if (!passcode && hits.length === 1 && h0.start > 0) {
-        passcode = pickPwdFromText(text.slice(Math.max(0, h0.start - 64), h0.start));
-      }
-      var key = h0.pwdId;
-      if (byId[key]) {
-        if (!byId[key].passcode && passcode) byId[key].passcode = passcode;
-        continue;
-      }
-      var entry = {
-        pwdId: h0.pwdId,
-        passcode: passcode || '',
-        url: 'https://pan.quark.cn/s/' + h0.pwdId
-      };
-      byId[key] = entry;
-      out.push(entry);
-    }
-    return out;
-  }
-
-  async function downloadItems(items, opts) {
-    var o = opts || {};
-    if (!ensureLoggedInForWrite('下载')) return;
-    var selected = (items || []).filter(Boolean);
-    if (!selected.length) { toast('warn', '请先选择要下载的项目'); return; }
-    var account = state.account;
-    var hasDirs = selected.some(function (item) { return !!item.dir; });
-    if (hasDirs && folderDownloadScanning) {
-      toast('info', '正在处理已选文件夹，请稍候');
-      return;
-    }
-    if (hasDirs) folderDownloadScanning = true;
-    var queued = 0;
-    try {
-      var dir = state.settings.downloadDir;
-      if (o.pickDir || state.settings.askDownloadDir || !dir) {
-        var hadDefault = !!dir;
-        try { dir = await API.dialog.saveDir(dir || undefined); }
-        catch (err) { reportError(err, '选择下载目录失败'); return; }
-        if (!dir) { toast('warn', '未选择下载目录，已取消下载'); return; }
-        if (!hadDefault) await saveSettings({ downloadDir: dir });
-      }
-      if (!sameAccountSession(account)) return;
-
-      var entries;
-      if (hasDirs) {
-        var scan = new AbortController();
-        activeFolderScan = scan;
-        banner('folder-download-scan', 'info', '正在扫描文件夹', [
-          { label: '取消扫描', onClick: function () { scan.abort(); clearBanner('folder-download-scan'); } }
-        ]);
-        var collected;
-        try {
-          collected = await collectDownloadEntries(selected, scan.signal, account, function (dirs, files) {
-            var label = el.banners.querySelector('[data-banner="folder-download-scan"] .banner-text');
-            if (label) label.textContent = '正在扫描 · ' + dirs + ' 个目录 · 已找到 ' + files + ' 个文件';
-          });
-        } catch (err) { reportError(err, '扫描文件夹内容失败'); return; }
-        finally {
-          activeFolderScan = null;
-          clearBanner('folder-download-scan');
-        }
-        if (collected.canceled) { toast('info', '已停止扫描'); return; }
-        entries = collected.entries;
-        if (!entries.length) {
-          toast('warn', collected.failedDirs ? '文件夹读取失败，请重试' : '所选文件夹内没有可下载的文件');
-          return;
-        }
-        if (entries.length > FOLDER_DOWNLOAD_CONFIRM_THRESHOLD || collected.failedDirs) {
-          var confirmed = await confirmDialog({
-            title: collected.failedDirs ? '部分文件夹未能完整读取' : '确认批量下载文件夹',
-            message: '已找到 ' + entries.length + ' 个文件，扫描了 ' + collected.scannedDirs + ' 个目录。',
-            detail: collected.failedDirs
-              ? collected.failedDirs + ' 个目录未能完整读取。可以下载已找到的文件，或取消后重试。'
-              : '确认后将全部加入下载队列并保留目录结构。',
-            confirmText: '下载 ' + entries.length + ' 个文件'
-          });
-          if (!confirmed) return;
-        }
-      } else {
-        entries = selected.map(function (file) {
-          return {
-            fid: file.fid,
-            name: file.name,
-            size: sanitizeDownloadSize(file),
-            relDir: []
-          };
-        });
-      }
-
-      // Keep IPC requests below the Web request-body budget while allowing any number of files.
-      var allQueuedIds = [];
-      for (var start = 0; start < entries.length;) {
-        if (!sameAccountSession(account)) break;
-        var payload = { fids: [], localDir: dir, names: [], sizes: [] };
-        if (account.sessionGeneration != null) payload._expectedSessionGeneration = account.sessionGeneration;
-        if (state.settings.downloadChannel === 'fast') payload.sendToSelf = true;
-        var relDirs = [];
-        var estimatedBytes = 0;
-        do {
-          var file = entries[start++];
-          payload.fids.push(file.fid);
-          payload.names.push(file.name);
-          payload.sizes.push(typeof file.size === 'number' ? file.size : null);
-          relDirs.push(file.relDir);
-          estimatedBytes += 3 * JSON.stringify(file).length;
-        } while (start < entries.length && payload.fids.length < 2000 && estimatedBytes < 512 * 1024);
-        if (relDirs.some(function (segments) { return segments.length; })) payload.relDirs = relDirs;
-        var ids = await API.transfer.download(payload);
-        if (Array.isArray(ids)) {
-          for (var iq = 0; iq < ids.length; iq++) allQueuedIds.push(String(ids[iq]));
-        }
-        queued += Array.isArray(ids) ? ids.length : payload.fids.length;
-      }
-      if (queued) {
-        var maxDownloadSz = 0;
-        for (var ei = 0; ei < entries.length; ei++) {
-          var esz = Number(entries[ei] && entries[ei].size);
-          if (esz > maxDownloadSz) maxDownloadSz = esz;
-        }
-        maybeOfferCouponBanner(maxDownloadSz, allQueuedIds);
-        toast(queued === entries.length ? 'ok' : 'warn', '已将 ' + queued + ' 个文件加入下载队列'
-          + (queued < entries.length ? '，其余文件尚未入队' : ''));
-      }
-    } catch (err) {
-      if (queued) toast('warn', '已有 ' + queued + ' 个文件加入下载队列');
-      reportError(err, '下载失败');
-    } finally {
-      if (hasDirs) folderDownloadScanning = false;
-      if (queued) refreshTransfers();
-    }
-  }
-
-  function formatSkippedSummary(res) {
-    var skippedCount = res && typeof res.skippedCount === 'number' ? res.skippedCount : 0;
-    if (skippedCount <= 0) return '';
-    var specials = Number(res && res.skippedSpecialCount) || 0;
-    var readErrs = Number(res && res.skippedReadErrorCount) || 0;
-    var names = Array.isArray(res && res.skippedItems)
-      ? res.skippedItems.slice(0, 3).map(function (x) { return x && x.name ? String(x.name) : ''; }).filter(Boolean)
-      : [];
-    var parts = [];
-    if (readErrs > 0) parts.push(readErrs + ' 个无法读取');
-    if (specials > 0) parts.push(specials + ' 个符号链接/特殊项');
-    var detail = parts.length ? ('（含 ' + parts.join('、') + '）') : '个无法读取或不支持的项目（如符号链接、无权限文件）';
-    var sampleSuffix = names.length ? ('：' + names.join('、') + (skippedCount > names.length ? ' 等' : '')) : '';
-    return parts.length
-      ? ('已跳过 ' + skippedCount + ' 项' + detail + sampleSuffix)
-      : ('已跳过 ' + skippedCount + ' ' + detail);
-  }
-
-  function discardStagedUpload(paths) {
-    var web = window.__QDL_WEB_BRIDGE__;
-    if (web && web.discardUpload) web.discardUpload(paths);
-  }
-
-  async function doUploadPaths(paths, opts) {
-    if (!paths || !paths.length) return;
-    var o = opts || {};
-    var account = o.account || state.account;
-    if (!sameAccountSession(account) ||
-        (o.targetGeneration != null && o.targetGeneration !== account.sessionGeneration)) {
-      discardStagedUpload(paths);
-      toast('warn', '账号已切换，已取消上传，请重新选择文件');
-      return;
-    }
-    if (!ensureLoggedInForWrite('上传')) { discardStagedUpload(paths); return; }
-    var originFid = o.targetFid ? String(o.targetFid) : state.fid;
-    var originName = o.targetName ? String(o.targetName) : currentDirName();
-    if (!o.targetFid && state.mode === 'search') {
-      discardStagedUpload(paths);
-      toast('warn', '搜索状态下请先返回浏览目录再上传');
-      return;
-    }
-    var prepToast = null;
-    var prepShowTimer = null;
-    var prepPollTimer = null;
-    function pollUploadPrep() {
-      if (!API.transfer || typeof API.transfer.activity !== 'function') return;
-      API.transfer.activity().then(function (act) {
-        var prep = act && act.uploadPrep;
-        if (!prepToast || !prep || !prep.active) return;
-        if (prep.phase === 'mkdir' && prep.totalDirs > 0) {
-          prepToast.update(
-            '正在准备云端目录 ' + prep.doneDirs + '/' + prep.totalDirs +
-            (prep.totalFiles > 0 ? '（共 ' + prep.totalFiles + ' 个文件）…' : '…')
-          );
-        } else if (prep.phase === 'scanning') {
-          prepToast.update(
-            (prep.totalFiles > 0 || prep.totalDirs > 0)
-              ? ('正在扫描本地文件：已发现 ' + prep.totalFiles + ' 个文件' + (prep.totalDirs > 0 ? ('、' + prep.totalDirs + ' 个文件夹') : '') + '…')
-              : '正在扫描本地文件与目录结构…'
-          );
-        }
-      }).catch(function () {});
-    }
-    prepShowTimer = setTimeout(function () {
-      prepToast = toast('info', '正在扫描并准备上传目录…', 300000, { dedup: false });
-      pollUploadPrep();
-      prepPollTimer = setInterval(pollUploadPrep, 500);
-    }, 200);
-    try {
-      var payload = { localPaths: paths, pdirFid: originFid, detailed: true };
-      if (account.sessionGeneration != null) payload._expectedSessionGeneration = account.sessionGeneration;
-      var res = await API.transfer.upload(payload);
-      if (!sameAccountSession(account)) return;
-      invalidateDirCache(originFid);
-      var isObj = res && !Array.isArray(res) && typeof res === 'object';
-      var taskIds = Array.isArray(res) ? res : (Array.isArray(res && res.taskIds) ? res.taskIds : []);
-      var fileCount = isObj && typeof res.fileCount === 'number' ? res.fileCount : (Array.isArray(res) ? taskIds.length : paths.length);
-      var totalDirs = isObj && typeof res.totalDirs === 'number' ? res.totalDirs : 0;
-      var createdDirs = isObj && typeof res.createdDirs === 'number' ? res.createdDirs : totalDirs;
-      var skipText = isObj ? formatSkippedSummary(res) : '';
-      if (fileCount > 0) {
-        var msg = totalDirs > 0
-          ? ('已加入上传队列：' + fileCount + ' 个文件（' + totalDirs + ' 个文件夹），上传到「' + originName + '」')
-          : ('已加入上传队列：' + fileCount + ' 个文件，上传到「' + originName + '」');
-        toast('ok', msg);
-        if (skipText) toast('warn', skipText);
-        refreshTransfers();
-        setView('transfers');
-      } else if (totalDirs > 0) {
-        if (createdDirs > 0 && createdDirs === totalDirs) {
-          toast('ok', '已在「' + originName + '」创建 ' + createdDirs + ' 个空文件夹');
-        } else if (createdDirs > 0) {
-          toast('ok', '已在「' + originName + '」处理 ' + totalDirs + ' 个文件夹（新建 ' + createdDirs + ' 个，其余已存在）');
-        } else {
-          toast('info', '「' + originName + '」下目标文件夹均已存在，无新文件需要上传');
-        }
-        if (skipText) toast('warn', skipText);
-        if (state.view === 'files' && state.fid === originFid) reloadCurrent();
-      } else if (skipText) {
-        toast('warn', '所选项目均为空或无法读取：' + skipText);
-      }
-    } catch (err) {
-      // Only discard on a definite rejection. The host also checks queue references.
-      if (err && (err.code === 'ABORTED' || err.code === 'NEED_LOGIN')) discardStagedUpload(paths);
-      if (!sameAccountSession(account)) return;
-      var ne = API.normalizeError(err, '上传失败');
-      var partial = Number(ne.enqueuedCount || (ne.details && ne.details.enqueuedCount)) || 0;
-      if (partial > 0) {
-        invalidateDirCache(originFid);
-        refreshTransfers();
-        toast('warn', '已有 ' + partial + ' 个文件加入上传队列，后续处理失败：' + friendlyErrorMessage(ne, '请勿整批重复上传'));
-      } else {
-        reportError(err, '上传失败');
-      }
-    } finally {
-      if (prepShowTimer) clearTimeout(prepShowTimer);
-      if (prepPollTimer) clearInterval(prepPollTimer);
-      if (prepToast) prepToast.dismiss();
-    }
-  }
-
-  async function onUploadClick() {
-    if (!ensureLoggedInForWrite('上传')) return;
-    if (state.mode === 'search') {
-      toast('warn', '搜索状态下请先返回浏览目录再上传');
-      return;
-    }
-    var targetFid = state.fid;
-    var targetName = currentDirName();
-    try {
-      var account = state.account;
-      var paths = await API.dialog.pickFiles();
-      if (!paths || !paths.length) return;
-      await doUploadPaths(paths, { account: account, targetFid: targetFid, targetName: targetName });
-    } catch (err) {
-      if (err && err.code === 'ABORTED') {
-        toast('info', err.message || '已取消上传');
-      } else {
-        reportError(err, '选择文件失败');
-      }
-    }
-  }
-
-  async function onUploadDirClick() {
-    if (!ensureLoggedInForWrite('上传')) return;
-    if (state.mode === 'search') {
-      toast('warn', '搜索状态下请先返回浏览目录再上传');
-      return;
-    }
-    var targetFid = state.fid;
-    var targetName = currentDirName();
-    try {
-      var account = state.account;
-      var paths = await API.dialog.pickDirs({ purpose: 'upload' });
-      if (!paths || !paths.length) return;
-      await doUploadPaths(paths, { account: account, targetFid: targetFid, targetName: targetName });
-    } catch (err) {
-      if (err && err.code === 'ABORTED') {
-        toast('info', err.message || '已取消上传');
-      } else {
-        reportError(err, '选择文件夹失败');
-      }
-    }
-  }
-
-  async function onMkdirClick() {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite('新建文件夹')) return;
-    if (state.mode === 'search') { toast('warn', '搜索状态下不能新建文件夹，请先返回浏览目录'); return; }
-    var originFid = state.fid;
-    var name = await promptDialog({
-      title: '新建文件夹',
-      message: '将在「' + currentDirName() + '」下创建文件夹。',
-      placeholder: '请输入文件夹名称',
-      confirmText: '创建',
-      icon: 'folder-plus',
-      validate: validateName
-    });
-    if (name === null || !sameAccountSession(writeAccount)) return;
-    try {
-      var accepted = await API.fs.mkdir({ _expectedSessionGeneration: writeAccount.sessionGeneration, pdirFid: originFid, name: name });
-      if (!sameAccountSession(writeAccount)) return;
-      invalidateDirCache(originFid);
-      toast('ok', '已提交创建「' + name + '」');
-      awaitTask(accepted, '创建文件夹', originFid, undefined, {
-        expectedFid: accepted && accepted.fid ? String(accepted.fid) : '',
-        expectedName: name
-      });
-    } catch (err) {
-      reportError(err, '新建文件夹失败');
-    }
-  }
-
-  function validateName(name) {
-    if (/[\\/:*?"<>|]/.test(name)) return '名称不能包含 \\ / : * ? " < > | 等字符';
-    if (name.length > 255) return '名称过长';
-    if (name === '.' || name === '..') return '名称无效';
-    return null;
-  }
-
-  async function onRename(item) {
-    var writeAccount = state.account;
-    if (!item || !ensureLoggedInForWrite('重命名')) return;
-    var originFid = state.fid;
-    var session = sessionViewId;
-    var name = await promptDialog({
-      title: '重命名',
-      message: '原名称：' + item.name,
-      value: item.name,
-      selectAll: !!item.dir,
-      confirmText: '保存',
-      icon: 'rename',
-      validate: validateName
-    });
-    if (session !== sessionViewId || name === null || name === item.name) return;
-    var prevName = item.name;
-    var prevExt = item.ext;
-    try {
-      var accepted = await API.fs.rename({ _expectedSessionGeneration: writeAccount.sessionGeneration, fid: item.fid, name: name });
-      if (!sameAccountSession(writeAccount)) return;
-      if (session !== sessionViewId) return;
-      item.name = name;
-      if (!item.dir) {
-        var dot = name.lastIndexOf('.');
-        item.ext = (dot > 0 && dot < name.length - 1) ? name.slice(dot + 1).toLowerCase() : '';
-      }
-      invalidateDirCache(originFid);
-      if (item.pdirFid) invalidateDirCache(item.pdirFid);
-      if (state.sortBy && state.sortBy.indexOf('file_name') >= 0) {
-        sortItemsLocally(state.items);
-      }
-      fileIndex = null;
-      if (state.filter !== 'all' && itemFilterKey(item) !== state.filter) {
-        state.selected.delete(String(item.fid));
-      }
-      listVersion += 1;
-      if (String(state.fid) === String(originFid)) {
-        renderRows(listSeq, true);
-        updateSelectAll();
-        renderStatusBar();
-      }
-      if (state.inspectorOpen && state.inspectorFid === String(item.fid)) renderInspector();
-      toast('ok', '已重命名为「' + name + '」');
-      if (accepted && accepted.taskId && accepted.done !== true) {
-        awaitTask(accepted, '重命名', originFid, undefined, {
-          onFailed: function () {
-            if (session !== sessionViewId || item.name !== name) return;
-            item.name = prevName;
-            item.ext = prevExt;
-            fileIndex = null;
-            invalidateDirCache(originFid);
-            if (String(state.fid) === String(originFid)) reloadCurrent();
-          }
-        });
-      }
-    } catch (err) {
-      if (session === sessionViewId) reportError(err, '重命名失败');
-    }
-  }
-
-  async function doTransferOp(kind, items) {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite(kind === 'move' ? '移动' : '复制')) return;
-    var list = (items || []).filter(Boolean);
-    if (!list.length) return;
-    var originFid = state.fid;
-    var isMove = kind === 'move';
-    var exclude = list.filter(function (i) { return i.dir; }).map(function (i) { return String(i.fid); });
-    var targetFid = await pickDirDialog({
-      title: isMove ? '选择移动到的目录' : '选择复制到的目录',
-      confirmText: isMove ? '移动到此处' : '复制到此处',
-      excludeFids: exclude
-    });
-    if (!sameAccountSession(writeAccount) || targetFid === null || targetFid === undefined) return;
-    if (isMove) {
-      var sameDir = list.every(function (i) {
-        var parentFid = (i && i.pdirFid !== undefined && i.pdirFid !== null && String(i.pdirFid) !== '')
-          ? String(i.pdirFid)
-          : (state.mode === 'browse' ? String(state.fid) : '');
-        return parentFid !== '' && parentFid === String(targetFid);
-      });
-      if (sameDir) {
-        toast('warn', '目标目录与当前目录相同，无需移动');
-        return;
-      }
-    }
-    var targetName = await dirNameOf(targetFid);
-    if (!sameAccountSession(writeAccount)) return;
-    var ok = await confirmDialog({
-      title: isMove ? '确认移动' : '确认复制',
-      message: (isMove ? '将移动 ' : '将复制 ') + list.length + ' 个项目到「' + targetName + '」',
-      detail: isMove
-        ? '移动后原位置将不再显示这些项目。'
-        : '复制会在目标目录生成副本，可能占用额外容量。',
-      confirmText: isMove ? '移动' : '复制',
-      list: list.map(function (i) { return i.name + (i.dir ? '（文件夹）' : ''); })
-    });
-    if (!ok || !sameAccountSession(writeAccount)) return;
-    try {
-      var fids = list.map(function (i) { return i.fid; });
-      var accepted = isMove
-        ? await API.fs.move({ _expectedSessionGeneration: writeAccount.sessionGeneration, fids: fids, toFid: targetFid })
-        : await API.fs.copy({ _expectedSessionGeneration: writeAccount.sessionGeneration, fids: fids, toFid: targetFid });
-      if (!sameAccountSession(writeAccount)) return;
-      invalidateDirCache(originFid);
-      invalidateDirCache(targetFid);
-      toast('ok', '已提交' + (isMove ? '移动' : '复制') + '：' + list.length + ' 个项目');
-      clearSelection();
-      if (isMove && state.mode === 'browse' && String(originFid) === String(state.fid) && String(targetFid) !== String(originFid)) {
-        removeItemsLocally(fids);
-      }
-      awaitTask(accepted, isMove ? '移动' : '复制', originFid, targetFid, isMove ? { removedFids: fids } : undefined);
-      refreshQuota();
-    } catch (err) {
-      reportError(err, isMove ? '移动失败' : '复制失败');
-    }
-  }
-
-  async function dirNameOf(fid) {
-    var found = state.crumbs.filter(function (c) { return String(c.fid) === String(fid); })[0];
-    if (found) return found.name;
-    if (String(fid) === ROOT_FID) return '全部文件';
-    try {
-      var it = await API.fs.info(fid);
-      if (it && it.name) return it.name;
-    } catch (e) { /* 忽略 */ }
-    return '所选目录';
-  }
-
-  async function doRemove(items, opts) {
-    var writeAccount = state.account;
-    if (!ensureLoggedInForWrite('删除')) return;
-    var list = (items || []).filter(Boolean);
-    if (!list.length) return;
-    var originFid = state.fid;
-    var o = opts || {};
-    var folderCount = list.filter(function (i) { return i.dir; }).length;
-    var ok = await confirmDialog({
-      title: o.bulk ? '确认批量删除' : '确认删除',
-      message: '即将删除 ' + list.length + ' 个项目' + (folderCount ? '（其中文件夹 ' + folderCount + ' 个）' : '') + '，删除后可在网盘回收站找回。',
-      detail: '此操作不可在当前客户端撤销。',
-      confirmText: '删除',
-      danger: true,
-      list: list.map(function (i) { return i.name + (i.dir ? '（文件夹）' : ''); })
-    });
-    if (!ok || !sameAccountSession(writeAccount)) return;
-    try {
-      var fids = list.map(function (i) { return i.fid; });
-      var accepted = await API.fs.remove({ _expectedSessionGeneration: writeAccount.sessionGeneration, fids: fids });
-      if (!sameAccountSession(writeAccount)) return;
-      pendingRecycleRefresh = true;
-      invalidateDirCache(originFid);
-      list.forEach(function (it) {
-        if (it && it.pdirFid) invalidateDirCache(it.pdirFid);
-        if (it && it.dir) invalidateDirCache(it.fid);
-      });
-      clearSelection();
-      removeItemsLocally(fids);
-      toast('ok', (accepted && accepted.done === true ? '已删除：' : '已提交删除：') + list.length + ' 个项目');
-      awaitTask(accepted, '删除', originFid, null, { removedFids: fids });
-      refreshQuota();
-    } catch (err) {
-      reportError(err, '删除失败');
-    }
-  }
-
-  async function onBulk(action) {
-    var items = selectedItems();
-    if (action === 'clear') { clearSelection(); return; }
-    if (!items.length) { toast('warn', '请先选择项目'); return; }
-    if (action === 'download') return downloadItems(items);
-    if (action === 'unarchive') {
-      var arc = items.find(isArchiveItem);
-      if (arc) return openArchiveModal(arc);
-      toast('warn', '请选择一个压缩包文件进行云解压');
-      return;
-    }
-    if (action === 'move') return doTransferOp('move', items);
-    if (action === 'copy') return doTransferOp('copy', items);
-    if (action === 'remove') return doRemove(items, { bulk: true });
-  }
-
-  /* ================================================================== *
-   * 传输列表
-   * ================================================================== */
-
-  function canRemoveTransfer(task) {
-    return ['paused', 'error', 'canceled', 'done'].includes(task.status);
-  }
-
-  function transferActions(t) {
-    var acts = [];
-    if (t.status === 'running' || t.status === 'pending') {
-      acts.push({ key: 'pause', title: '暂停', icon: 'pause' });
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'paused') {
-      acts.push({ key: 'resume', title: '继续', icon: 'resume' });
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'error') {
-      var canSaveShare = shareTaskOrigin.has(String(t.id)) || !!t.sharePwdId;
-      if (t.errorCode === 'SHARE_DIRECT_FORBIDDEN') {
-        if (canSaveShare) {
-          acts.push({ key: 'saveShare', title: '转存到网盘…', icon: 'folder-plus' });
-        }
-      } else {
-        if (t.errorCode === 'SHARE_FORBIDDEN' && canSaveShare) {
-          acts.push({ key: 'saveShare', title: '转存到网盘…', icon: 'folder-plus' });
-        }
-        acts.push({ key: 'retry', title: '重试', icon: 'retry' });
-      }
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'canceled') {
-      acts.push({ key: 'retry', title: '重试', icon: 'retry' });
-    } else if (isWebRuntime()) {
-      if (t.kind === 'download' && t.webDownloadable !== false) {
-        acts.push({ key: 'open', title: '保存到本机', icon: 'download' });
-      } else if (t.kind === 'upload' && t.pdirFid) {
-        acts.push({ key: 'locateCloud', title: '在网盘中查看', icon: 'folder-open' });
-      }
-    } else {
-      acts.push({ key: 'open', title: '打开所在文件夹', icon: 'folder-open' });
-    }
-    if (t.status === 'done' || t.status === 'canceled' || t.status === 'error') {
-      acts.push({ key: 'clear', title: '清除记录', icon: 'close' });
-    }
-    return acts;
-  }
-
-  function transferSubdirHint(t) {
-    if (!t || t.kind !== 'download' || !t.localDir) return '';
-    var base = String(state.settings.downloadDir || '').replace(/[\\/]+$/, '');
-    var dir = String(t.localDir).replace(/[\\/]+$/, '');
-    if (!base || dir.length <= base.length) return '';
-    if (dir.slice(0, base.length) !== base) return '';
-    var rest = dir.slice(base.length);
-    if (rest[0] !== '/' && rest[0] !== '\\') return '';
-    return rest.slice(1).replace(/\\/g, '/');
-  }
-
-  var FAST_FALLBACK_LABELS = {
-    cdn_412: '快传节点限流',
-    fast_cdn_412: '快传节点限流',
-    aux_expired: '快传服务拒绝授权',
-    aux_relogin_31004: '旧版快传请求被拒绝（31004）',
-    aux_reauth_pending: '旧版快传未启用',
-    session_scope: '当前网盘会话不适用于快传',
-    fast_not_selected: '当前任务未启用快传',
-    fast_link_err: '快传链接获取失败',
-    fast_state_err: '无法保存快传进度，已停止发送',
-    send_unconfirmed: '未能确认发送结果，已避免重复发送',
-    fast_delivery_unknown: '未确认快传通道',
-    fast_delivery_other: '当前直链非快传中继',
-    small_file_direct: '小文件直连更快',
-    fast_rejected: '快传服务未接受请求',
-    token_err: '未获得快传下载许可',
-    ft_disabled: '快传暂不可用',
-    json_err: '快传返回数据异常',
-    http_err: '快传服务暂不可用',
-    fast_unauthorized: '快传服务拒绝了本次请求',
-    net_err: '快传网络连接失败',
-    fast_limited: '快传服务限流',
-    conv_err: '快传会话暂不可用',
-    no_aux_cred: '缺少快传授权',
-    user_standard: '已选择普通通道',
-    no_fast_cred: '快传授权暂不可用',
-    fast_link_failed: '快传链接获取失败',
-    fast_probe_failed: '快传节点探测失败'
-  };
-
-  function friendlyFallbackReason(reason) {
-    var key = String(reason || '').trim().toLowerCase();
-    return FAST_FALLBACK_LABELS[key] || String(reason || '');
-  }
-  function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.channel || '', t.fallbackReason || '', t.webDownloadable !== false ? 1 : 0].join('|');
-  }
-
-  function createTransferRow(t) {
-    var row = h('div', 'trow');
-    row.dataset.id = t.id;
-    var select = h('input', 'tselect');
-    select.type = 'checkbox';
-    row.appendChild(select);
-
-    var ic = h('span', 'ticon');
-    ic.appendChild(icon(t.kind === 'upload' ? 'upload' : 'download'));
-    row.appendChild(ic);
-
-    var info = h('div', 'tinfo');
-    var line1 = h('div', 'tname-row');
-    var tname = h('span', 'tname', t.name);
-    tname.title = t.name;
-    line1.appendChild(tname);
-    line1.appendChild(h('span', 'tdir ' + (t.kind === 'upload' ? 'up' : 'down'), t.kind === 'upload' ? '上传' : '下载'));
-    var tchannel = h('span', 'tchannel', '');
-    tchannel.hidden = true;
-    line1.appendChild(tchannel);
-    var tpct = h('span', 'tpct', '');
-    line1.appendChild(tpct);
-    info.appendChild(line1);
-
-    var meta = h('div', 'tmeta');
-    var stateEl = h('span', 'tstate', STATUS_TEXT[t.status] || t.status);
-    var subdirEl = h('span', 'tsubdir', '');
-    subdirEl.hidden = true;
-    var bytesEl = h('span', 'tbytes', '');
-    var spEl = h('span', 'tspeed', '');
-    var etaEl = h('span', 'teta', '');
-    var terr = h('span', 'terror');
-    terr.hidden = true;
-    meta.appendChild(stateEl);
-    meta.appendChild(h('span', 'tdot', '·'));
-    meta.appendChild(bytesEl);
-    meta.appendChild(subdirEl);
-    meta.appendChild(spEl);
-    meta.appendChild(etaEl);
-    meta.appendChild(terr);
-    info.appendChild(meta);
-
-    var bar = h('div', 'tbar');
-    var barFill = h('i');
-    bar.appendChild(barFill);
-    info.appendChild(bar);
-    row.appendChild(info);
-
-    var ops = h('div', 'tops');
-    ops.dataset.ops = '';
-    row.appendChild(ops);
-
-    row._refs = {
-      select: select,
-      tname: tname,
-      tchannel: tchannel,
-      tpct: tpct,
-      barFill: barFill,
-      stateEl: stateEl,
-      subdirEl: subdirEl,
-      bytesEl: bytesEl,
-      spEl: spEl,
-      etaEl: etaEl,
-      errEl: terr,
-      ops: ops
-    };
-
-    updateTransferRow(row, t);
-    return row;
-  }
-
-  function updateTransferRow(row, t) {
-    var r = row._refs;
-    if (!r) return;
-    var pct = t.size > 0 ? Math.min(100, Math.max(0, (t.transferred / t.size) * 100)) : (t.status === 'done' ? 100 : 0);
-    var pctStyle = pct.toFixed(2).replace(/\.00$/, '') + '%';
-    if (r.barFill.dataset.pct !== pctStyle) {
-      r.barFill.dataset.pct = pctStyle;
-      r.barFill.style.width = pctStyle;
-    }
-    var pctLabel = Math.round(pct) + '%';
-    if (r.tpct.textContent !== pctLabel) r.tpct.textContent = pctLabel;
-    if (r.tchannel) {
-      if (t.kind === 'download' && t.channel === 'fast') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fast';
-        r.tchannel.textContent = '快传';
-        r.tchannel.title = '当前任务走快传通道';
-      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct' && t.fallbackReason !== 'small_file_direct') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fallback';
-        r.tchannel.textContent = '已回退普通';
-        r.tchannel.title = '快传暂不可用，已回退普通通道（' + friendlyFallbackReason(t.fallbackReason) + '）';
-      } else if (t.kind === 'download' && t.channel === 'standard') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-standard';
-        r.tchannel.textContent = '普通';
-        r.tchannel.title = '当前任务走普通通道';
-      } else {
-        r.tchannel.hidden = true;
-      }
-    }
-    var fullTitle = t.name + (t.localDir ? (' — ' + t.localDir) : '');
-    if (r.tname.textContent !== t.name) r.tname.textContent = t.name;
-    if (r.tname.title !== fullTitle) r.tname.title = fullTitle;
-    if (r.subdirEl) {
-      var sub = transferSubdirHint(t);
-      r.subdirEl.hidden = !sub;
-      if (sub) {
-        var subText = '目录：' + sub;
-        if (r.subdirEl.textContent !== subText) {
-          r.subdirEl.textContent = subText;
-          r.subdirEl.title = t.localDir || sub;
-        }
-      }
-    }
-
-    var selectable = API.has('transfer', 'remove') && canRemoveTransfer(t);
-    row.classList.toggle('has-select', selectable);
-    r.select.hidden = !selectable;
-    r.select.setAttribute('aria-label', '选择任务 ' + t.name);
-    var stText = STATUS_TEXT[t.status] || t.status;
-    if (r.stateEl.textContent !== stText) r.stateEl.textContent = stText;
-    row.dataset.status = t.status;
-
-    var bytes = (t.sizeKnown === false || t.size == null)
-      ? (fmtSize(t.transferred) + ' / 未知大小')
-      : (fmtSize(t.transferred) + ' / ' + fmtSize(t.size));
-    if (r.bytesEl.textContent !== bytes) r.bytesEl.textContent = bytes;
-
-    var sp = t.status === 'running' ? fmtSpeed(t.speed) : '';
-    if (r.spEl.textContent !== sp) r.spEl.textContent = sp;
-
-    var eta = t.status === 'running' ? fmtEta(t.eta) : '';
-    if (r.etaEl.textContent !== eta) r.etaEl.textContent = eta;
-
-    var errText = t.status === 'error'
-      ? ('失败：' + friendlyErrorMessage({ code: t.errorCode, message: t.error }, '未知错误') +
-        (t.errorCode ? '（' + t.errorCode + '）' : '') +
-        (t.attempts > 1 ? ' · 第 ' + t.attempts + ' 次执行' : ''))
-      : (t.status === 'paused' && t.error ? String(t.error) : '');
-    if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
-    var showErr = !!errText;
-    if (r.errEl.hidden === showErr) r.errEl.hidden = !showErr;
-    if (r.errEl.textContent !== errText) r.errEl.textContent = errText;
-
-    var acts = transferActions(t);
-    var wantKeys = acts.map(function (a) { return a.key; }).join(',');
-    if (r.ops.dataset.ops !== wantKeys) {
-      r.ops.dataset.ops = wantKeys;
-      r.ops.textContent = '';
-      acts.forEach(function (a) {
-        var b = h('button', 'op' + (a.danger ? ' danger' : ''));
-        b.type = 'button';
-        b.dataset.tact = a.key;
-        b.title = a.title;
-        b.setAttribute('aria-label', a.title);
-        b.appendChild(icon(a.icon));
-        r.ops.appendChild(b);
-      });
-    }
-  }
-
-  function matchTransferFilter(t) {
-    if (state.transferQuery && !String(t.name || '').toLowerCase().includes(state.transferQuery)) return false;
-    var f = state.transferFilter;
-    if (f === 'all') return true;
-    if (f === 'active') return t.status === 'running' || t.status === 'pending';
-    if (f === 'paused') return t.status === 'paused';
-    if (f === 'done') return t.status === 'done';
-    if (f === 'error' || f === 'canceled') return t.status === f;
-    return true;
-  }
-
-  function updateTransferBadgesOnly() {
-    var list = state.transfers || [];
-    var active = 0;
-    var activeDown = 0;
-    var activeUp = 0;
-    var doneCount = 0;
-    var downSpeed = 0;
-    var upSpeed = 0;
-    var activeTotalBytes = 0;
-    var activeDoneBytes = 0;
-    var activePctSum = 0;
-    var primaryTask = null;
-    for (var i = 0; i < list.length; i++) {
-      var t = list[i];
-      if (t.status === 'done') {
-        doneCount += 1;
-      } else if (t.status === 'running' || t.status === 'pending') {
-        active += 1;
-        if (t.kind === 'upload') activeUp += 1;
-        else activeDown += 1;
-        if (!primaryTask || (primaryTask.status !== 'running' && t.status === 'running')) {
-          primaryTask = t;
-        }
-        var sz = Number(t.size) || 0;
-        var tr = Number(t.transferred) || 0;
-        if (sz > 0) {
-          activeTotalBytes += sz;
-          activeDoneBytes += Math.min(sz, Math.max(0, tr));
-          activePctSum += Math.min(100, Math.max(0, (tr / sz) * 100));
-        }
-        if (t.status === 'running' && t.speed > 0) {
-          if (t.kind === 'upload') upSpeed += Number(t.speed) || 0;
-          else downSpeed += Number(t.speed) || 0;
-        }
-      }
-    }
-    if (el.transferBadge) {
-      el.transferBadge.hidden = active === 0;
-      if (active > 0) el.transferBadge.textContent = String(active);
-    }
-    if (el.sidebarTransferMini && el.sidebarTransferText) {
-      if (active > 0) {
-        el.sidebarTransferMini.hidden = false;
-        var spParts = [];
-        if (downSpeed > 0) spParts.push('↓ ' + fmtSpeed(downSpeed));
-        if (upSpeed > 0) spParts.push('↑ ' + fmtSpeed(upSpeed));
-        el.sidebarTransferText.textContent = spParts.length
-          ? spParts.join(' · ')
-          : ('传输中 ' + active + ' 项');
-      } else {
-        el.sidebarTransferMini.hidden = true;
-      }
-    }
-    // 压缩包与最新修改之间的实时传输状态胶囊
-    if (el.subbarTransferLive) {
-      if (active > 0) {
-        el.subbarTransferLive.hidden = false;
-        var kindLabel = activeDown > 0 && activeUp > 0 ? '传输' : (activeUp > 0 ? '上传' : '下载');
-        var nameLabel = (primaryTask && primaryTask.name ? primaryTask.name : '文件')
-          + (active > 1 ? (' 等 ' + active + ' 项') : '');
-        var pct = activeTotalBytes > 0
-          ? Math.min(100, Math.round((activeDoneBytes / activeTotalBytes) * 100))
-          : Math.min(100, Math.round(activePctSum / active));
-        var totalSp = downSpeed + upSpeed;
-        var metaParts = [];
-        if (totalSp > 0) metaParts.push(fmtSpeed(totalSp));
-        metaParts.push(pct + '%');
-        if (doneCount > 0 || active > 1) metaParts.push(doneCount + '/' + (doneCount + active));
-        if (el.stlKind) el.stlKind.textContent = kindLabel;
-        if (el.stlName) el.stlName.textContent = nameLabel;
-        if (el.stlFill) el.stlFill.style.width = pct + '%';
-        if (el.stlMeta) el.stlMeta.textContent = metaParts.join(' · ');
-        el.subbarTransferLive.title = kindLabel + '中：' + nameLabel + '（' + metaParts.join(' · ') + '），点击查看传输列表';
-      } else {
-        el.subbarTransferLive.hidden = true;
-      }
-    }
-    if (findBanner('coupon') && !hasActiveLargeDownload(activeCouponTaskIds)) {
-      activeCouponTaskIds = null;
-      clearBanner('coupon');
-    }
-  }
-
-  function changeTransferFilter(filter) {
-    state.transferFilter = filter;
-    state.transferQuery = el.transferQuery ? el.transferQuery.value.trim().toLowerCase() : '';
-    transferPage = 1;
-    transferSelected.clear();
-    el.tlist.scrollTop = 0;
-    updateTransferFilterPills();
-    renderTransfers(true);
-  }
-
-  function updateTransferFilterPills() {
-    if (!el.transferFilters) return;
-    Array.prototype.forEach.call(el.transferFilters.querySelectorAll('.pill'), function (b) {
-      var on = b.dataset.tfilter === state.transferFilter;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-  }
-
-  var transferRenderTimer = null;
-  var transferRenderLastAt = 0;
-  var transferRenderPendingForce = false;
-
-  function scheduleRenderTransfers(forceDom) {
-    transferRenderPendingForce = transferRenderPendingForce || !!forceDom;
-    var sumTotal = (state.transferSummary && typeof state.transferSummary.total === 'number')
-      ? state.transferSummary.total
-      : 0;
-    var queueLen = Math.max((state.transfers || []).length, sumTotal);
-    var elapsed = Date.now() - transferRenderLastAt;
-    if (queueLen < 100 || (!transferRenderTimer && elapsed >= 180)) {
-      var immediateForce = transferRenderPendingForce;
-      transferRenderPendingForce = false;
-      renderTransfers(immediateForce);
-      return;
-    }
-    if (transferRenderTimer) return;
-    var delay = Math.max(20, 180 - elapsed);
-    transferRenderTimer = setTimeout(function () {
-      transferRenderTimer = null;
-      var runForce = transferRenderPendingForce;
-      transferRenderPendingForce = false;
-      renderTransfers(runForce);
-    }, delay);
-  }
-
-  function renderTransfers(forceDom) {
-    if (transferRenderTimer) {
-      clearTimeout(transferRenderTimer);
-      transferRenderTimer = null;
-      transferRenderPendingForce = false;
-    }
-    transferRenderLastAt = Date.now();
-    updateTransferBadgesOnly();
-    if (!forceDom && state.view !== 'transfers') {
-      state.transfersDirty = true;
-      return;
-    }
-    state.transfersDirty = false;
-    renderFastChannelBanner();
-    var list = state.transfers || [];
-    var matching = list.filter(matchTransferFilter);
-    var pageCount = Math.max(1, Math.ceil(matching.length / TRANSFER_PAGE_SIZE));
-    transferPage = Math.min(transferPage, pageCount);
-    if (el.transferPages) {
-      el.transferPages.hidden = pageCount < 2;
-      el.transferPageNumber.textContent = transferPage + ' / ' + pageCount;
-      el.btnTransferPrev.disabled = transferPage === 1;
-      el.btnTransferNext.disabled = transferPage === pageCount;
-    }
-    syncTransferSelection(matching);
-    var offset = (transferPage - 1) * TRANSFER_PAGE_SIZE;
-    var visible = matching.slice(offset, offset + TRANSFER_PAGE_SIZE);
-
-    var waiting = { upload: 0, download: 0 };
-    for (var pendingTask of list) {
-      if (pendingTask.status === 'pending' && (pendingTask.kind === 'download' || pendingTask.kind === 'upload')) waiting[pendingTask.kind]++;
-    }
-    var oldEmpty = el.tlist.querySelector('.empty');
-    if (visible.length && oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
-
-    var alive = new Set();
-    var cursor = el.tlist.firstChild;
-    visible.forEach(function (t) {
-      alive.add(t.id);
-      var sig = transferRowSig(t);
-      var row = transferMap.get(t.id);
-      if (!row) {
-        row = createTransferRow(t);
-        transferMap.set(t.id, row);
-        transferSigs.set(t.id, sig);
-      } else if (transferSigs.get(t.id) !== sig) {
-        updateTransferRow(row, t);
-        transferSigs.set(t.id, sig);
-      }
-      if (t.status === 'pending') {
-        var count = waiting[t.kind];
-        var label = count > 1 ? '等待中 · 同类 ' + count + ' 项' : '等待中';
-        if (row._refs.stateEl.textContent !== label) row._refs.stateEl.textContent = label;
-      }
-      row._refs.select.checked = transferSelected.has(t.id);
-      if (row === cursor) cursor = cursor.nextSibling;
-      else el.tlist.insertBefore(row, cursor);
-    });
-    transferMap.forEach(function (row, id) {
-      if (!alive.has(id)) {
-        if (row.parentNode) row.parentNode.removeChild(row);
-        transferMap.delete(id);
-        transferSigs.delete(id);
-      }
-    });
-
-    var sum = state.transferSummary;
-    var totalCount = list.length;
-    var active = 0, paused = 0, failed = 0, finished = 0, downSpeed = 0, upSpeed = 0;
-    if (sum && typeof sum === 'object' && typeof sum.active === 'number') {
-      totalCount = Number(sum.total) || list.length;
-      active = Number(sum.active) || 0;
-      paused = Number(sum.paused) || 0;
-      failed = Number(sum.failed) || 0;
-      finished = Number(sum.finished) || 0;
-      downSpeed = Number(sum.downSpeed) || 0;
-      upSpeed = Number(sum.upSpeed) || 0;
-    } else {
-      for (var i = 0; i < list.length; i++) {
-        var st = list[i].status;
-        if (st === 'running' || st === 'pending') {
-          active += 1;
-          if (st === 'running' && list[i].speed > 0) {
-            if (list[i].kind === 'upload') upSpeed += Number(list[i].speed) || 0;
-            else downSpeed += Number(list[i].speed) || 0;
-          }
-        } else if (st === 'paused') {
-          paused += 1;
-        } else if (st === 'error') {
-          failed += 1;
-        } else if (st === 'done' || st === 'canceled') {
-          finished += 1;
-        }
-      }
-    }
-
-    el.transfersSummary.textContent = totalCount
-      ? ('共 ' + totalCount + ' 个任务'
-        + (active ? '，进行中 ' + active + ' 个' : '')
-        + (paused ? '，已暂停 ' + paused + ' 个' : '')
-        + (failed ? '，失败 ' + failed + ' 个' : '')
-        + (finished ? '，已结束 ' + finished + ' 个' : ''))
-      : '';
-
-    if (el.btnPauseAll) el.btnPauseAll.hidden = active === 0;
-    if (el.btnResumeAll) el.btnResumeAll.hidden = paused === 0;
-    if (el.btnRetryFailed) el.btnRetryFailed.hidden = failed === 0;
-    if (el.transferSpeedStrip && el.transferSpeedText) {
-      var speeds = [];
-      if (downSpeed > 0) speeds.push('下载 ' + fmtSpeed(downSpeed));
-      if (upSpeed > 0) speeds.push('上传 ' + fmtSpeed(upSpeed));
-      el.transferSpeedStrip.hidden = speeds.length === 0;
-      if (speeds.length) el.transferSpeedText.textContent = speeds.join('  ·  ');
-    }
-
-    if (!visible.length) {
-      var filtered = !!state.transferQuery || state.transferFilter !== 'all';
-      if (oldEmpty && oldEmpty.dataset.filtered !== String(filtered)) oldEmpty.remove();
-      if (!el.tlist.querySelector('.empty')) {
-        var box = h('div', 'empty');
-        box.appendChild(icon('transfer', 'empty-ic'));
-        box.dataset.filtered = String(filtered);
-        box.appendChild(h('div', 'empty-title', filtered ? '当前筛选下没有任务' : '暂无传输任务'));
-        box.appendChild(h('div', 'empty-sub', filtered ? '试试其他名称或状态' : '上传或下载文件后，任务会显示在这里。'));
-        var action = h('button', 'btn btn-sm', filtered ? '清空筛选' : '浏览文件');
-        action.type = 'button';
-        action.addEventListener('click', function () {
-          if (!filtered) return setView('files');
-          if (el.transferQuery) el.transferQuery.value = '';
-          changeTransferFilter('all');
-        });
-        box.appendChild(action);
-        el.tlist.appendChild(box);
-      }
-    }
-  }
-
-  function syncTransferSelection(matching) {
-    if (!el.transferSelection || !API.has('transfer', 'remove')) return;
-    if (transferSelected.size) {
-      var eligible = new Set();
-      for (var i = 0; i < matching.length; i++) {
-        if (canRemoveTransfer(matching[i])) eligible.add(matching[i].id);
-      }
-      transferSelected.forEach(function (id) { if (!eligible.has(id)) transferSelected.delete(id); });
-    }
-    var selectableCount = 0;
-    var checkedCount = 0;
-    for (var j = 0; j < matching.length; j++) {
-      var task = matching[j];
-      if (!canRemoveTransfer(task)) continue;
-      selectableCount += 1;
-      if (transferSelected.has(task.id)) checkedCount += 1;
-    }
-    el.transferSelection.hidden = !selectableCount && !transferSelected.size;
-    el.transferSelectAll.disabled = !selectableCount;
-    el.transferSelectAll.checked = !!selectableCount && checkedCount === selectableCount;
-    el.transferSelectAll.indeterminate = checkedCount > 0 && checkedCount < selectableCount;
-    el.btnTransferRemove.disabled = !transferSelected.size;
-    el.btnTransferRemove.textContent = transferSelected.size
-      ? '移除选中任务 (' + transferSelected.size + ')' : '移除选中任务';
-  }
-
-  function receiveTransferRows(rows, full, summary) {
-    if (full) transferCache.clear();
-    rows.forEach(function (task) { if (task && task.id) transferCache.set(task.id, task); });
-    state.transfers = Array.from(transferCache.values());
-    state.transfersLoaded = true;
-    state.transferSummary = (summary && typeof summary === 'object') ? summary : null;
-    handleTransferCompletionRefresh(state.transfers);
-    scheduleRenderTransfers(state.view === 'transfers');
-  }
-
-  function resetTransferView() {
-    transferSeq += 1;
-    transferRevision = null;
-    transferCache.clear();
-    transferSelected.clear();
-    transferPage = 1;
-    state.transfers = [];
-    state.transfersLoaded = false;
-    state.transferSummary = null;
-    renderTransfers(true);
-  }
-
-  async function refreshTransfers() {
-    if (transferRefresh) {
-      transferRefreshAgain = true;
-      return transferRefresh;
-    }
-    transferRefresh = (async function () {
-      do {
-        transferRefreshAgain = false;
-        var seq = transferSeq;
-        try {
-          if (transferSyncSupported && API.has('transfer', 'sync')) {
-            try {
-              var batch = await API.transfer.sync(transferRevision === null ? {} : { after: transferRevision });
-              if (seq !== transferSeq) continue;
-              if (batch && Number.isSafeInteger(batch.revision)) {
-                transferRevision = batch.revision;
-                if (Array.isArray(batch.tasks)) receiveTransferRows(batch.tasks, batch.full === true, batch.summary);
-                else if (batch.summary && typeof batch.summary === 'object') {
-                  state.transferSummary = batch.summary;
-                }
-                continue;
-              }
-              transferSyncSupported = false;
-            } catch (err) {
-              if (!err || !['INVALID_ARG', 'UNAVAILABLE'].includes(err.code)) throw err;
-              transferSyncSupported = false;
-            }
-          }
-          var list = await API.transfer.list();
-          if (seq === transferSeq) receiveTransferRows(Array.isArray(list) ? list : [], true);
-        } catch (err) {
-          if (API.injected && (!err || err.code !== 'WEB_ACCESS')) reportError(err, '读取传输列表失败');
-        }
-      } while (transferRefreshAgain);
-    })();
-    try { await transferRefresh; }
-    finally { transferRefresh = null; }
-  }
-
-  async function onTransferBatch(kind) {
-    try {
-      if (kind === 'pauseAll') {
-        if (API.has('transfer', 'pauseAll')) await API.transfer.pauseAll();
-        else {
-          var running = (state.transfers || []).filter(function (t) { return t.status === 'running' || t.status === 'pending'; });
-          for (var i = 0; i < running.length; i++) await API.transfer.pause(running[i].id);
-        }
-        toast('info', '已暂停全部进行中的任务');
-      } else if (kind === 'resumeAll') {
-        var paused = (state.transfers || []).filter(function (t) { return t.status === 'paused'; });
-        var pausedCount = paused.length;
-        var resumedCount = null;
-        if (API.has('transfer', 'resumeAll')) {
-          var rRes = await API.transfer.resumeAll();
-          resumedCount = rRes && typeof rRes.resumed === 'number'
-            ? rRes.resumed
-            : (rRes && typeof rRes.count === 'number' ? rRes.count : null);
-        } else {
-          resumedCount = 0;
-          for (var j = 0; j < paused.length; j++) { await API.transfer.resume(paused[j].id); resumedCount += 1; }
-        }
-        if (resumedCount === 0 && pausedCount > 0) {
-          toast('warn', '没有可恢复的任务（旧登录会话创建的任务无法在重新登录后直接继续，请移除后重新创建）');
-        } else if (resumedCount !== null && resumedCount > 0 && resumedCount < pausedCount) {
-          toast('warn', '已继续 ' + resumedCount + ' 个任务，另有 ' + (pausedCount - resumedCount) + ' 个旧登录会话任务无法继续');
-        } else {
-          toast('ok', '已继续全部暂停任务');
-        }
-      } else if (kind === 'retryFailed') {
-        var errs = (state.transfers || []).filter(function (t) { return t.status === 'error'; });
-        var errsCount = errs.length;
-        var retriedCount = null;
-        if (API.has('transfer', 'retryFailed')) {
-          var rfRes = await API.transfer.retryFailed();
-          retriedCount = rfRes && typeof rfRes.retried === 'number'
-            ? rfRes.retried
-            : (rfRes && typeof rfRes.count === 'number' ? rfRes.count : null);
-        } else {
-          retriedCount = 0;
-          for (var k = 0; k < errs.length; k++) { await API.transfer.retry(errs[k].id); retriedCount += 1; }
-        }
-        if (retriedCount === 0 && errsCount > 0) {
-          toast('warn', '没有可重试的任务（旧登录会话或限制免转存的任务无法直接重试）');
-        } else if (retriedCount !== null && retriedCount > 0 && retriedCount < errsCount) {
-          toast('warn', '已重新提交 ' + retriedCount + ' 个任务，另有 ' + (errsCount - retriedCount) + ' 个任务无法直接重试');
-        } else {
-          toast('ok', '已重新提交失败任务');
-        }
-      }
-      refreshTransfers();
-    } catch (err) {
-      reportError(err, '批量操作失败');
-    }
-  }
-
-  async function onTransferAction(id, act) {
-    var t = (state.transfers || []).filter(function (x) { return x.id === id; })[0];
-    try {
-      if (act === 'pause') { await API.transfer.pause(id); toast('info', '已暂停'); }
-      else if (act === 'resume') { await API.transfer.resume(id); toast('info', '已继续'); }
-      else if (act === 'retry') { await API.transfer.retry(id); toast('info', '已开始重试'); }
-      else if (act === 'cancel') { await API.transfer.cancel(id); toast('info', '已取消'); }
-      else if (act === 'clear') {
-        await API.transfer.clear([id]);
-        shareTaskOrigin.delete(String(id));
-      } else if (act === 'saveShare') {
-        var origin = shareTaskOrigin.get(String(id)) || (t && t.sharePwdId ? { url: 'https://pan.quark.cn/s/' + t.sharePwdId, passcode: '' } : null);
-        if (!origin) {
-          toast('warn', '该分享来源已不在当前会话中，请重新打开「导入外链」转存');
-          return;
-        }
-        openShareImportModal({ text: origin.url, passcode: origin.passcode, autoResolve: true });
-        return;
-      } else if (act === 'locateCloud') {
-        if (t && t.pdirFid) {
-          setView('files');
-          navigate(String(t.pdirFid), t.targetName || '目录');
-          return;
-        }
-      } else if (act === 'open') {
-        var done = false;
-        if (API.has('transfer', 'openItem')) {
-          try {
-            var r = await API.transfer.openItem(id);
-            done = r !== false;
-          } catch (e) {
-            if (isWebRuntime()) { reportError(e, '无法保存到本机'); return; }
-            done = false;
-          }
-        }
-        if (!done && !isWebRuntime()) {
-          var p = t && (t.localDir || t.localPath);
-          if (p) { await API.dialog.showInFolder(p); }
-          else { toast('warn', '该任务没有可定位的本地路径'); }
-        }
-      }
-      refreshTransfers();
-    } catch (err) {
-      reportError(err, '操作失败');
-    }
-  }
-
-  async function chunkedTransferIds(ids, fn) {
-    var chunkSize = isWebRuntime() ? 5000 : ids.length;
-    for (var offset = 0; offset < ids.length; offset += chunkSize) {
-      var batch = ids.slice(offset, offset + chunkSize);
-      await fn(batch);
-    }
-  }
-
-  async function removeSelectedTransfers() {
-    var ids = Array.from(transferSelected);
-    if (!ids.length) return;
-    var ok = await confirmDialog({
-      title: '移除选中的传输任务',
-      message: '从列表移除 ' + ids.length + ' 个任务？',
-      detail: '暂停任务移除后无法从现有进度继续。只清理应用创建的临时文件，保留已下载文件、上传源文件及云端文件。',
-      confirmText: '移除任务'
-    });
-    if (!ok) return;
-    try {
-      var result = { removed: 0, skipped: 0, cleanupFailed: 0 };
-      await chunkedTransferIds(ids, async function (batch) {
-        var response = await API.transfer.remove(batch);
-        if (!response || !Number.isInteger(response.removed)) {
-          throw { code: 'UNAVAILABLE', message: '当前版本暂不支持移除选中任务' };
-        }
-        result.removed += response.removed;
-        result.skipped += Number(response.skipped) || 0;
-        result.cleanupFailed += Number(response.cleanupFailed) || 0;
-        batch.forEach(function (id) {
-          transferSelected.delete(id);
-          shareTaskOrigin.delete(String(id));
-        });
-      });
-      renderTransfers(true);
-      var notices = ['已移除 ' + result.removed + ' 个任务'];
-      if (result.skipped) notices.push('跳过 ' + result.skipped + ' 个已变化的任务');
-      if (result.cleanupFailed) notices.push(result.cleanupFailed + ' 个任务的临时文件未清理');
-      toast(result.skipped || result.cleanupFailed ? 'warn' : 'ok', notices.join('，'));
-      refreshTransfers();
-    } catch (err) {
-      if (result.removed) toast('warn', '已移除 ' + result.removed + ' 个任务，其余可重试');
-      reportError(err, '移除任务失败');
-      refreshTransfers();
-    }
-  }
-
-  async function clearFinished() {
-    var ids = (state.transfers || []).filter(function (t) {
-      return t.status === 'done' || t.status === 'canceled' || t.status === 'error';
-    }).map(function (t) { return t.id; });
-    if (!ids.length) { toast('info', '没有已结束的任务需要清除'); return; }
-    var ok = await confirmDialog({
-      title: '清除传输记录',
-      message: '将从列表中移除 ' + ids.length + ' 个已结束（含失败/已取消）的任务记录。',
-      detail: '仅清除记录，不会删除已下载的本地文件或云盘文件。',
-      confirmText: '清除'
-    });
-    if (!ok) return;
-    var cleared = 0;
-    try {
-      await chunkedTransferIds(ids, async function (batch) {
-        await API.transfer.clear(batch);
-        cleared += batch.length;
-        batch.forEach(function (id) { shareTaskOrigin.delete(String(id)); });
-      });
-      toast('ok', '已清除 ' + cleared + ' 条记录');
-      refreshTransfers();
-    } catch (err) {
-      if (cleared) toast('warn', '已清除 ' + cleared + ' 条记录，其余可重试');
-      reportError(err, '清除记录失败');
-      refreshTransfers();
-    }
-  }
+  var _inspectorMod = window.QDLCoreModules.inspector({
+    API: API, ROOT_FID: ROOT_FID, dirDetailCache: dirDetailCache, dirDetailInflight: dirDetailInflight,
+    el: el, refreshGates: refreshGates, rowMap: rowMap, state: state,
+    getListSeq: function () { return listSeq; },
+    h: h, icon: icon, iconFor: iconFor, catClass: catClass, fmtDuration: fmtDuration,
+    fmtInt: fmtInt, fmtSize: fmtSize, fmtSource: fmtSource, fmtTime: fmtTime, trimMapLimit: trimMapLimit,
+    toast: toast, reportError: reportError, copyText: copyText,
+    canRefresh: canRefresh, refreshFailed: refreshFailed,
+    needsLoginState: needsLoginState, sameAccountSession: sameAccountSession,
+    isArchiveItem: isArchiveItem, invalidateDirCache: invalidateDirCache,
+    findItem: function () { return findItem.apply(null, arguments); },
+    selectedItems: function () { return selectedItems.apply(null, arguments); },
+    updateRow: function () { return updateRow.apply(null, arguments); },
+    navigate: function () { return navigate.apply(null, arguments); },
+    reloadCurrent: function () { return reloadCurrent.apply(null, arguments); },
+    confirmDialog: confirmDialog,
+    doRemove: function () { return doRemove.apply(null, arguments); },
+    doTransferOp: function () { return doTransferOp.apply(null, arguments); },
+    downloadItems: function () { return downloadItems.apply(null, arguments); },
+    onRename: function () { return onRename.apply(null, arguments); },
+    openArchiveModal: function () { return openArchiveModal.apply(null, arguments); },
+    openItem: function () { return openItem.apply(null, arguments); },
+    previewKey: function () { return previewKey.apply(null, arguments); },
+    previewLabel: function () { return previewLabel.apply(null, arguments); }
+  });
+  var formatFullPath = _inspectorMod.formatFullPath, applyRuntimeTuning = _inspectorMod.applyRuntimeTuning,
+    prefetchFolderSizes = _inspectorMod.prefetchFolderSizes, setInspectorOpen = _inspectorMod.setInspectorOpen,
+    renderInspector = _inspectorMod.renderInspector;
+
+  var _recycleMod = window.QDLCoreModules.recycle({
+    API: API, TASK_POLL_MAX: TASK_POLL_MAX, TASK_POLL_MS: TASK_POLL_MS,
+    el: el, state: state, h: h, icon: icon, iconFor: iconFor, catClass: catClass,
+    fmtSize: fmtSize, friendlyErrorMessage: friendlyErrorMessage, toast: toast,
+    recordDiag: recordDiag, reportError: reportError, needsLoginState: needsLoginState,
+    sameAccountSession: sameAccountSession, invalidateDirCache: invalidateDirCache,
+    silentRefreshAccountAndQuota: silentRefreshAccountAndQuota, confirmDialog: confirmDialog,
+    doQrLogin: doQrLogin,
+    ensureLoggedInForWrite: function () { return ensureLoggedInForWrite.apply(null, arguments); },
+    sleep: function () { return sleep.apply(null, arguments); },
+    checkExpiry: function () { return checkExpiry.apply(null, arguments); }
+  });
+  var updateRecycleControls = _recycleMod.updateRecycleControls, renderRecycle = _recycleMod.renderRecycle,
+    scheduleRecycleFollowUp = _recycleMod.scheduleRecycleFollowUp, scheduleRecycleSync = _recycleMod.scheduleRecycleSync,
+    loadRecycle = _recycleMod.loadRecycle, waitAcceptedTask = _recycleMod.waitAcceptedTask,
+    doRecycleRecover = _recycleMod.doRecycleRecover, doRecycleRemove = _recycleMod.doRecycleRemove,
+    doRecycleClearAll = _recycleMod.doRecycleClearAll;
+
+  var _fileOpsMod = window.QDLCoreModules.fileOps({
+    $: $, API: API, ROOT_FID: ROOT_FID,
+    TASK_POLL_MAX: TASK_POLL_MAX, TASK_POLL_MS: TASK_POLL_MS,
+    el: el, state: state, dirDetailCache: dirDetailCache,
+    h: h, icon: icon, fmtSize: fmtSize,
+    itemFilterKey: itemFilterKey, sanitizeDownloadSize: sanitizeDownloadSize,
+    toast: toast, recordDiag: recordDiag, reportError: reportError,
+    friendlyErrorMessage: friendlyErrorMessage,
+    banner: banner, clearBanner: clearBanner,
+    maybeOfferCouponBanner: maybeOfferCouponBanner,
+    needsLoginState: needsLoginState, sameAccountSession: sameAccountSession,
+    isArchiveItem: isArchiveItem, invalidateDirCache: invalidateDirCache,
+    refreshQuota: refreshQuota, silentRefreshAccountAndQuota: silentRefreshAccountAndQuota,
+    sortItemsLocally: sortItemsLocally, selectedItems: selectedItems,
+    loadPage: loadPage, renderRows: renderRows, renderEmpty: renderEmpty,
+    renderStatusBar: renderStatusBar, updateSelectAll: updateSelectAll,
+    clearSelection: clearSelection, navigate: navigate,
+    reloadCurrent: reloadCurrent, reloadCurrentAsync: reloadCurrentAsync,
+    openOverlay: openOverlay, confirmDialog: confirmDialog,
+    promptDialog: promptDialog, pickDirDialog: pickDirDialog,
+    renderInspector: renderInspector, scheduleRecycleSync: scheduleRecycleSync,
+    markPendingRecycleRefresh: function () { _recycleMod.markPendingRecycleRefresh(); },
+    getListSeq: function () { return listSeq; },
+    getSessionViewId: function () { return sessionViewId; },
+    hasMutedHint: function (t) { return mutedHints.has(t); },
+    invalidateFileIndex: function () { fileIndex = null; },
+    bumpListVersion: function () { listVersion += 1; },
+    markPendingFilesRefresh: function () { pendingFilesRefresh = true; },
+    getOptional: function () { return getOptional.apply(null, arguments); },
+    openArchiveModal: function () { return openArchiveModal.apply(null, arguments); },
+    offerPreview: function () { return offerPreview.apply(null, arguments); },
+    refreshTransfers: function () { return refreshTransfers.apply(null, arguments); },
+    saveSettings: function () { return saveSettings.apply(null, arguments); },
+    setView: function () { return setView.apply(null, arguments); }
+  });
+  var OPS = _fileOpsMod.OPS, currentDirName = _fileOpsMod.currentDirName,
+    previewType = _fileOpsMod.previewType, previewKey = _fileOpsMod.previewKey,
+    previewLabel = _fileOpsMod.previewLabel, openItem = _fileOpsMod.openItem,
+    awaitTask = _fileOpsMod.awaitTask, sleep = _fileOpsMod.sleep,
+    ensureLoggedInForWrite = _fileOpsMod.ensureLoggedInForWrite,
+    extractQuarkShareLinks = _fileOpsMod.extractQuarkShareLinks,
+    downloadItems = _fileOpsMod.downloadItems, onUploadClick = _fileOpsMod.onUploadClick,
+    onUploadDirClick = _fileOpsMod.onUploadDirClick, doUploadPaths = _fileOpsMod.doUploadPaths,
+    discardStagedUpload = _fileOpsMod.discardStagedUpload, onMkdirClick = _fileOpsMod.onMkdirClick,
+    validateName = _fileOpsMod.validateName, onRename = _fileOpsMod.onRename,
+    doTransferOp = _fileOpsMod.doTransferOp, dirNameOf = _fileOpsMod.dirNameOf,
+    doRemove = _fileOpsMod.doRemove, onBulk = _fileOpsMod.onBulk;
+  var _transfersMod = window.QDLCoreModules.transfers({
+    API: API, STATUS_TEXT: STATUS_TEXT, TRANSFER_PAGE_SIZE: TRANSFER_PAGE_SIZE,
+    el: el, state: state, shareTaskOrigin: shareTaskOrigin,
+    h: h, icon: icon, fmtSize: fmtSize, fmtSpeed: fmtSpeed, fmtEta: fmtEta,
+    friendlyErrorMessage: friendlyErrorMessage, friendlyFallbackReason: friendlyFallbackReason,
+    isWebRuntime: isWebRuntime, toast: toast, reportError: reportError,
+    findBanner: findBanner, clearBanner: clearBanner,
+    hasActiveLargeDownload: hasActiveLargeDownload, renderFastChannelBanner: renderFastChannelBanner,
+    getActiveCouponTaskIds: function () { return activeCouponTaskIds; },
+    clearActiveCouponTaskIds: function () { activeCouponTaskIds = null; },
+    confirmDialog: confirmDialog,
+    navigate: function () { return navigate.apply(null, arguments); },
+    openItem: function () { return openItem.apply(null, arguments); },
+    openShareImportModal: function () { return openShareImportModal.apply(null, arguments); },
+    setView: function () { return setView.apply(null, arguments); },
+    handleTransferCompletionRefresh: function () { return handleTransferCompletionRefresh.apply(null, arguments); }
+  });
+  var canRemoveTransfer = _transfersMod.canRemoveTransfer, matchTransferFilter = _transfersMod.matchTransferFilter,
+    changeTransferFilter = _transfersMod.changeTransferFilter, renderTransfers = _transfersMod.renderTransfers,
+    syncTransferSelection = _transfersMod.syncTransferSelection, receiveTransferRows = _transfersMod.receiveTransferRows,
+    resetTransferView = _transfersMod.resetTransferView, refreshTransfers = _transfersMod.refreshTransfers,
+    onTransferBatch = _transfersMod.onTransferBatch, onTransferAction = _transfersMod.onTransferAction,
+    clearFinished = _transfersMod.clearFinished, removeSelectedTransfers = _transfersMod.removeSelectedTransfers;
 
   /* ================================================================== *
    * Agent 接入（设置页卡片）
@@ -6395,8 +3120,22 @@
   var layoutSeq = 0;
   var expirySeq = 0;
   var toolsSignature = '';
-  var toolNames = { favoriteFolders: '常用文件夹', myShares: '我的分享', recentFiles: '最近使用',
-    recentSaved: '最近保存', contentSearch: '内容搜索', duplicateFinder: '查找重复', folderLayout: '目录视图', resumePlayback: '播放记录' };
+  var toolNames = {
+    privacySpace: '隐私空间',
+    offlineDownload: '离线下载',
+    favoriteFolders: '常用与星标',
+    myShares: '我的分享',
+    deepRecycle: '深度回收站',
+    seriesView: '剧集与合集',
+    deviceBackup: '设备与备份',
+    docConvert: '文档转换',
+    recentFiles: '最近使用',
+    recentSaved: '最近保存',
+    contentSearch: '内容搜索',
+    duplicateFinder: '查找重复',
+    folderLayout: '目录视图',
+    resumePlayback: '播放记录'
+  };
 
   function clearExpiry() {
     expirySeq++;
@@ -6462,18 +3201,204 @@
     });
   }
 
-  async function openTools(pin) {
+  async function openTools(target) {
     if (needsLoginState()) return doQrLogin();
     var keys = toolKeys();
-    if (!keys.length || pin && !state.settings.favoriteFolders) return;
+    var isPin = target && target.fid && !target.tab;
+    if (!keys.length || (isPin && !state.settings.favoriteFolders)) return;
+    if (target && target.tab && keys.indexOf(target.tab) < 0) {
+      toast('info', '请先在「功能管理」开启对应模块');
+      return;
+    }
     var tools = await getOptional('library', { API, h, icon, openOverlay, fmtTime, fmtSize, copyText, toast,
-      state, openItem, previewKey, navigate, resetLayout, toolNames, currentDirName, confirmDialog });
-    if (tools && !needsLoginState()) tools.open(keys, pin);
+      state, openItem, previewKey, previewType, navigate, resetLayout, toolNames, currentDirName, confirmDialog,
+      pickDirDialog, promptDialog, reloadCurrent, openShareImportModal, downloadItems, updateShortcuts });
+    if (tools && !needsLoginState()) tools.open(keys, target);
   }
 
   function onToolsClick() { openTools(); }
 
+  // Show only enabled modules. No account-specific values are stored by the renderer.
+  function updateShortcuts() {
+    $('p1-tools').hidden = !useP1;
+    var rev = ++shortcutRevision;
+    var strip = $('p1-shortcuts');
+    if (!strip) return;
+    strip.hidden = true;
+    strip.textContent = '';
+    if (!useP1 || !API.injected || needsLoginState() || !state.settings) return;
+    function shortcut(title, symbol, fn) {
+      var b = h('button', 'p1-shortcut');
+      b.type = 'button';
+      b.title = title;
+      b.appendChild(icon(symbol));
+      b.appendChild(h('span', null, title));
+      b.addEventListener('click', fn);
+      return b;
+    }
+    var pins = h('div', 'p1-pins');
+    strip.appendChild(pins);
+    var keys = toolKeys();
+    [['favoriteFolders','folder-open'], ['recentFiles','refresh'], ['myShares','link'],
+      ['contentSearch','search'], ['offlineDownload','download']].forEach(function (item) {
+      var key = item[0];
+      if (keys.indexOf(key) < 0) return;
+      strip.appendChild(shortcut(toolNames[key], item[1], function () { openTools({ tab: key }); }));
+      strip.hidden = false;
+    });
+    if (keys.indexOf('favoriteFolders') < 0) return;
+    API.fs.library({ action: 'pins' }).then(function (data) {
+      if (rev !== shortcutRevision || !useP1 || needsLoginState()) return;
+      (data.list || []).slice(0, 3).forEach(function (dir) {
+        pins.appendChild(shortcut(dir.name || '文件夹', 'folder', function () {
+          if (rev === shortcutRevision) navigate(String(dir.fid), dir.name);
+        }));
+      });
+    }).catch(function () { /* The full library reports errors on explicit access. */ });
+  }
+
+  function displayLayout() {
+    document.documentElement.dataset.layout = useP1 ? 'p1' : 'classic';
+    document.documentElement.dataset.queueDensity = compactQueue ? 'compact' : 'regular';
+    var settingsToggle = $('settings-layout-toggle');
+    if (settingsToggle) {
+      settingsToggle.textContent = useP1 ? '切回经典旧版' : '切回新版 P1';
+      settingsToggle.title = '切换界面，保留当前目录和传输进度';
+    }
+    var styleSeg = $('set-layout-style');
+    if (styleSeg) {
+      Array.prototype.forEach.call(styleSeg.querySelectorAll('.seg'), function (b) {
+        var active = (b.dataset.layoutStyle === 'p1') === useP1;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', active ? 'true' : 'false');
+      });
+    }
+    $('p1-add').hidden = !useP1;
+    $('nav-file-label').textContent = useP1 ? '我的文件' : '全部文件';
+    $('p1-density').hidden = !useP1;
+    $('p1-density').setAttribute('aria-pressed', String(compactQueue));
+    var dirFilters = $('p1-tdir-filters');
+    if (dirFilters) dirFilters.hidden = !useP1;
+    var tlistHead = $('p1-tlist-head');
+    if (tlistHead) tlistHead.hidden = !useP1 || !compactQueue;
+    updateShortcuts();
+  }
+
+  function openLaunchPanel(create) {
+    var keys = toolKeys();
+    openOverlay(function (ui) {
+      var title = create ? '新建与上传' : '云工具';
+      ui.panel.classList.add('p1-launch');
+      ui.panel.setAttribute('aria-label', title);
+      var head = h('div', 'dlg-head');
+      var close = h('button', 'btn btn-sm', '关闭');
+      close.addEventListener('click', function () { ui.close(); });
+      head.append(h('h3', 'dlg-title', title), close);
+      var body = h('div', 'p1-launch-body');
+      function item(label, symbol, fn, locked) {
+        var b = h('button', 'p1-launch-item');
+        b.type = 'button';
+        b.append(icon(symbol), h('span', null, label));
+        if (locked) b.appendChild(h('small', 'muted', '去开启'));
+        b.addEventListener('click', function () { ui.close(); fn(); });
+        body.appendChild(b);
+      }
+      if (create) {
+        item('上传文件', 'upload', function () { if (state.view !== 'files') setView('files'); el.btnUpload.click(); });
+        item('上传文件夹', 'folder-open', function () { if (state.view !== 'files') setView('files'); el.btnUploadDir.click(); });
+        item('新建文件夹', 'folder-plus', function () { if (state.view !== 'files') setView('files'); el.btnMkdir.click(); });
+        if (state.settings.shareLinksEnabled) item('导入外链', 'link', function () { el.btnShareImport.click(); });
+      } else {
+        var icons = {
+          favoriteFolders: 'folder-open', myShares: 'link', recentFiles: 'history', recentSaved: 'download',
+          contentSearch: 'search', duplicateFinder: 'copy', folderLayout: 'view-list', resumePlayback: 'resume',
+          privacySpace: 'lock', offlineDownload: 'download', deepRecycle: 'restore', seriesView: 'file-video',
+          deviceBackup: 'cloud', docConvert: 'file-doc'
+        };
+        Object.keys(icons).forEach(function (key) {
+          var off = keys.indexOf(key) < 0;
+          item(toolNames[key], icons[key], function () {
+            if (!off) { openTools({ tab: key }); return; }
+            moduleFilter = 'all';
+            $('module-search').value = '';
+            setView('features');
+            var entry = document.querySelector('[data-feature="' + key + '"]');
+            if (entry && entry.scrollIntoView) entry.scrollIntoView({ block: 'center' });
+          }, off);
+        });
+      }
+      ui.panel.append(head, body);
+    });
+  }
+
+  function bindLayout() {
+    displayLayout();
+    function persist(key, value) {
+      try { window.localStorage.setItem(key, value); }
+      catch (_) { toast('info', '当前环境无法记住选择，本次切换仍然有效'); }
+    }
+    function setLayoutMode(nextP1) {
+      if (useP1 === !!nextP1) return;
+      useP1 = !!nextP1;
+      persist(layoutKey, useP1 ? 'p1' : 'classic');
+      if (!useP1) {
+        if (_transfersMod && _transfersMod.setDirectionFilter) {
+          _transfersMod.setDirectionFilter('all');
+        }
+        var df = $('p1-tdir-filters');
+        if (df) {
+          Array.prototype.forEach.call(df.querySelectorAll('[data-tdir]'), function (btn) {
+            var active = btn.dataset.tdir === 'all';
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          });
+        }
+      }
+      displayLayout();
+      renderCrumbs();
+      refreshCachedRowHeight();
+      lastRenderKey = '';
+      scheduleRows();
+      updateCrumbScrollBtns();
+    }
+    $('p1-add').addEventListener('click', function () { openLaunchPanel(true); });
+    $('p1-tools').addEventListener('click', function () { openLaunchPanel(false); });
+    $('settings-layout-toggle').addEventListener('click', function () { setLayoutMode(!useP1); });
+    var styleSeg = $('set-layout-style');
+    if (styleSeg) {
+      styleSeg.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('.seg') : null;
+        if (!b || !b.dataset.layoutStyle) return;
+        setLayoutMode(b.dataset.layoutStyle === 'p1');
+      });
+    }
+    $('p1-density').addEventListener('click', function () {
+      compactQueue = !compactQueue;
+      persist(denseKey, compactQueue ? 'yes' : 'no');
+      document.documentElement.dataset.queueDensity = compactQueue ? 'compact' : 'regular';
+      this.setAttribute('aria-pressed', String(compactQueue));
+      var tlistHead = $('p1-tlist-head');
+      if (tlistHead) tlistHead.hidden = !useP1 || !compactQueue;
+    });
+    var dirFilterBar = $('p1-tdir-filters');
+    if (dirFilterBar) {
+      dirFilterBar.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('[data-tdir]') : null;
+        if (!b || !b.dataset.tdir) return;
+        Array.prototype.forEach.call(dirFilterBar.querySelectorAll('[data-tdir]'), function (btn) {
+          var active = btn === b;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        if (_transfersMod && _transfersMod.setDirectionFilter) {
+          _transfersMod.setDirectionFilter(b.dataset.tdir);
+        }
+      });
+    }
+  }
+
   function syncTools() {
+    updateShortcuts();
     var settings = state.settings;
     if (!settings.expiryNotice) clearExpiry();
     var keys = toolKeys();
@@ -6551,6 +3476,7 @@
       var foot = h('div', 'dlg-foot');
       var cancel = h('button', 'btn btn-ghost', '取消');
       var download = h('button', 'btn', '下载原文件');
+      if (item.secret) download.hidden = true;
       var enable = h('button', 'btn btn-primary', spec[2]);
       enable.dataset.autofocus = '1';
       check.onchange = function () { enable.disabled = busy || check.checked; };
@@ -6576,6 +3502,10 @@
           return;
         }
         ui.close();
+        if (item.secret) {
+          if (state.settings.privacySpace && previewType(item) === key) openItem(item, false);
+          return;
+        }
         if (state.view === 'files') {
           var current = state.itemMap[String(item.fid)];
           if (current && current.name === item.name && previewType(current) === key) openItem(current, false);
@@ -6691,7 +3621,12 @@
     });
   }
 
-  var extraFields = ['resumePlayback', 'continuousPlay', 'externalSubtitles', 'imageGallery', 'documentPreview', 'favoriteFolders', 'folderLayout', 'myShares', 'recentFiles', 'recentSaved', 'expiryNotice', 'contentSearch', 'duplicateFinder'];
+  var extraFields = [
+    'resumePlayback', 'continuousPlay', 'externalSubtitles', 'imageGallery', 'documentPreview',
+    'favoriteFolders', 'folderLayout', 'myShares', 'recentFiles', 'recentSaved', 'expiryNotice',
+    'contentSearch', 'duplicateFinder', 'privacySpace', 'offlineDownload', 'deepRecycle',
+    'seriesView', 'deviceBackup', 'docConvert'
+  ];
   var previewFields = ['mediaPlayback', 'imagePreview', 'textPreview', 'documentPreview'];
   var lastArchiveEnabled = '';
   var presetChanging = false;
@@ -6922,6 +3857,18 @@
     }
   }
 
+  function applyAllowHttpTransfer(allow) {
+    var on = !!allow;
+    state.settings.allowHttpTransfer = on;
+    if (el.setAllowHttp) {
+      Array.prototype.forEach.call(el.setAllowHttp.querySelectorAll('.seg'), function (b) {
+        var active = (b.dataset.allowHttp === 'on') === on;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', active ? 'true' : 'false');
+      });
+    }
+  }
+
   function applyAskDownloadDir(ask) {
     var on = !!ask;
     state.settings.askDownloadDir = on;
@@ -6949,6 +3896,7 @@
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           downloadChannel: s.downloadChannel === 'fast' ? 'fast' : 'standard',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
+          allowHttpTransfer: s.allowHttpTransfer === true,
           theme: s.theme === 'dark' ? 'dark' : 'light',
           aiBetaEnabled: s.aiBetaEnabled === true,
           serverOptIn: s.serverOptIn === true,
@@ -6977,6 +3925,7 @@
         applyTheme(state.settings.theme);
         applyAiBeta(state.settings.aiBetaEnabled);
         applyAskDownloadDir(state.settings.askDownloadDir);
+        applyAllowHttpTransfer(state.settings.allowHttpTransfer);
         applyViewMode(state.settings.viewMode, false);
         updateSortIndicators();
         renderSettings();
@@ -7055,6 +4004,7 @@
     var manualParallel = $('manual-download-parallel');
     if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
+    applyAllowHttpTransfer(state.settings.allowHttpTransfer);
     updatePerfWarning();
     applyTheme(state.settings.theme);
     applyAiBeta(state.settings.aiBetaEnabled);
@@ -7091,749 +4041,35 @@
    * 视图切换
    * ================================================================== */
 
-  /* ================================================================== *
-   * 可选作者服务器（在线更新直链 / 脱敏性能日志 / 应用内反馈）
-   *
-   * 隐私硬约定：
-   *  - 正式版默认关闭作者服务器连接，官方 Beta 固定启用脱敏遥测；
-   *  - 开启后仅在 X25519+AES-256-GCM 端到端加密下上传经脱敏的非敏感摘要；
-   *  - 更新清单经 Ed25519 验签，直链下载包经 SHA-256 校验后才落盘。
-   * ================================================================== */
-
-  function hubBridgeReady() {
-    return !!API.injected && API.has('hub', 'setOptIn');
-  }
-
-  function hubAvailable() {
-    return hubBridgeReady() && !(state.hub.config && state.hub.config.available === false);
-  }
-
-  function renderHubSettings() {
-    var avail = hubAvailable();
-    if (el.hubCard) el.hubCard.hidden = !avail;
-    var navFb = $('nav-feedback');
-    if (navFb) navFb.hidden = !avail || !state.settings.serverOptIn;
-    if (state.view === 'feedback' && !state.settings.serverOptIn) setView('files');
-    if (!avail) {
-      if (state.view === 'feedback') setView('files');
-      return;
-    }
-    var on = !!state.settings.serverOptIn;
-    var required = !!(state.hub.config && state.hub.config.telemetryRequired);
-    var needsConfirmation = on && !required && !state.settings.telemetryOptIn;
-    var connectionLabel = $('hub-connection-label');
-    if (connectionLabel) connectionLabel.textContent = required ? '作者服务器连接' : '作者服务器连接（可选）';
-    var privacyNote = $('hub-privacy-note');
-    if (privacyNote) privacyNote.textContent = required
-      ? '官方 Beta 固定上报脱敏的运行、错误和上传下载性能统计。正式版可自行选择是否上报。'
-      : '开启后可检查更新、接收公告、提交反馈，并自动上报脱敏的运行、错误和传输性能统计。关闭连接将同时停止上报。';
-    if (el.hubConsentNote) el.hubConsentNote.hidden = !needsConfirmation;
-    if (el.hubStatusBadge) {
-      el.hubStatusBadge.textContent = required ? 'Beta · 固定启用脱敏遥测' : !on ? '已关闭 · 零外传'
-        : (needsConfirmation ? '已连接 · 统计未启用' : '已开启 · 加密连接');
-      el.hubStatusBadge.classList.toggle('hub-badge-on', on);
-    }
-    if (el.setHubOptIn) {
-      el.setHubOptIn.hidden = required;
-      Array.prototype.forEach.call(el.setHubOptIn.querySelectorAll('.seg'), function (b) {
-        var active = (b.dataset.hubOptin === 'on') === on;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-checked', active ? 'true' : 'false');
-        b.disabled = required || !hubBridgeReady() || !!state.hub.connectionChanging;
-        if (b.dataset.hubOptin === 'on') {
-          b.textContent = needsConfirmation ? '确认开启' : '开启连接';
-        }
-      });
-    }
-    var channel = $('hub-update-channel');
-    if (channel) {
-      channel.value = state.settings.updateChannel || (required ? 'beta' : 'stable');
-      channel.disabled = state.hub.checking || state.hub.downloading || !!state.hub.installing;
-    }
-    var targeted = $('hub-ann-targeting');
-    if (targeted) {
-      targeted.checked = state.settings.announcementTargeting;
-      targeted.disabled = !on;
-    }
-    var recipient = $('hub-ann-recipient');
-    if (recipient) {
-      var id = on && state.settings.announcementTargeting && state.hub.config && state.hub.config.announcementRecipient;
-      recipient.hidden = !id;
-      recipient.textContent = id ? '本设备公告编号：' + id : '';
-    }
-    if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
-    if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
-    if (el.hubCryptoText && state.hub.config && state.hub.config.cryptoSummary) {
-      el.hubCryptoText.textContent = '链路安全：' + state.hub.config.cryptoSummary + ' · 节点：' + (state.hub.config.region || '海外节点');
-    }
-    if (!on && el.hubUpdatePanel) {
-      el.hubUpdatePanel.hidden = true;
-    }
-  }
-
-  function renderFeedbackView() {
-    var ready = hubBridgeReady();
-    var on = !!state.settings.serverOptIn;
-    if (el.fbGateCard) el.fbGateCard.hidden = !ready || on;
-    var disabled = !ready || !on || state.hub.submittingFeedback;
-    if (el.fbCategory) el.fbCategory.disabled = !ready || !on;
-    if (el.fbContact) el.fbContact.disabled = !ready || !on;
-    if (el.fbMessage) el.fbMessage.disabled = !ready || !on;
-    if (el.fbIncludeLogs) el.fbIncludeLogs.disabled = !ready || !on;
-    if (el.fbBtnPreview) el.fbBtnPreview.disabled = !ready;
-    if (el.fbBtnSubmit) el.fbBtnSubmit.disabled = disabled;
-    if (el.fbBtnEnable) el.fbBtnEnable.disabled = !ready;
-    if (el.fbBtnRefreshHistory) {
-      el.fbBtnRefreshHistory.disabled = !ready || !on || state.hub.feedbackLoading || !API.has('hub', 'listFeedback');
-    }
-    var author = authorView();
-    if (author) author.renderFeedbackHistory();
-  }
-
-  function authorView() {
-    var entry = optionalViews.get('author');
-    return entry && entry.view;
-  }
-
-  async function useAuthor(action, options) {
-    if (!state.settings.serverOptIn) return null;
-    var author = await getOptional('author', { API, trimMapLimit, isHubRollback, HUB_POLL_MS, applyRuntimeTuning, banner,
-      canInstallHubUpdate, clearBanner, el, finishHubPollAttempt, fmtBytes, fmtTime, h, hubBridgeReady,
-      hubFeedbackPoll, hubUpdatePoll, hasActiveOverlay, icon, openAnnouncementLink, openCurrentRelease, openOverlay,
-      openUpdateSettings, renderFeedbackView, renderHubSettings, renderHubUpdateResult, reportError,
-      state, toast });
-    if (author && state.settings.serverOptIn) return author[action](options);
-    return null;
-  }
-
-  function checkHubUpdate(options) { return useAuthor('checkHubUpdate', options); }
-  function loadMyFeedback(options) { return useAuthor('loadMyFeedback', options); }
-  function downloadHubUpdate(install) { return useAuthor('downloadHubUpdate', install); }
-  function installHubUpdate(silent) { return useAuthor('installHubUpdate', silent); }
-  function sendHubTelemetry(kind) { return useAuthor('sendHubTelemetry', kind); }
-  function flushPendingTelemetry(minIntervalMs) {
-    var author = authorView();
-    if (author && typeof author.flushPendingTelemetry === 'function') {
-      return author.flushPendingTelemetry(minIntervalMs);
-    }
-    return null;
-  }
-  function submitFeedbackForm() { return useAuthor('submitFeedbackForm'); }
-
-  function currentHubCheck() {
-    var author = authorView();
-    return author && author.pendingCheck();
-  }
-
-  function resetAuthorUi() {
-    stopHubPollLoop();
-    disposeOptional('author');
-    Object.assign(state.hub, {
-      latest: null, checking: false, applyingHotfix: false, downloading: false, installing: false,
-      downloadedPath: '', downloadedVersion: '', submittingFeedback: false, feedbackLoading: false,
-      feedbackLoaded: false, feedbackItems: [], feedbackError: '', replyingId: null, unreadReplies: 0
-    });
-    ['hub-update', 'hub-live-banner', 'hub-hot-ui'].forEach(clearBanner);
-    if (el.feedbackBadge) el.feedbackBadge.hidden = true;
-    if (el.hubDlProgress) el.hubDlProgress.hidden = true;
-    if (el.fbHistoryList) el.fbHistoryList.textContent = '';
-    if (el.fbHistorySummary) el.fbHistorySummary.textContent = '';
-    if (el.fbMessage) el.fbMessage.value = '';
-    if (el.fbContact) el.fbContact.value = '';
-    if (el.fbStatus) el.fbStatus.textContent = '';
-    if (el.hubUpdateSummary) el.hubUpdateSummary.textContent = '开启连接后可检查更新和公告。';
-    renderHubUpdateResult(null);
-  }
-
-  async function setHubOptIn(wantOn, opts) {
-    var o = opts || {};
-    var on = !!wantOn;
-    if (!hubBridgeReady()) {
-      toast('warn', '当前环境未接入服务器模块');
-      return false;
-    }
-    if (state.hub.connectionChanging) return false;
-    if (state.hub.config && state.hub.config.telemetryRequired) return on;
-    var wasReporting = state.settings.telemetryOptIn;
-    if (on && state.settings.serverOptIn && wasReporting) return true;
-    state.hub.connectionChanging = true;
-    renderHubSettings();
-    try {
-      var cfg = await API.hub.setOptIn({ optIn: on, includeTelemetry: on });
-      state.settings.serverOptIn = cfg && typeof cfg.optIn === 'boolean' ? cfg.optIn : on;
-      on = state.settings.serverOptIn;
-      state.settings.telemetryOptIn = !!(cfg && cfg.telemetryOptIn);
-      if (wasReporting !== state.settings.telemetryOptIn) state.hub.telemetrySent = false;
-      if (on && !wasReporting && state.settings.telemetryOptIn) sendHubTelemetry('opt_in');
-      state.settings.serverPrompted = true;
-      if (cfg && typeof cfg === 'object') state.hub.config = cfg;
-      renderHubSettings();
-      renderFeedbackView();
-      if (!o.silent) {
-        toast(on ? 'ok' : 'info', on
-          ? '已开启作者服务器连接，运行与传输统计将自动脱敏上报'
-          : '已关闭作者服务器连接并停止自动上报');
-      }
-      if (on && !o.skipProbe) {
-        startHubPollLoop();
-        checkHubUpdate({ silent: true });
-        loadMyFeedback({ silent: true, background: state.view !== 'feedback' });
-      } else if (!on) {
-        resetAuthorUi();
-      }
-      return true;
-    } catch (err) {
-      reportError(err, '更新连接设置失败');
-      renderFeedbackView();
-      return false;
-    } finally {
-      state.hub.connectionChanging = false;
-      renderHubSettings();
-    }
-  }
-
-  function isHubRollback(info) {
-    if (!info || info.hasUpdate) return false;
-    return !!(
-      info.rollbackRecommended ||
-      info.recommendedRollback ||
-      info.recalled ||
-      info.action === 'downgrade' ||
-      info.updateState === 'rollback_recommended' ||
-      (info.versionAheadOfLatest && info.forceUpgrade) ||
-      (!info.hasUpdate && info.forceUpgrade && info.latestVersion && info.latestVersion !== info.currentVersion)
-    );
-  }
-
-  function renderHubUpdateResult(info) {
-    if (!el.hubUpdatePanel) return;
-    if (!info) { el.hubUpdatePanel.hidden = true; return; }
-    el.hubUpdatePanel.hidden = false;
-    var rollback = isHubRollback(info);
-    var actionable = !!(info.hasUpdate || rollback);
-    if (el.hubUpdateTitle) {
-      if (info.hasUpdate) {
-        el.hubUpdateTitle.textContent = '发现新版本 v' + info.latestVersion + '（当前 v' + info.currentVersion + '）';
-      } else if (rollback) {
-        el.hubUpdateTitle.textContent = '当前版本 v' + info.currentVersion + ' 已撤回，请回退至稳定版 v' + info.latestVersion;
-      } else {
-        el.hubUpdateTitle.textContent = '已是最新版本 v' + info.currentVersion;
-      }
-    }
-    if (el.hubUpdateMeta) {
-      var metaParts = [];
-      if (info.releaseDate) metaParts.push(info.releaseDate);
-      if (info.signatureVerified) metaParts.push('Ed25519 验签通过');
-      if (info.serverRegion) metaParts.push(info.serverRegion);
-      if (info.tuning && info.tuning.version > 0) metaParts.push('热配置 v' + info.tuning.version);
-      if (info.hotUi && info.hotUi.activeVersion) metaParts.push('热更 UI ' + info.hotUi.activeVersion);
-      el.hubUpdateMeta.textContent = metaParts.join(' · ');
-    }
-    if (el.hubUpdateNotice) {
-      if (info.notice) {
-        el.hubUpdateNotice.hidden = false;
-        el.hubUpdateNotice.textContent = '作者公告：' + info.notice;
-      } else {
-        el.hubUpdateNotice.hidden = true;
-        el.hubUpdateNotice.textContent = '';
-      }
-    }
-    if (el.hubUpdateChangelog) {
-      el.hubUpdateChangelog.textContent = info.changelog || '（暂无更新说明）';
-    }
-    var rec = actionable && info.recommendedAsset && info.recommendedAsset.filename ? info.recommendedAsset : null;
-    var isAppImage = info.installType === 'appimage' || info.recommendedAssetKey === 'linux-x64-appimage';
-    if (el.btnHubUpdateAll) {
-      el.btnHubUpdateAll.hidden = !canInstallHubUpdate(info);
-      el.btnHubUpdateAll.disabled = state.hub.downloading || !!state.hub.installing;
-      el.btnHubUpdateAll.textContent = rollback ? '下载并回退版本' : '下载并安装更新';
-    }
-    if (el.btnHubDownload) {
-      el.btnHubDownload.hidden = !rec;
-      el.btnHubDownload.disabled = state.hub.downloading || !!state.hub.installing;
-      if (rec) {
-        el.btnHubDownload.textContent = '直链下载 ' + rec.filename + (rec.size ? '（' + fmtBytes(rec.size) + '）' : '');
-      }
-    }
-    if (el.hubUpdateFallbackHint) {
-      if (!rec && actionable) {
-        el.hubUpdateFallbackHint.hidden = false;
-        el.hubUpdateFallbackHint.textContent = isAppImage
-          ? '当前运行的是 Linux AppImage 便携版（因打包了完整 WebKitGTK/GTK3 运行库约 80 MB，不走海外中转直链）。请点击下方按钮前往 GitHub Releases 下载对应 .AppImage 覆盖即可；如使用 Ubuntu/Debian 或 Fedora/RHEL，也可改用约 5 MB 的 .deb / .rpm 安装包以获得应用内更新。'
-          : '当前系统架构对应的安装包未托管在海外中转服务器，请点击下方按钮前往 GitHub Releases 页面下载完整安装包。';
-      } else {
-        el.hubUpdateFallbackHint.hidden = true;
-        el.hubUpdateFallbackHint.textContent = '';
-      }
-    }
-    if (el.btnHubGithub) {
-      var showGithub = actionable || (!rec && isAppImage);
-      el.btnHubGithub.hidden = !showGithub;
-      if (showGithub) {
-        var primaryGithub = !rec;
-        el.btnHubGithub.classList.toggle('btn-primary', primaryGithub);
-        el.btnHubGithub.classList.toggle('btn-ghost', !primaryGithub);
-        if (primaryGithub) {
-          el.btnHubGithub.textContent = isAppImage
-            ? '前往 GitHub Releases 下载 AppImage'
-            : '前往 GitHub Releases 下载';
-        } else {
-          el.btnHubGithub.textContent = 'GitHub Releases 备用下载';
-        }
-      }
-    }
-    if (el.btnHubOpenPkg) {
-      el.btnHubOpenPkg.hidden = !state.hub.downloadedPath;
-      if (state.hub.downloadedPath) {
-        el.btnHubOpenPkg.textContent = canInstallHubUpdate(info) ? '一键安装并升级' : '打开安装包';
-      }
-    }
-    if (el.btnHubReveal) {
-      el.btnHubReveal.hidden = !state.hub.downloadedPath;
-    }
-  }
-
-  function canInstallHubUpdate(info) {
-    if (!info || (!info.hasUpdate && !isHubRollback(info)) || !info.recommendedAsset || !API.has('hub', 'installUpdate')) return false;
-    var key = info.recommendedAssetKey;
-    var filename = info.recommendedAsset.filename || '';
-    return /^macos-/.test(key) && /[.]zip$/i.test(filename) ||
-      key === 'windows-x64-setup' && /[.]exe$/i.test(filename) ||
-      key === 'windows-x64-portable' && /[.]zip$/i.test(filename) ||
-      key === 'linux-x64-appimage' && /[.]appimage$/i.test(filename) ||
-      /^linux-.*-deb$/.test(key) && /[.]deb$/i.test(filename) ||
-      /^linux-.*-rpm(?:-github)?$/.test(key) && /[.]rpm$/i.test(filename);
-  }
-
-  function collectActiveTransfersForFeedback() {
-    return (state.transfers || []).filter(function (t) {
-      return t && (t.status === 'running' || t.status === 'pending');
-    }).slice(0, 6).map(function (t) {
-      return {
-        kind: t.kind,
-        sizeBytes: Number(t.size) || 0,
-        transferredBytes: Number(t.transferred) || 0,
-        speedBps: Number(t.speed) || 0
-      };
-    });
-  }
-
-  async function openHubLogPreviewModal() {
-    if (!API.has('hub', 'logPreview')) return toast('info', '此环境暂不支持运行诊断');
-    var res;
-    try {
-      res = await API.hub.logPreview({
-        includeFeedbackContext: true,
-        activeTransfers: collectActiveTransfersForFeedback()
-      });
-    } catch (err) { return reportError(err, '读取本机诊断失败'); }
-    var logs = res && Array.isArray(res.logs) ? res.logs : [];
-    var calls = res && Array.isArray(res.calls) ? res.calls : [];
-    var labels = {
-      'fs.list': '浏览文件', 'fs.info': '文件详情', 'fs.search': '搜索文件', 'fs.category': '分类浏览',
-      'fs.library': '文件工具', 'fs.dirDetail': '目录统计', 'fs.storageDetail': '空间用量',
-      'preview.open': '打开预览', 'preview.close': '关闭预览', 'preview.read': '读取预览',
-      'transfer.download': '新建下载', 'transfer.upload': '新建上传', 'transfer.sync': '同步进度',
-      'auth.verify': '验证登录', 'auth.status': '登录状态', 'auth.quota': '剩余空间',
-      'auth.qrStart': '生成二维码', 'auth.qrPoll': '等待扫码', 'auth.getUserInfo': '账号信息',
-      'settings.get': '读取设置', 'settings.set': '保存设置', 'recycle.list': '浏览回收站'
-    };
-    calls.sort(function (a, b) { return b.errorCount - a.errorCount || b.slowCount - a.slowCount || b.count - a.count; });
-    await new Promise(function (resolve) {
-      openOverlay(function (ui) {
-        ui.setResolve(resolve);
-        ui.panel.classList.add('diagnostic-panel');
-        var head = h('div', 'dlg-head');
-        head.append(icon('shield', 'dlg-ic'), h('h3', 'dlg-title', '运行诊断'));
-        var body = h('div', 'dlg-body');
-        body.appendChild(h('p', 'dlg-msg', '本次启动以来的操作统计。耗时包括等待网络的时间，取消单独统计。'));
-        var metrics = h('div', 'diag-metrics');
-        [['count','调用'],['successCount','成功'],['errorCount','失败'],['cancelCount','取消'],['slowCount','慢调用']].forEach(function (pair) {
-          var cell = h('div', null, pair[1]);
-          cell.appendChild(h('strong', null, String(calls.reduce(function (sum, row) { return sum + (Number(row[pair[0]]) || 0); }, 0))));
-          metrics.appendChild(cell);
-        });
-        var filter = h('label', 'diag-filter');
-        var failures = h('input');
-        failures.type = 'checkbox';
-        filter.append(failures, h('span', null, '只看失败或慢调用'));
-        var wrap = h('div', 'diag-wrap');
-        var table = h('table');
-        var header = h('tr');
-        ['操作','调用','失败','慢调用','平均','最长'].forEach(function (txt) { header.appendChild(h('th', null, txt)); });
-        var thead = h('thead');
-        thead.appendChild(header);
-        var rows = h('tbody');
-        table.append(thead, rows);
-        var empty = h('p', 'muted');
-        function draw() {
-          rows.replaceChildren();
-          var selected = calls.filter(function (r) { return !failures.checked || r.errorCount || r.slowCount; });
-          selected.forEach(function (r) {
-            var tr = h('tr');
-            tr.title = r.method;
-            [(labels[r.method] || r.method) + (r.background ? ' · 后台' : ''), r.count, r.errorCount, r.slowCount, r.meanMs + ' ms', r.maxMs + ' ms'].forEach(function (v) {
-              tr.appendChild(h('td', null, String(v)));
-            });
-            rows.appendChild(tr);
-          });
-          empty.hidden = !!selected.length;
-          table.hidden = !selected.length;
-          empty.textContent = failures.checked ? '暂无失败或慢调用' : '尚无操作统计';
-        }
-        failures.addEventListener('change', draw);
-        draw();
-        wrap.append(table, empty);
-        var detail = h('details', 'diag-events');
-        detail.append(h('summary', null, '脱敏日志与反馈上下文（' + logs.length + ' 条）'),
-          h('pre', 'log-preview-pre', logs.length ? JSON.stringify(logs, null, 2) : '暂无运行日志记录'));
-        body.append(metrics, filter, wrap, detail);
-        var foot = h('div', 'dlg-foot');
-        var ok = h('button', 'btn btn-primary', '关闭');
-        ok.type = 'button';
-        ok.addEventListener('click', function () { ui.close(); });
-        foot.appendChild(ok);
-        ui.panel.append(head, body, foot);
-      });
-    });
-  }
-
-  var TUTORIAL_STEPS = [
-    {
-      icon: 'folder',
-      title: '欢迎使用夸克网盘极简版',
-      showVersion: true,
-      sub: '基于 Tauri 2 + Rust 原生打造，轻巧流畅、零广告干扰，30 秒即可轻松上手。',
-      points: [
-        { icon: 'arrow-up', title: '深层目录高效导航', desc: '支持后退 / 前进 / 上一级按钮、深层面包屑「···」下拉一键跳级，以及鼠标滚轮与 Alt+↑ / Backspace 快捷键。' },
-        { icon: 'info', title: '文件夹真实大小自动统计', desc: '进入任意目录即自动在主列表回填文件夹真实大小，无需逐个点开；支持多选合计与列表 / 网格双视图切换。' },
-        { icon: 'search', title: '快筛、搜索与键盘流', desc: '按文件夹 / 图片 / 视频 / 文档 / 音频 / 压缩包一键筛选；Ctrl/⌘+F 快速搜索，F2 重命名，支持拖拽直接上传。' }
-      ]
-    },
-    {
-      icon: 'transfer',
-      title: '自研高速并发传输与整目录下载',
-      sub: 'Rust 事件驱动并发引擎，空闲零轮询，大文件断点续传与校验一步到位。',
-      points: [
-        { icon: 'download', title: '支持整个文件夹递归批量下载', desc: '可直接下载单个或多个文件夹（及混合选中），自动保留嵌套子目录结构；也支持每次询问或按项指定下载位置。' },
-        { icon: 'upload', title: '不设死的并发调节', desc: '可在设置中自由调整上传/下载并发数与分片连接数，超出推荐阈值时自动提醒，兼顾极速与稳定。' },
-        { icon: 'refresh', title: '实时传输胶囊与自动刷新', desc: '活跃传输时子工具栏常驻速度与进度胶囊；上传/删除文件夹后即时响应并自动同步目录与剩余空间。' }
-      ]
-    },
-    {
-      icon: 'file-archive',
-      title: '五大极简实用云工具',
-      sub: '把高频刚需云工具收纳得恰到好处，保持极简清爽不臃肿。',
-      points: [
-        { icon: 'file-archive', title: '压缩包云解压与在线浏览', desc: '在 zip / rar / 7z 等压缩包上点击云解压，支持包内目录钻取、密码解锁、勾选部分解压、同名覆盖与实时进度。' },
-        { icon: 'history', title: '增强文件详情与历史版本', desc: '打开右侧详情抽屉查看云端路径、媒体时长/帧率、来源与一键复制 MD5/SHA-1，并支持展开恢复历史版本。' },
-        { icon: 'trash', title: '空间占用明细与轻量回收站', desc: '点击左下角「剩余可用空间」卡片查看分类占用占比；左侧「回收站」支持还原、彻底删除或一键清空释放空间。' }
-      ]
-    },
-    {
-      icon: 'shield',
-      title: '隐私安全承诺与可选在线更新',
-      sub: '你的网盘数据与登录凭据始终由你自己掌控。',
-      points: [
-        { icon: 'lock', title: '凭据本地加密 · 零外泄', desc: '扫码登录在独立原生窗口完成，Cookie 经 AES-256-GCM 加密存放在本机资料目录，所有网盘请求直连夸克官方接口。' },
-        { icon: 'cloud', title: '自动更新检测与双向意见反馈', desc: '可选开启作者服务器连接：启动及运行期间自动静默检测新版本与作者回复提醒，支持直链验签下载和反馈历史追问；关闭则严格零外传。' },
-        { icon: 'settings', title: '随时可重看本教程', desc: '之后可随时前往「设置 → 版本与运行环境 → 查看使用教程」再次打开，祝你使用愉快！' }
-      ]
-    }
-  ];
-
-  function showOnboardingTutorial(opts) {
-    var o = opts || {};
-    return new Promise(function (resolve) {
-      var settled = false;
-      var step = 0;
-      var markDone = function (result) {
-        if (settled) return;
-        settled = true;
-        if (!state.settings.tutorialSeen && API.injected && API.has('settings', 'set')) {
-          state.settings.tutorialSeen = true;
-          API.settings.set({ tutorialSeen: true }).catch(function () { /* 静默 */ });
-        } else {
-          state.settings.tutorialSeen = true;
-        }
-        resolve(result);
-      };
-      openOverlay(function (ui) {
-        ui.setResolve(function (val) { markDone(val || 'skipped'); });
-        ui.panel.classList.add('dlg-tutorial');
-
-        var head = h('div', 'tut-head');
-        var badge = h('span', 'tut-badge');
-        badge.appendChild(icon('cloud'));
-        badge.appendChild(h('span', null, '新手使用教程'));
-        var counter = h('span', 'tut-step-counter', '1 / ' + TUTORIAL_STEPS.length);
-        head.appendChild(badge);
-        head.appendChild(counter);
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'tut-body');
-        var hero = h('div', 'tut-hero');
-        var heroIc = h('div', 'tut-hero-ic');
-        var heroText = h('div', 'tut-hero-text');
-        var titleEl = h('h3', 'tut-title', '');
-        var subEl = h('p', 'tut-sub', '');
-        heroText.appendChild(titleEl);
-        heroText.appendChild(subEl);
-        hero.appendChild(heroIc);
-        hero.appendChild(heroText);
-        body.appendChild(hero);
-
-        var pointsBox = h('div', 'tut-points');
-        body.appendChild(pointsBox);
-
-        var dotsBox = h('div', 'tut-dots');
-        TUTORIAL_STEPS.forEach(function (_, idx) {
-          var dot = h('button', 'tut-dot');
-          dot.type = 'button';
-          dot.setAttribute('aria-label', '第 ' + (idx + 1) + ' 步');
-          dot.addEventListener('click', function () {
-            step = idx;
-            paint();
-          });
-          dotsBox.appendChild(dot);
-        });
-        body.appendChild(dotsBox);
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'tut-foot');
-        var skipBtn = h('button', 'btn btn-ghost', '全部跳过');
-        skipBtn.type = 'button';
-        skipBtn.id = 'tut-btn-skip';
-        skipBtn.addEventListener('click', function () { ui.close('skipped'); });
-        foot.appendChild(skipBtn);
-
-        var right = h('div', 'tut-foot-right');
-        var prevBtn = h('button', 'btn', '上一步');
-        prevBtn.type = 'button';
-        prevBtn.id = 'tut-btn-prev';
-        prevBtn.addEventListener('click', function () {
-          if (step > 0) { step -= 1; paint(); }
-        });
-        var nextBtn = h('button', 'btn btn-primary', '下一步');
-        nextBtn.type = 'button';
-        nextBtn.id = 'tut-btn-next';
-        nextBtn.dataset.autofocus = '1';
-        nextBtn.addEventListener('click', function () {
-          if (step < TUTORIAL_STEPS.length - 1) {
-            step += 1;
-            paint();
-          } else {
-            ui.close('completed');
-          }
-        });
-        var folderBtn = h('button', 'btn', '选择下载目录');
-        folderBtn.type = 'button';
-        folderBtn.hidden = true;
-        folderBtn.addEventListener('click', pickDownloadDir);
-        right.appendChild(prevBtn);
-        right.appendChild(folderBtn);
-        right.appendChild(nextBtn);
-        foot.appendChild(right);
-        ui.panel.appendChild(foot);
-
-        function paint() {
-          var s = TUTORIAL_STEPS[step];
-          counter.textContent = (step + 1) + ' / ' + TUTORIAL_STEPS.length;
-          heroIc.textContent = '';
-          heroIc.appendChild(icon(s.icon));
-          var ver = (state.appInfo && state.appInfo.version) ? (' v' + state.appInfo.version) : '';
-          titleEl.textContent = s.showVersion ? (s.title + ver) : s.title;
-          subEl.textContent = s.sub;
-          pointsBox.textContent = '';
-          s.points.forEach(function (pt) {
-            var card = h('div', 'tut-point');
-            card.appendChild(icon(pt.icon));
-            var t = h('div', 'tut-point-text');
-            t.appendChild(h('div', 'tut-point-title', pt.title));
-            t.appendChild(h('div', 'tut-point-desc', pt.desc));
-            card.appendChild(t);
-            pointsBox.appendChild(card);
-          });
-          Array.prototype.forEach.call(dotsBox.children, function (d, i) {
-            d.classList.toggle('active', i === step);
-          });
-          prevBtn.hidden = step === 0;
-          var isLast = step === TUTORIAL_STEPS.length - 1;
-          folderBtn.hidden = !isLast || !state.appInfo || state.appInfo.platform !== 'macos';
-          nextBtn.textContent = isLast ? (o.manual ? '知道了' : '开始使用') : '下一步';
-          skipBtn.hidden = isLast;
-        }
-        paint();
-      });
-    });
-  }
-
-  var updateSettingsVisit = 0;
-  async function openUpdateSettings() {
-    var visit = ++updateSettingsVisit;
-    setView('settings');
-    var waitingForCheck = !!(currentHubCheck() || (!state.hub.latest && state.settings.serverOptIn));
-    function reveal(useResult) {
-      if (state.view !== 'settings' || visit !== updateSettingsVisit) return;
-      var choices = useResult
-        ? [el.btnHubDownload, el.btnHubGithub, el.hubUpdatePanel, el.hubUpdateSummary, el.btnHubCheck]
-        : [el.hubUpdateSummary, el.btnHubCheck];
-      var target = choices.find(function (element) {
-          return element && !element.hidden && typeof element.scrollIntoView === 'function'
-            && (!element.closest || !element.closest('[hidden]'));
-        });
-      if (!target) return;
-      target.scrollIntoView({ block: 'center' });
-      if (target.tagName === 'BUTTON' && !target.disabled) target.focus({ preventScroll: true });
-    }
-    requestAnimationFrame(function () { reveal(!waitingForCheck); });
-    recordDiag('info', 'hub', 'UPDATE_FLOW', '', { meta: { phase: 'settings_open' } });
-    if (waitingForCheck) {
-      var result = await checkHubUpdate({ silent: true });
-      requestAnimationFrame(function () { reveal(!!result); });
-    }
-  }
-
-  async function openCurrentRelease() {
-    var release = state.hub.latest;
-    try {
-      if (release && release.hasUpdate && release.channel === 'beta' && API.has('hub', 'openExternalUrl')
-          && /^\d+\.\d+\.\d+-beta\.\d+$/.test(release.latestVersion)) {
-        await API.hub.openExternalUrl({ url: 'https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v' + release.latestVersion });
-      } else if (API.has('hub', 'openReleasePage')) {
-        await API.hub.openReleasePage();
-      } else {
-        toast('info', '请访问 GitHub Releases 下载最新安装包');
-      }
-    } catch (err) {
-      reportError(err, '打开 GitHub 发布页失败');
-    }
-  }
-
-  function openAnnouncementLink(url, action) {
-    var releases = /^https:\/\/github\.com\/xiaodianshiuwu\/quark-drive-lite\/releases(?:[/?#]|$)/i;
-    if (action === 'update' || !url || releases.test(url) || !API.has('hub', 'openExternalUrl')) {
-      recordDiag('info', 'hub', 'UPDATE_FLOW', '', { meta: { phase: 'notice_click' } });
-      return openUpdateSettings();
-    }
-    return API.hub.openExternalUrl({ url: url }).catch(openUpdateSettings);
-  }
-
-  function showServerOptInModal() {
-    return new Promise(function (resolve) {
-      var settled = false;
-      var commit = function (choice) {
-        if (settled) return;
-        settled = true;
-        setHubOptIn(choice).then(function () { resolve(choice); });
-      };
-      openOverlay(function (ui) {
-        ui.setResolve(function (val) {
-          commit(val === true);
-        });
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon('shield', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', '连接作者服务器（可选）'));
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'dlg-body');
-        body.appendChild(h('p', 'dlg-msg', '是否开启可选的「连接作者服务器」功能？本功能完全自愿，可随时在设置中开启或关闭。'));
-
-        var ul = h('ul', 'optin-list');
-        ul.appendChild(h('li', null, '不开启承诺：选择「暂不开启」后，客户端底层严格拦截，绝对不会向作者服务器发送任何请求或数据。'));
-        ul.appendChild(h('li', null, '开启后作用：① 接收作者最新更新日志、公告通知并直链下载经签名与 SHA-256 校验的安装包；② 在侧边栏「反馈」直接向作者反馈问题（可自选是否附带脱敏日志）。'));
-        ul.appendChild(h('li', null, '连接还会自动上报脱敏的运行、错误和传输性能统计，用于定位问题。关闭连接可停止上报并丢弃待发送的样本。'));
-        body.appendChild(ul);
-
-        var note = h('div', 'optin-callout');
-        note.appendChild(h('strong', null, '海外服务器提示：'));
-        note.appendChild(document.createTextNode('该服务器位于海外节点（日本东京），国内直连可能出现连接失败或卡顿；如果您有梯子/代理开启后一般即可顺畅连接，没有也没关系，完全不影响网盘本地核心使用。'));
-        body.appendChild(note);
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'dlg-foot');
-        var declineBtn = h('button', 'btn', '暂不开启（零外传）');
-        declineBtn.type = 'button';
-        declineBtn.id = 'optin-btn-decline';
-        declineBtn.addEventListener('click', function () { ui.close(false); });
-        var acceptBtn = h('button', 'btn btn-primary', '开启连接并允许统计上报');
-        acceptBtn.type = 'button';
-        acceptBtn.id = 'optin-btn-accept';
-        acceptBtn.addEventListener('click', function () { ui.close(true); });
-        foot.appendChild(declineBtn);
-        foot.appendChild(acceptBtn);
-        ui.panel.appendChild(foot);
-      });
-    });
-  }
-
-  async function initHubOnBoot() {
-    if (!hubBridgeReady()) {
-      renderHubSettings();
-      renderFeedbackView();
-      return;
-    }
-    try {
-      var cfg = await API.hub.config();
-      if (cfg && typeof cfg === 'object') {
-        state.hub.config = cfg;
-        state.settings.serverOptIn = cfg.optIn === true;
-        state.settings.telemetryOptIn = cfg.telemetryOptIn === true;
-        state.settings.serverPrompted = cfg.prompted === true;
-        if (cfg.telemetryRequired && !state.settings.updateChannel) state.settings.updateChannel = 'beta';
-      }
-    } catch (_) { /* 静默 */ }
-    renderHubSettings();
-    renderFeedbackView();
-
-    if (!hubAvailable()) {
-      renderHubSettings();
-      renderFeedbackView();
-      return;
-    }
-    if (!API.isMock && !state.settings.serverPrompted) {
-      await showServerOptInModal();
-      return;
-    }
-    if (state.hub.config && state.hub.config.telemetryRequired) {
-      try {
-        if (!localStorage.getItem('qk-beta-telemetry-notice')) {
-          toast('info', '当前是官方 Beta，已启用必需的脱敏运行与传输统计。正式版可自行选择是否上报。', 11000);
-          localStorage.setItem('qk-beta-telemetry-notice', 'shown');
-        }
-      } catch (_) { /* 设置页仍会显示说明 */ }
-    }
-    if (state.settings.serverOptIn) {
-      startHubPollLoop();
-      checkHubUpdate({ silent: true });
-      loadMyFeedback({ silent: true, background: true });
-      hubStartupTimer = setTimeout(function () {
-        hubStartupTimer = null;
-        if (state.settings.telemetryOptIn && !state.hub.telemetrySent) sendHubTelemetry('startup');
-      }, 4500);
-    }
-  }
-
-    function fmtInt(n) {
-    var v = Number(n);
-    if (!isFinite(v)) return '0';
-    return v.toLocaleString('zh-CN');
-  }
-
-  function fmtBytes(n) {
-    var v = Number(n);
-    if (!isFinite(v) || v <= 0) return '0 B';
-    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    var i = 0;
-    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
-    // 去掉无意义的 ".0"（2.0 KB → 2 KB），保留非整形的 1 位小数
-    var s = i === 0 ? String(v) : (Number.isInteger(v) ? String(v) : v.toFixed(1));
-    return s + ' ' + units[i];
-  }
+  var _hubMod = window.QDLCoreModules.hub({
+    $: $, API: API, HUB_POLL_MS: HUB_POLL_MS,
+    state: state, el: el,
+    hubUpdatePoll: hubUpdatePoll, hubFeedbackPoll: hubFeedbackPoll,
+    optionalViews: optionalViews,
+    h: h, icon: icon, fmtBytes: fmtBytes, fmtTime: fmtTime,
+    trimMapLimit: trimMapLimit,
+    toast: toast, recordDiag: recordDiag, reportError: reportError,
+    banner: banner, clearBanner: clearBanner, hasActiveOverlay: hasActiveOverlay,
+    openOverlay: openOverlay, applyRuntimeTuning: applyRuntimeTuning,
+    startHubPollLoop: startHubPollLoop, finishHubPollAttempt: finishHubPollAttempt,
+    stopHubPollLoop: stopHubPollLoop, getOptional: getOptional,
+    disposeOptional: disposeOptional, pickDownloadDir: pickDownloadDir,
+    setView: function () { return setView.apply(null, arguments); }
+  });
+  var hubBridgeReady = _hubMod.hubBridgeReady, renderHubSettings = _hubMod.renderHubSettings,
+    renderFeedbackView = _hubMod.renderFeedbackView, authorView = _hubMod.authorView,
+    checkHubUpdate = _hubMod.checkHubUpdate, loadMyFeedback = _hubMod.loadMyFeedback,
+    downloadHubUpdate = _hubMod.downloadHubUpdate, installHubUpdate = _hubMod.installHubUpdate,
+    flushPendingTelemetry = _hubMod.flushPendingTelemetry, submitFeedbackForm = _hubMod.submitFeedbackForm,
+    currentHubCheck = _hubMod.currentHubCheck, resetAuthorUi = _hubMod.resetAuthorUi,
+    setHubOptIn = _hubMod.setHubOptIn, renderHubUpdateResult = _hubMod.renderHubUpdateResult,
+    canInstallHubUpdate = _hubMod.canInstallHubUpdate, openHubLogPreviewModal = _hubMod.openHubLogPreviewModal,
+    showOnboardingTutorial = _hubMod.showOnboardingTutorial, openCurrentRelease = _hubMod.openCurrentRelease,
+    showServerOptInModal = _hubMod.showServerOptInModal, initHubOnBoot = _hubMod.initHubOnBoot;
 
   function setView(view) {
     if (state.view === 'recycle' && view !== 'recycle') clearExpiry();
-    if (state.view === 'files' && view !== 'files') dirPrefetchQueue.length = 0;
+    if (state.view === 'files' && view !== 'files') _inspectorMod.clearDirPrefetchQueue();
     if (view === 'feedback' && !state.settings.serverOptIn) view = 'files';
     if (view === 'chat' && !state.settings.aiBetaEnabled) {
       toast('info', '请先在「功能管理」开启 AI 实验室');
@@ -7875,8 +4111,7 @@
       }
     }
     if (view === 'recycle') {
-      var hadPendingRecycle = pendingRecycleRefresh;
-      pendingRecycleRefresh = false;
+      var hadPendingRecycle = _recycleMod.takePendingRecycleRefresh();
       loadRecycle({ reset: true });
       if (hadPendingRecycle) {
         scheduleRecycleFollowUp(1500, state.account);
@@ -8035,6 +4270,7 @@
   }
 
   function bindEvents() {
+    bindLayout();
     // 导航
     el.nav.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('.nav-item') : null;
@@ -8375,6 +4611,39 @@
       if (!multi && isArchiveItem(item) && API.has('archive', 'preview')) {
         entries.push({ label: '云解压 / 浏览内容…', icon: 'file-archive', run: function () { openArchiveModal(item); } });
       }
+      if (!multi && state.settings.docConvert && !item.dir && /\.(pdf|docx?|xlsx?|pptx?)$/i.test(item.name || '')) {
+        entries.push({ label: '云端格式转换…', icon: 'file-doc', run: function () { openTools({ tab: 'docConvert', item: item }); } });
+      }
+      if (state.settings.myShares && sel.length) {
+        entries.push({ label: multi ? ('为这 ' + sel.length + ' 项创建分享…') : '创建分享链接…', icon: 'link', run: function () { openTools({ tab: 'myShares', createItems: sel }); } });
+      }
+      if (state.settings.favoriteFolders && sel.length) {
+        entries.push({
+          label: '加入云端星标',
+          icon: 'check',
+          run: function () {
+            API.fs.library({ action: 'star', fids: sel.map(function (x) { return String(x.fid); }) })
+              .then(function () { toast('ok', '已加入云端星标'); })
+              .catch(function (err) { reportError(err, '星标失败'); });
+          }
+        });
+      }
+      if (state.settings.privacySpace && sel.length && API.has('secret', 'move')) {
+        entries.push({
+          label: '移入隐私空间',
+          icon: 'lock',
+          run: async function () {
+            if (!await confirmDialog({ title: '移入隐私空间', message: '将选中的 ' + sel.length + ' 个项目移入隐私空间？移入后可在「工具 → 隐私空间」解锁查看。', confirmText: '移入' })) return;
+            try {
+              var res = await API.secret.move({ fids: sel.map(function (x) { return String(x.fid); }), direction: 'in' });
+              invalidateDirCache(state.fid);
+              clearSelection();
+              toast('ok', res && res.done ? '已移入隐私空间' : '已提交移入隐私空间任务');
+              reloadCurrent();
+            } catch (err) { reportError(err, '移入隐私空间失败'); }
+          }
+        });
+      }
       if (sel.length) {
         var dlLabel = multi
           ? ('下载选中的 ' + sel.length + (hasDirInSel ? ' 项（含文件夹）' : ' 个文件'))
@@ -8502,23 +4771,19 @@
     el.tlist.addEventListener('change', function (e) {
       if (!e.target.matches('.tselect')) return;
       var id = e.target.closest('.trow').dataset.id;
-      if (e.target.checked) transferSelected.add(id);
-      else transferSelected.delete(id);
+      _transfersMod.setRowSelected(id, e.target.checked);
       syncTransferSelection(state.transfers.filter(matchTransferFilter));
     });
     if (el.transferSelectAll) el.transferSelectAll.addEventListener('change', function () {
       var select = el.transferSelectAll.checked;
-      state.transfers.filter(matchTransferFilter).filter(canRemoveTransfer).forEach(function (task) {
-        if (select) transferSelected.add(task.id);
-        else transferSelected.delete(task.id);
-      });
+      _transfersMod.setManySelected(state.transfers.filter(matchTransferFilter).filter(canRemoveTransfer), select);
       renderTransfers(true);
     });
     if (el.btnTransferRemove) el.btnTransferRemove.addEventListener('click', removeSelectedTransfers);
     [el.btnTransferPrev, el.btnTransferNext].forEach(function (button, index) {
       if (!button) return;
       button.addEventListener('click', function () {
-        transferPage += index ? 1 : -1;
+        _transfersMod.bumpPage(index ? 1 : -1);
         el.tlist.scrollTop = 0;
         renderTransfers(true);
       });
@@ -8536,6 +4801,13 @@
         var b = e.target.closest ? e.target.closest('.seg') : null;
         if (!b || !b.dataset.askDl) return;
         saveSettings({ askDownloadDir: b.dataset.askDl === 'on' });
+      });
+    }
+    if (el.setAllowHttp) {
+      el.setAllowHttp.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('.seg') : null;
+        if (!b || !b.dataset.allowHttp) return;
+        saveSettings({ allowHttpTransfer: b.dataset.allowHttp === 'on' });
       });
     }
     el.upConc.addEventListener('input', updatePerfWarning);
@@ -8636,7 +4908,7 @@
     if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', function () { downloadHubUpdate(false); });
     if (el.btnHubUpdateAll) el.btnHubUpdateAll.addEventListener('click', function () { downloadHubUpdate(true); });
     if (el.btnHubOpenPkg) el.btnHubOpenPkg.addEventListener('click', function () {
-      installHubUpdate(canInstallHubUpdate(state.hub.latest));
+      installHubUpdate(canInstallHubUpdate(state.hub.latest), !!state.hub.downloadedManaged);
     });
     if (el.btnHubReveal) {
       el.btnHubReveal.addEventListener('click', function () {
@@ -8703,7 +4975,7 @@
     });
     window.addEventListener('online', function () {
       refreshGates = Object.create(null);
-      detailServiceFailures = 0;
+      _inspectorMod.resetDetailFailures();
       // Only transient failures become eligible again. Keep valid sizes and
       // permanent per-folder errors cached. Let the visible rows drive requests.
       dirDetailCache.forEach(function (entry) {
@@ -8720,7 +4992,7 @@
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
         stopAutoRefreshLoop(true);
-        dirPrefetchQueue.length = 0;
+        _inspectorMod.clearDirPrefetchQueue();
         flushPendingTelemetry(60 * 1000);
         return;
       }
@@ -8766,24 +5038,35 @@
       });
     });
 
-    // 轻量主线程卡顿监控：前台页面事件循环阻塞 >= 2.5s 时记录诊断日志用于性能排查（切后台休眠唤醒不误报）
+    // 轻量主线程卡顿监控：仅在前台且窗口获焦时记录 >= 2.5s 的真实主线程阻塞（过滤后台/失焦定时节流与系统休眠唤醒）
     (function startStallMonitor() {
-      var lastTick = Date.now();
-      var wasHidden = !!document.hidden;
+      var hasFocusFn = typeof document.hasFocus === 'function';
+      var lastWall = Date.now();
+      var lastMono = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : lastWall;
+      var wasInactive = !!document.hidden || (hasFocusFn && !document.hasFocus());
       function resetStallBaseline() {
-        lastTick = Date.now();
-        wasHidden = !!document.hidden;
+        lastWall = Date.now();
+        lastMono = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : lastWall;
+        wasInactive = !!document.hidden || (hasFocusFn && !document.hasFocus());
       }
       document.addEventListener('visibilitychange', resetStallBaseline);
       window.addEventListener('focus', resetStallBaseline);
+      window.addEventListener('blur', resetStallBaseline);
       var timer = setInterval(function () {
-        var now = Date.now();
-        var drift = now - lastTick - 2000;
-        lastTick = now;
-        if (document.hidden || wasHidden) {
-          wasHidden = !!document.hidden;
+        var nowWall = Date.now();
+        var nowMono = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : nowWall;
+        var wallDelta = nowWall - lastWall;
+        var monoDelta = nowMono - lastMono;
+        lastWall = nowWall;
+        lastMono = nowMono;
+        var inactive = !!document.hidden || (hasFocusFn && !document.hasFocus());
+        if (inactive || wasInactive) {
+          wasInactive = inactive;
           return;
         }
+        // OS sleep / clock jump causes wall clock to diverge from monotonic clock.
+        if (Math.abs(wallDelta - monoDelta) > 1500) return;
+        var drift = Math.round(monoDelta - 2000);
         if (drift >= 2500 && drift < 120000) {
           recordDiag('warn', 'ui_perf', 'MAIN_THREAD_STALL', 'renderer main thread stalled ' + drift + 'ms', {
             durationMs: drift,
@@ -8795,6 +5078,7 @@
         clearInterval(timer);
         document.removeEventListener('visibilitychange', resetStallBaseline);
         window.removeEventListener('focus', resetStallBaseline);
+        window.removeEventListener('blur', resetStallBaseline);
       });
     })();
 
@@ -8805,7 +5089,29 @@
       var nonTypingInput = inputType === 'checkbox' || inputType === 'radio' || inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'range' || inputType === 'color' || inputType === 'file';
       var typing = (tag === 'INPUT' && !nonTypingInput) || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
       if (hasActiveOverlay()) return;
-      if (e.key !== 'Escape' && ((!el.ctx.hidden) || (el.crumbMenu && !el.crumbMenu.hidden))) {
+      var activeMenu = (!el.ctx.hidden) ? el.ctx : ((el.crumbMenu && !el.crumbMenu.hidden) ? el.crumbMenu : null);
+      if (activeMenu) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeCtx();
+          closeCrumbMenu();
+          return;
+        }
+        var menuItems = Array.prototype.slice.call(activeMenu.querySelectorAll('.ctx-item:not([disabled])'));
+        if (menuItems.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End' || e.key === 'Tab')) {
+          e.preventDefault();
+          var curIdx = menuItems.indexOf(document.activeElement);
+          var nextIdx = 0;
+          if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = menuItems.length - 1;
+          else if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % menuItems.length;
+          else nextIdx = curIdx <= 0 ? menuItems.length - 1 : curIdx - 1;
+          menuItems[nextIdx].focus();
+          return;
+        }
+        if ((e.key === 'Enter' || e.key === ' ') && activeMenu.contains(document.activeElement)) {
+          return;
+        }
         closeCtx();
         closeCrumbMenu();
       }
@@ -8820,8 +5126,8 @@
           state.recycle.selected.clear();
           renderRecycle();
           return;
-        } else if (state.view === 'transfers' && transferSelected.size) {
-          transferSelected.clear();
+        } else if (state.view === 'transfers' && _transfersMod.hasSelection()) {
+          _transfersMod.clearSelection();
           renderTransfers(true);
           return;
         }
@@ -9136,6 +5442,7 @@
     el.upPart = $('set-up-part');
     el.downParallel = $('set-down-parallel');
     el.metadataTimeout = $('set-metadata-timeout');
+    el.setAllowHttp = $('set-allow-http');
     el.downStrategy = $('set-down-strategy');
     el.downChannel = $('set-down-channel');
     el.transferFastBanner = $('transfer-fast-banner');
@@ -9231,13 +5538,42 @@
 
     unsubs.push(API.transfer.onUpdate(function (tasks) {
       if (!Array.isArray(tasks)) return;
-      transferSeq += 1;
-      transferRevision = null;
-      receiveTransferRows(tasks, true);
+      _transfersMod.acceptExternalPush(tasks);
     }));
     if (API.has('transfer', 'onRevision')) {
+      var pendingHiddenTransferSync = false;
+      var bgSyncTimer = null;
+      var lastBgSyncAt = 0;
+      function flushRevisionSync() {
+        if (bgSyncTimer) { clearTimeout(bgSyncTimer); bgSyncTimer = null; }
+        lastBgSyncAt = Date.now();
+        pendingHiddenTransferSync = false;
+        refreshTransfers();
+      }
+      function onVisibleTransferSync() {
+        if (!document.hidden && pendingHiddenTransferSync) flushRevisionSync();
+      }
+      document.addEventListener('visibilitychange', onVisibleTransferSync);
+      unsubs.push(function () {
+        document.removeEventListener('visibilitychange', onVisibleTransferSync);
+        if (bgSyncTimer) { clearTimeout(bgSyncTimer); bgSyncTimer = null; }
+      });
       unsubs.push(API.transfer.onRevision(function (revision) {
-        if (revision !== transferRevision) refreshTransfers();
+        if (_transfersMod.isSameRevision(revision)) return;
+        if (document.hidden) {
+          pendingHiddenTransferSync = true;
+          return;
+        }
+        if (state.view === 'transfers') {
+          flushRevisionSync();
+          return;
+        }
+        var wait = 1000 - (Date.now() - lastBgSyncAt);
+        if (wait <= 0) {
+          flushRevisionSync();
+        } else if (!bgSyncTimer) {
+          bgSyncTimer = setTimeout(flushRevisionSync, wait);
+        }
       }));
     }
     if (API.has('transfer', 'onAccessReset')) {

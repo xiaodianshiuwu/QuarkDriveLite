@@ -134,24 +134,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
         run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
+      - name: Verify and stage official Hub overlay (built-in AGPL-3.0 transfer engine)
         env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-windows-x64.sha256
@@ -340,24 +327,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
         run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
+      - name: Verify and stage official Hub overlay (built-in AGPL-3.0 transfer engine)
         env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-linux-x64.sha256
@@ -466,24 +440,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
         run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
+      - name: Verify and stage official Hub overlay (built-in AGPL-3.0 transfer engine)
         env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-${{ matrix.arch }}-macos.sha256
@@ -609,23 +570,11 @@ jobs:
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends musl-tools binutils file
       - name: Verify required official release inputs
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
         run: node scripts/stage-official-engine.mjs --preflight
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
+      - name: Verify and stage official Hub overlay (built-in AGPL-3.0 transfer engine)
         env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-web-${{ matrix.arch }}.sha256
@@ -684,8 +633,72 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
+  build-android:
+    environment: official-release
+    needs: release-source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.release-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: '1.98.1'
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Verify required official release inputs
+        env:
+          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+        run: node scripts/stage-official-engine.mjs --preflight
+      - name: Verify and stage official Hub overlay (built-in AGPL-3.0 transfer engine)
+        env:
+          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
+          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
+          BUILD_RECEIPT: dist-release/build-inputs-android.sha256
+        run: node scripts/stage-official-engine.mjs
+      - name: Build Android universal APK (arm64-v8a + armeabi-v7a, API 26–35) & verify alignment
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          QDL_ANDROID_KEYSTORE_PATH: ${{ secrets.QDL_ANDROID_KEYSTORE_PATH }}
+          QDL_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.QDL_ANDROID_KEYSTORE_PASSWORD }}
+          QDL_ANDROID_KEY_ALIAS: ${{ secrets.QDL_ANDROID_KEY_ALIAS }}
+          QDL_ANDROID_KEY_PASSWORD: ${{ secrets.QDL_ANDROID_KEY_PASSWORD }}
+        run: |
+          node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a --release --test
+          mkdir -p dist-release
+          version=$(node -p "require('./package.json').version")
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          zipalign_bin=$(ls -1 "${ANDROID_HOME}/build-tools"/*/zipalign | sort -V | tail -n 1)
+          "$zipalign_bin" -c -P 16 -v 4 "$apk" >/dev/null
+          readelf_bin=$(ls -1 "${ANDROID_HOME}/ndk"/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf | sort -V | tail -n 1)
+          for so in android/app/src/main/jniLibs/*/libquark_android.so; do
+            if "$readelf_bin" --dyn-syms "$so" | grep -E 'LIBC_P|LIBC_Q|LIBC_R|LIBC_S|LIBC_T|LIBC_U'; then
+              echo "Forbidden API >= 28 symbol found in $so"
+              exit 1
+            fi
+          done
+          cp "$apk" "dist-release/QuarkDriveLite-$version-Android-universal.apk"
+      - name: Scrub overlay from runner workspace
+        if: always()
+        run: git checkout -- crates/quark-core/src/hub.rs || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-android
+          path: dist-release/
+          if-no-files-found: error
+
   audit-artifacts:
-    needs: [release-source, compatibility, build-windows, build-linux, build-macos, build-web]
+    needs: [release-source, compatibility, build-windows, build-linux, build-macos, build-web, build-android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -709,8 +722,8 @@ jobs:
         run: |
           shopt -s nullglob
           receipts=(all-artifacts/build-inputs-*.sha256)
-          if [ "${#receipts[@]}" -ne 6 ]; then
-            echo 'Expected build input checksums from all six builders.'
+          if [ "${#receipts[@]}" -ne 7 ]; then
+            echo 'Expected build input checksums from all seven builders.'
             exit 1
           fi
           cp "${receipts[0]}" BUILD_INPUTS.sha256
@@ -767,6 +780,7 @@ jobs:
             ['Linux x64 (通用智能便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '双模式加载器（`glibc ≥ 2.28`）：现代系统走原生 GPU 加速，麒麟 V10 SP1 / UOS / Ubuntu 20.04 / Debian 10–11 / Rocky 8–9 自动切换内置隔离兼容运行时'],
             ['Linux x64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容 Alpine / 麒麟 / UOS / Debian 10+ / Rocky 8+'],
             ['Linux ARM64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine'],
+            ['Android 8.0–16 (arm64 + armv7 通用版)', `QuarkDriveLite-${ver}-Android-universal.apk`, '16KB 页对齐原生 Jetpack Compose + Rust 引擎，支持新版 A1 界面、通知栏实时传输进度与国产 ROM 一键后台保活指引'],
           ];
           const expectedFiles = new Set([...rows.map((row) => row[1]), 'SHA256SUMS.txt']);
           const missing = [...expectedFiles].filter((file) => !files.includes(file) ||
@@ -812,17 +826,18 @@ jobs:
             '### 🧭 升级提示与实用指引',
             '',
             isBeta
-              ? '- **升级提示**　请先完全退出旧版本。默认使用普通下载，需要快传时请在「功能管理」中开启「快传优先」。新建个人网盘下载会在「发给自己」留下记录。'
+              ? '- **升级提示**：请先完全退出旧版本。v1.6 起全量默认启用新版 P1（桌面）/ A1（Android）现代界面，可在设置中一键无损切回经典旧版；零污染 L1 快传通道不会在「发给自己」产生消息记录。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
+            '- **Android 后台保活**：安装后在「设置 → 后台保活与通知栏实时进度」中按提示一键开启电池无限制、自启动与通知栏权限，大文件息屏不中断。',
             '- **Linux 无桌面 Web**　解压对应架构的 `-Web.tar.gz`，运行 `./quark-web`，按启动提示在浏览器打开。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',
             '',
             '<details>',
-            '<summary>🔐 完整性校验、开源授权与隐私说明（点击展开）</summary>',
+            '<summary>🔐 完整性校验、AGPL-3.0 全量开源授权与隐私说明（点击展开）</summary>',
             '',
             `- **SHA-256 校验**：全部发行包随附 \`SHA256SUMS.txt\`（可执行 \`sha256sum -c SHA256SUMS.txt\` 核对）。`,
-            `- **授权边界**：官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有高速传输引擎与可选官方在线组件，遵循 [\`docs/OFFICIAL_RELEASE_EULA.md\`](https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；源码开源范围与核心引擎申请见 [\`LICENSING.md\`](https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSING.md)。`,
+            `- **全量开源授权**：自 v1.6 起，包括高速下载/上传/零污染快传引擎与桌面/Web/Android 全端源码均以 **AGPL-3.0-only** 完整开源，详见 [\`LICENSE\`](https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSE) 与 [\`LICENSING.md\`](https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSING.md)。`,
             telemetryLine,
             '',
             '</details>',

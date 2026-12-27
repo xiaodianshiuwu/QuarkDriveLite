@@ -1591,6 +1591,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap 2.14.2",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1695,7 +1714,9 @@ checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -2986,6 +3007,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-android"
+version = "1.6.0-beta.1"
+dependencies = [
+ "fs2",
+ "getrandom 0.4.3",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jni",
+ "libc",
+ "quark-agent",
+ "quark-app",
+ "quark-core",
+ "quark-transfer",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "quark-app"
 version = "0.1.0"
 dependencies = [
@@ -2999,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "quark-core"
-version = "1.5.1"
+version = "1.6.0-beta.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3022,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "quark-drive-lite-tauri"
-version = "1.5.1"
+version = "1.6.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -3074,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "quark-web"
-version = "1.5.1"
+version = "1.6.0-beta.1"
 dependencies = [
  "fs2",
  "futures-util",
@@ -3360,6 +3404,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -4556,6 +4601,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

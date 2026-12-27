@@ -28,10 +28,16 @@ pub enum Feature {
     Documents,
     Content,
     Duplicates,
+    PrivacySpace,
+    OfflineDownload,
+    DeepRecycle,
+    SeriesView,
+    DeviceBackup,
+    DocConvert,
 }
 
 impl Feature {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 28] = [
         Self::Share,
         Self::Clipboard,
         Self::Archive,
@@ -54,6 +60,12 @@ impl Feature {
         Self::Documents,
         Self::Content,
         Self::Duplicates,
+        Self::PrivacySpace,
+        Self::OfflineDownload,
+        Self::DeepRecycle,
+        Self::SeriesView,
+        Self::DeviceBackup,
+        Self::DocConvert,
     ];
 
     pub fn key(self) -> &'static str {
@@ -80,6 +92,12 @@ impl Feature {
             Self::Content => "contentSearch",
             Self::Duplicates => "duplicateFinder",
             Self::Categories => "globalCategories",
+            Self::PrivacySpace => "privacySpace",
+            Self::OfflineDownload => "offlineDownload",
+            Self::DeepRecycle => "deepRecycle",
+            Self::SeriesView => "seriesView",
+            Self::DeviceBackup => "deviceBackup",
+            Self::DocConvert => "docConvert",
         }
     }
 

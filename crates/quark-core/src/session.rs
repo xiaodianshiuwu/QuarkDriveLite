@@ -65,6 +65,22 @@ pub(crate) fn cookie_header_for_url(doc: &Value, url: &reqwest::Url) -> String {
     }
     cookie_header_matching(doc, host, url.path())
 }
+fn cookie_domain_and_path_match(c: &Value, request_host: &str, request_path: &str) -> bool {
+    let domain = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+    // Missing-domain legacy/import records are API-host-only. Browser
+    // hostOnly records never cross to sibling CDN or login hosts.
+    let domain_matches = if domain.is_empty() {
+        request_host == "drive-pc.quark.cn"
+    } else if c["hostOnly"] == true {
+        request_host == domain
+    } else {
+        request_host == domain
+            || request_host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    domain_matches && path_matches(request_path, c["path"].as_str().unwrap_or("/"))
+}
 fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -> String {
     let now = now_ms();
     let mut cookies = doc["cookies"]
@@ -79,22 +95,8 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
             let Some(value) = c["value"].as_str() else {
                 return false;
             };
-            let domain = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
-            // Missing-domain legacy/import records are API-host-only. Browser
-            // hostOnly records never cross to sibling CDN or login hosts.
-            let domain_matches = if domain.is_empty() {
-                request_host == "drive-pc.quark.cn"
-            } else if c["hostOnly"] == true {
-                request_host == domain
-            } else {
-                request_host == domain
-                    || request_host
-                        .strip_suffix(domain)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            };
             cookie_valid(name, value)
-                && domain_matches
-                && path_matches(request_path, c["path"].as_str().unwrap_or("/"))
+                && cookie_domain_and_path_match(c, request_host, request_path)
         })
         .collect::<Vec<_>>();
     // RFC 6265 ordering: a specific-path value precedes a same-name root value.
@@ -109,22 +111,36 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
         .join("; ")
 }
 pub(crate) fn earliest_critical_cookie_expiry_ms(doc: &Value) -> Option<i64> {
-    let now = now_ms();
-    let mut earliest: Option<i64> = None;
+    use std::collections::HashMap;
+    // Track the best (latest) expiry per critical API cookie name matching
+    // drive-pc.quark.cn/1/clouddrive/. `None` denotes an active session cookie
+    // with no expiry, which outlives any expired sibling of the same name.
+    let mut best_by_name: HashMap<&str, Option<i64>> = HashMap::new();
     for c in doc["cookies"].as_array().into_iter().flatten() {
-        let name = c["name"].as_str().unwrap_or("");
+        let Some(name) = c["name"].as_str() else {
+            continue;
+        };
         if !matches!(name, "__pus" | "__kp" | "__kps" | "__uid" | "__puus") {
             continue;
         }
-        let Some(exp) = c["expires"].as_i64() else {
+        let Some(value) = c["value"].as_str() else {
             continue;
         };
-        if exp <= now {
-            return Some(exp);
+        if !cookie_valid(name, value)
+            || !cookie_domain_and_path_match(c, "drive-pc.quark.cn", "/1/clouddrive/")
+        {
+            continue;
         }
-        earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+        let exp = c["expires"].as_i64();
+        best_by_name
+            .entry(name)
+            .and_modify(|cur| match (*cur, exp) {
+                (None, _) | (_, None) => *cur = None,
+                (Some(a), Some(b)) => *cur = Some(a.max(b)),
+            })
+            .or_insert(exp);
     }
-    earliest
+    best_by_name.into_values().flatten().min()
 }
 
 /// Retire the separate authorization material left by older builds.
@@ -530,6 +546,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "backgroundMetadataTimeoutSeconds":10,
             "downloadStrategy":"auto",
             "uploadPartConcurrency":4,
+            "allowHttpTransfer":false,
             "theme":"light",
             "aiBetaEnabled":false,
             "serverOptIn":false,
@@ -606,6 +623,9 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     }
     if let Some(targeting) = p.get("announcementTargeting").and_then(Value::as_bool) {
         base["announcementTargeting"] = json!(targeting);
+    }
+    if let Some(allow_http) = p.get("allowHttpTransfer").and_then(Value::as_bool) {
+        base["allowHttpTransfer"] = json!(allow_http);
     }
     if let Some(opt_in) = p.get("serverOptIn").and_then(Value::as_bool) {
         base["serverOptIn"] = json!(opt_in);
@@ -907,8 +927,10 @@ mod tests {
         assert_eq!(defaults["uploadPartConcurrency"], 4);
         assert_eq!(defaults["downloadChannel"], "standard");
         assert_eq!(defaults["downloadStrategy"], "auto");
-        let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
+        assert_eq!(defaults["allowHttpTransfer"], false);
+        let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel","allowHttpTransfer":true}));
         assert_eq!(patched["downloadStrategy"], "parallel");
+        assert_eq!(patched["allowHttpTransfer"], true);
         assert_eq!(
             merge_settings(patched, json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
             "parallel"
@@ -1172,5 +1194,21 @@ mod tests {
             &["a=two; Domain=.quark.cn; Path=/".into()],
             "/1/clouddrive/config",
         ));
+    }
+
+    #[test]
+    fn earliest_critical_cookie_ignores_unrelated_hosts_and_shadowed_expired_siblings() {
+        let now = now_ms();
+        let future = now + 10 * 24 * 3600 * 1000;
+        let past = now - 60_000;
+        let doc = json!({
+            "cookies": [
+                { "name": "__pus", "value": "old", "domain": "pan.quark.cn", "hostOnly": true, "path": "/", "expires": past },
+                { "name": "__pus", "value": "stale", "domain": "drive-pc.quark.cn", "hostOnly": true, "path": "/", "expires": past },
+                { "name": "__pus", "value": "fresh", "domain": "quark.cn", "path": "/", "expires": future },
+                { "name": "__puus", "value": "sess", "domain": "quark.cn", "path": "/" }
+            ]
+        });
+        assert_eq!(earliest_critical_cookie_expiry_ms(&doc), Some(future));
     }
 }

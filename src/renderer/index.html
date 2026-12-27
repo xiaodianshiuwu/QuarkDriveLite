@@ -39,10 +39,14 @@
       <span class="brand-text">夸克网盘<em>极简版</em></span>
     </div>
 
+    <button type="button" class="btn btn-primary" id="p1-add" hidden aria-haspopup="dialog" title="新建与上传">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>
+      <span>新建与上传</span>
+    </button>
     <nav class="nav" id="nav" aria-label="主导航">
       <button type="button" class="nav-item" data-view="files">
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder"></use></svg>
-        <span>全部文件</span>
+        <span id="nav-file-label">全部文件</span>
       </button>
       <button type="button" class="nav-item" id="nav-recycle" data-view="recycle">
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-trash"></use></svg>
@@ -72,6 +76,11 @@
         <span class="nav-badge" id="feedback-badge" hidden></span>
       </button>
     </nav>
+
+    <button type="button" class="nav-item" id="p1-tools" hidden aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-view-grid"></use></svg>
+      <span>云工具</span>
+    </button>
 
     <!-- 侧栏实时传输迷你胶囊（有活跃传输时显示） -->
     <button type="button" class="sidebar-transfer-mini" id="sidebar-transfer-mini" hidden title="查看正在进行的传输任务">
@@ -170,6 +179,7 @@
     <!-- ======================= 视图：全部文件 ======================= -->
     <section class="view" id="view-files">
 
+      <div id="p1-shortcuts" aria-label="常用文件夹和工具" role="group" hidden></div>
       <!-- 文件管理增强栏：分类快筛 + 排序 + 列表/网格切换 + 属性侧栏开关 -->
       <div class="file-subbar" id="file-subbar">
         <button type="button" class="btn btn-sm" id="library-tools" aria-haspopup="dialog" hidden>文件工具</button>
@@ -247,19 +257,19 @@
           <div class="bulkbar" id="bulkbar" hidden role="region" aria-label="已选项目批量操作">
             <span class="bulk-count" id="bulk-count">已选 0 项</span>
             <div class="bulk-actions">
-              <button type="button" class="btn btn-sm" data-bulk="download">
+              <button type="button" class="btn btn-sm" data-bulk="download" title="下载" aria-label="下载">
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-download"></use></svg><span class="btn-label">下载</span>
               </button>
-              <button type="button" class="btn btn-sm" id="bulk-unarchive" data-bulk="unarchive" hidden>
+              <button type="button" class="btn btn-sm" id="bulk-unarchive" data-bulk="unarchive" title="云解压" aria-label="云解压" hidden>
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-file-archive"></use></svg><span class="btn-label">云解压</span>
               </button>
-              <button type="button" class="btn btn-sm" data-bulk="move">
+              <button type="button" class="btn btn-sm" data-bulk="move" title="移动到" aria-label="移动到">
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-move"></use></svg><span class="btn-label">移动到</span>
               </button>
-              <button type="button" class="btn btn-sm" data-bulk="copy">
+              <button type="button" class="btn btn-sm" data-bulk="copy" title="复制到" aria-label="复制到">
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-copy"></use></svg><span class="btn-label">复制到</span>
               </button>
-              <button type="button" class="btn btn-sm btn-danger" data-bulk="remove">
+              <button type="button" class="btn btn-sm btn-danger" data-bulk="remove" title="删除" aria-label="删除">
                 <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-trash"></use></svg><span class="btn-label">删除</span>
               </button>
               <button type="button" class="btn btn-sm btn-ghost" data-bulk="clear" title="取消选择 (Esc)" aria-label="取消选择">
@@ -335,6 +345,7 @@
       <div class="section-head">
         <h2 class="section-title">传输列表</h2>
         <div class="section-actions">
+          <button type="button" class="btn btn-sm" id="p1-density" aria-pressed="true" hidden>紧凑行距</button>
           <span class="muted" id="transfers-summary"></span>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-pause-all" hidden>全部暂停</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-resume-all" hidden>全部继续</button>
@@ -364,6 +375,11 @@
           <button type="button" class="pill" data-tfilter="error" role="tab" aria-selected="false">失败</button>
           <button type="button" class="pill" data-tfilter="canceled" role="tab" aria-selected="false">已取消</button>
         </div>
+        <div class="filter-pills p1-dir-pills" id="p1-tdir-filters" role="tablist" aria-label="筛选传输方向" hidden>
+          <button type="button" class="pill active" data-tdir="all" role="tab" aria-selected="true">全部方向</button>
+          <button type="button" class="pill" data-tdir="download" role="tab" aria-selected="false">下载</button>
+          <button type="button" class="pill" data-tdir="upload" role="tab" aria-selected="false">上传</button>
+        </div>
         <label class="module-search transfer-search">
           <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
           <input type="search" id="transfer-query" placeholder="搜索任务名称" aria-label="按名称筛选传输任务" autocomplete="off">
@@ -376,6 +392,17 @@
       <div class="transfer-bar" id="transfer-selection" hidden>
         <label class="transfer-select"><input type="checkbox" id="transfer-select-all"> 全选可移除任务</label>
         <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-remove" disabled>移除选中任务</button>
+      </div>
+      <div class="p1-tlist-head" id="p1-tlist-head" aria-hidden="true" hidden>
+        <span></span>
+        <span>任务名称</span>
+        <span>类型</span>
+        <span>通道</span>
+        <span>进度</span>
+        <span class="p1-th-center">占比</span>
+        <span class="p1-th-center">状态</span>
+        <span class="p1-th-right">速度 / 剩余</span>
+        <span class="p1-th-right">操作</span>
       </div>
       <div class="tlist" id="tlist"></div>
       <div class="transfer-pages" id="transfer-pages" hidden>
@@ -429,6 +456,10 @@
               <span class="setlabel"><span class="setname">外挂字幕</span><span class="sethint">播放视频时选择 SRT 或 VTT 字幕并校时。</span></span>
               <input type="checkbox" role="switch" aria-label="外挂字幕" id="set-externalSubtitles">
             </label>
+            <label class="setrow module-row" for="set-seriesView" data-feature="seriesView" data-keywords="追剧 剧集 合集 视频">
+              <span class="setlabel"><span class="setname">剧集与合集</span><span class="sethint">在「工具」按剧集与合集浏览视频并直接播放。</span></span>
+              <input type="checkbox" role="switch" aria-label="剧集与合集" id="set-seriesView">
+            </label>
           </section>
           <section class="module-group setcard">
             <h3><svg class="ic" aria-hidden="true"><use href="#i-file-image"></use></svg>图片与文档</h3>
@@ -448,12 +479,16 @@
               <span class="setlabel"><span class="setname">文本阅读</span><span class="sethint">双击查看笔记、代码、字幕的前 256 KiB。</span></span>
               <input type="checkbox" role="switch" aria-label="文本阅读" id="set-textPreview">
             </label>
+            <label class="setrow module-row" for="set-docConvert" data-feature="docConvert" data-keywords="转换 PDF Word Excel PPT 长图">
+              <span class="setlabel"><span class="setname">云端文档转换</span><span class="sethint">右键 PDF 或办公文档，云端转为 Word/Excel/PPT/PDF/长图。</span></span>
+              <input type="checkbox" role="switch" aria-label="云端文档转换" id="set-docConvert">
+            </label>
           </section>
           <section class="module-group setcard">
             <h3><svg class="ic" aria-hidden="true"><use href="#i-folder"></use></svg>文件整理</h3>
-            <label class="setrow module-row" for="set-favoriteFolders" data-feature="favoriteFolders" data-keywords="收藏 置顶">
-              <span class="setlabel"><span class="setname">常用文件夹</span><span class="sethint">右键固定文件夹，从「工具」快速打开。</span></span>
-              <input type="checkbox" role="switch" aria-label="常用文件夹" id="set-favoriteFolders">
+            <label class="setrow module-row" for="set-favoriteFolders" data-feature="favoriteFolders" data-keywords="收藏 星标 置顶">
+              <span class="setlabel"><span class="setname">常用文件夹与云端星标</span><span class="sethint">右键固定目录或星标文件，在「工具」统一快速打开。</span></span>
+              <input type="checkbox" role="switch" aria-label="常用文件夹与云端星标" id="set-favoriteFolders">
             </label>
             <label class="setrow module-row" for="set-folderLayout" data-feature="folderLayout" data-keywords="网格 列表">
               <span class="setlabel"><span class="setname">记住目录视图</span><span class="sethint">分别记住每个文件夹的排序和显示方式。</span></span>
@@ -478,8 +513,8 @@
               <span class="setlabel"><span class="setname">剪贴板识别</span><span class="sethint">切回应用时读取剪贴板，在本机识别分享链接。</span></span>
               <input type="checkbox" role="switch" aria-label="剪贴板识别" id="set-clipboard-share-detect">
             </label>
-            <label class="setrow module-row" for="set-myShares" data-feature="myShares" data-keywords="分享记录">
-              <span class="setlabel"><span class="setname">我的分享</span><span class="sethint">在「工具」查看访问人数、有效期并复制链接。</span></span>
+            <label class="setrow module-row" for="set-myShares" data-feature="myShares" data-keywords="分享记录 创建分享 取消分享 追更">
+              <span class="setlabel"><span class="setname">我的分享</span><span class="sethint">右键创建分享链接，在「工具」管理分享、取消分享与查看转存追更。</span></span>
               <input type="checkbox" role="switch" aria-label="我的分享" id="set-myShares">
             </label>
             <label class="setrow module-row" for="set-recentSaved" data-feature="recentSaved" data-keywords="分享">
@@ -504,6 +539,22 @@
             <label class="setrow module-row" for="set-expiryNotice" data-feature="expiryNotice" data-keywords="删除 过期">
               <span class="setlabel"><span class="setname">回收站到期提醒</span><span class="sethint">进入回收站时提示快要过期的项目。</span></span>
               <input type="checkbox" role="switch" aria-label="回收站到期提醒" id="set-expiryNotice">
+            </label>
+            <label class="setrow module-row" for="set-privacySpace" data-feature="privacySpace" data-keywords="隐私 私密 保险箱 隐私视频 加密">
+              <span class="setlabel"><span class="setname">隐私空间</span><span class="sethint">内存态解锁浏览隐私文件、直接播放隐私视频及移入移出（不落盘密码）。</span></span>
+              <input type="checkbox" role="switch" aria-label="隐私空间" id="set-privacySpace">
+            </label>
+            <label class="setrow module-row" for="set-offlineDownload" data-feature="offlineDownload" data-keywords="离线 磁力 magnet ed2k 链接 云下载">
+              <span class="setlabel"><span class="setname">云端离线下载</span><span class="sethint">解析磁力、HTTP、ED2K 链接并直接提交到夸克云端离线保存。</span></span>
+              <input type="checkbox" role="switch" aria-label="云端离线下载" id="set-offlineDownload">
+            </label>
+            <label class="setrow module-row" for="set-deepRecycle" data-feature="deepRecycle" data-keywords="深回收 找回 恢复 已清除">
+              <span class="setlabel"><span class="setname">深度回收站</span><span class="sethint">查看云端深层回收记录，支持恢复误删文件或彻底清理。</span></span>
+              <input type="checkbox" role="switch" aria-label="深度回收站" id="set-deepRecycle">
+            </label>
+            <label class="setrow module-row" for="set-deviceBackup" data-feature="deviceBackup" data-keywords="设备 备份 空间 手机 电脑">
+              <span class="setlabel"><span class="setname">设备与备份概览</span><span class="sethint">在「工具」查看已绑定设备、各端空间占用与云端备份概览。</span></span>
+              <input type="checkbox" role="switch" aria-label="设备与备份概览" id="set-deviceBackup">
             </label>
           </section>
           <section class="module-group setcard">
@@ -536,6 +587,7 @@
           <button type="button" data-jump="settings-account">外观与账号</button>
           <button type="button" data-jump="settings-support">诊断与帮助</button>
         </nav>
+        <button type="button" class="btn btn-sm" id="settings-layout-toggle">切回经典旧版</button>
         <button type="button" class="btn btn-sm" id="btn-manage-features" aria-controls="feature-management">功能管理</button>
       </div>
 
@@ -622,7 +674,7 @@
               <span>下载通道</span>
               <span class="beta-badge">Beta</span>
             </div>
-            <div class="sethint" id="down-channel-hint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</div>
+            <div class="sethint" id="down-channel-hint">免费账号优先免消息获取 90 天通用快传令牌提速，失败自动转普通下载；SVIP 直走高速通道。</div>
           </div>
           <div class="setcontrol">
             <select id="set-down-channel" class="input" aria-label="下载通道">
@@ -666,6 +718,19 @@
           </div>
         </div>
 
+        <div class="setrow">
+          <div class="setlabel">
+            <div class="setname">无 Cookie 节点 HTTP/80 加速</div>
+            <div class="sethint">默认关闭（全程 HTTPS）。开启后仅对无 Cookie 签名的 PDS 节点启用 HTTP/80，并强制 SHA-256 / CRC64 完整性校验，校验异常自动熔断回切 HTTPS。</div>
+          </div>
+          <div class="setcontrol">
+            <div class="segmented" id="set-allow-http" role="radiogroup" aria-label="无 Cookie 节点 HTTP/80 加速">
+              <button type="button" class="seg active" data-allow-http="off" role="radio" aria-checked="true">关闭（默认 HTTPS）</button>
+              <button type="button" class="seg" data-allow-http="on" role="radio" aria-checked="false">开启（强校验加速）</button>
+            </div>
+          </div>
+        </div>
+
         <div class="perf-warn" id="set-perf-warn" role="alert" hidden>
           <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-warn"></use></svg>
           <span id="set-perf-warn-text">当前并行设置高于建议阈值，过高可能导致内存占用升高、界面卡顿或触发服务端限流，请按设备与网络情况酌情调整。</span>
@@ -675,6 +740,18 @@
 
       <div class="setcard settings-block" id="settings-account">
         <h3 tabindex="-1">外观与账号</h3>
+        <div class="setrow">
+          <div class="setlabel">
+            <div class="setname">界面风格</div>
+            <div class="sethint">默认使用新版 P1 布局；可随时切回经典旧版，保留当前目录与全部传输任务。</div>
+          </div>
+          <div class="setcontrol">
+            <div class="segmented" id="set-layout-style" role="radiogroup" aria-label="界面风格">
+              <button type="button" class="seg active" data-layout-style="p1" role="radio" aria-checked="true">新版 P1</button>
+              <button type="button" class="seg" data-layout-style="classic" role="radio" aria-checked="false">经典旧版</button>
+            </div>
+          </div>
+        </div>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">主题外观</div>
@@ -1194,6 +1271,13 @@
 <script src="tauri-bridge.js" defer></script>
 <script src="api.js" defer></script>
 <script src="virtual-list.js" defer></script>
+<script src="app-utils.js" defer></script>
+<script src="app-dialogs.js" defer></script>
+<script src="app-inspector.js" defer></script>
+<script src="app-recycle.js" defer></script>
+<script src="app-file-ops.js" defer></script>
+<script src="app-transfers.js" defer></script>
+<script src="app-hub.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>

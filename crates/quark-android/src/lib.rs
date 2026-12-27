@@ -1,0 +1,918 @@
+//! Native Android JNI bridge, unified RPC dispatcher, and authenticated loopback media proxy
+//! sharing 100% of QuarkDriveLite's Rust core (`quark-core`, `quark-app`, `quark-transfer`).
+
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
+use hyper::{
+    body::{Bytes, Incoming},
+    header::{self, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+    Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use jni::{
+    objects::{JClass, JString},
+    sys::jstring,
+    JNIEnv,
+};
+use quark_app::{agent::AgentModule, settings::FeatureSettings};
+use quark_core::{
+    diagnostics::Surface,
+    hub::{HubClient, HubConfig},
+    Core, Error, Result,
+};
+use quark_transfer::TransferManager;
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{oneshot, RwLock};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+type Body = UnsyncBoxBody<Bytes, io::Error>;
+type Reply = Response<Body>;
+
+pub struct AndroidBridge {
+    runtime: tokio::runtime::Runtime,
+    state: Arc<BridgeState>,
+    proxy_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+struct BridgeState {
+    core: Core,
+    transfers: TransferManager,
+    hub: HubClient,
+    agent: Arc<AgentModule>,
+    features: Arc<FeatureSettings>,
+    account: RwLock<()>,
+    profile_dir: PathBuf,
+    download_dir: PathBuf,
+    cache_dir: PathBuf,
+    staging_dir: PathBuf,
+    media_port: u16,
+    media_token: String,
+    _lock: std::fs::File,
+}
+
+static GLOBAL_BRIDGE: OnceLock<Mutex<Option<Arc<AndroidBridge>>>> = OnceLock::new();
+
+fn global_slot() -> &'static Mutex<Option<Arc<AndroidBridge>>> {
+    GLOBAL_BRIDGE.get_or_init(|| Mutex::new(None))
+}
+
+fn new_random_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(hex::encode(bytes))
+}
+
+#[cfg(unix)]
+fn enforce_dir_0700(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn enforce_dir_0700(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path is invalid or symlink",
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(path)?;
+    }
+    enforce_dir_0700(path)
+}
+
+fn android_recommended_asset_key() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "android-arm64-apk",
+        "arm" => "android-arm32-apk",
+        "x86_64" => "android-x86_64-apk",
+        _ => "android-arm64-apk",
+    }
+}
+
+fn ok_envelope(result: Value) -> String {
+    json!({ "ok": true, "result": result }).to_string()
+}
+
+fn err_envelope(error: &Error) -> String {
+    json!({ "ok": false, "error": error }).to_string()
+}
+
+fn bytes_body(body: impl Into<Bytes>) -> Body {
+    Full::new(body.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn media_response(status: StatusCode, content_type: &'static str, body: Body) -> Reply {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| {
+            let mut resp = Response::new(bytes_body("internal error"));
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            resp
+        })
+}
+
+async fn handle_media_request(state: Arc<BridgeState>, request: Request<Incoming>) -> Reply {
+    let method = request.method();
+    if method != Method::GET && method != Method::HEAD {
+        return media_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain; charset=utf-8",
+            bytes_body("method not allowed"),
+        );
+    }
+    let path = request.uri().path();
+    // Format: /preview/<64-hex-token>/<ticket>[/<resource>]
+    let Some(rest) = path.strip_prefix("/preview/") else {
+        return media_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            bytes_body("not found"),
+        );
+    };
+    let Some((provided_token, preview_id)) = rest.split_once('/') else {
+        return media_response(
+            StatusCode::UNAUTHORIZED,
+            "text/plain; charset=utf-8",
+            bytes_body("missing token"),
+        );
+    };
+    if !bool::from(
+        provided_token
+            .as_bytes()
+            .ct_eq(state.media_token.as_bytes()),
+    ) {
+        return media_response(
+            StatusCode::UNAUTHORIZED,
+            "text/plain; charset=utf-8",
+            bytes_body("invalid token"),
+        );
+    }
+    if preview_id.is_empty() {
+        return media_response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            bytes_body("missing preview id"),
+        );
+    }
+    let range = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let part = state
+        .core
+        .preview_part(preview_id, range, method == Method::HEAD)
+        .await;
+    let status = StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut reply = media_response(status, part.mime, bytes_body(part.bytes));
+    let headers = reply.headers_mut();
+    if part.accept_ranges {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    headers.insert(header::CONTENT_LENGTH, part.length.into());
+    if let Some(cr) = part.content_range.and_then(|v| v.parse().ok()) {
+        headers.insert(header::CONTENT_RANGE, cr);
+    }
+    reply
+}
+
+impl AndroidBridge {
+    pub fn open(profile_dir: PathBuf, download_dir: PathBuf, cache_dir: PathBuf) -> Result<Arc<Self>> {
+        let begun = std::time::Instant::now();
+        ensure_private_dir(&profile_dir)
+            .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化资料目录: {e}")))?;
+        std::fs::create_dir_all(&download_dir)
+            .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化下载目录: {e}")))?;
+        ensure_private_dir(&cache_dir)
+            .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化缓存目录: {e}")))?;
+        let staging_dir = cache_dir.join("upload-staging");
+        ensure_private_dir(&staging_dir)
+            .map_err(|e| Error::new("LOCAL_IO", format!("无法初始化上传暂存目录: {e}")))?;
+
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(profile_dir.join("app.lock"))
+            .map_err(|e| Error::new("LOCAL_IO", format!("无法打开应用锁文件: {e}")))?;
+        fs2::FileExt::try_lock_exclusive(&lock_file)
+            .map_err(|_| Error::new("PROFILE_IN_USE", "资料目录正在被另一个实例使用"))?;
+
+        quark_core::diagnostics::install_panic_breadcrumb(profile_dir.clone());
+        let media_token = new_random_token()
+            .map_err(|e| Error::new("SYSTEM", format!("无法生成本地媒体代理密钥: {e}")))?;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("qdl-android-rust")
+            .enable_all()
+            .build()
+            .map_err(|e| Error::new("SYSTEM", format!("无法启动 Rust 异步运行时: {e}")))?;
+
+        let (state, shutdown_tx) = runtime.block_on(async {
+            let core = Core::open(&profile_dir)?;
+            // Ensure default downloadDir on Android points to the app's valid writable download directory
+            // rather than an unavailable desktop `$HOME/Downloads` fallback.
+            let cur_dl = core
+                .settings()
+                .get("downloadDir")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dl_str = download_dir.to_string_lossy().to_string();
+            if cur_dl.is_empty() || !Path::new(&cur_dl).exists() {
+                let _ = core.set_settings(json!({ "downloadDir": dl_str }));
+            }
+
+            let transfers = TransferManager::open(core.clone())?;
+            let hub = HubClient::new_for_surface(
+                core.clone(),
+                HubConfig::from_env_or_default(),
+                Surface::Desktop,
+            )?;
+            let obs = hub.clone();
+            transfers.set_observer(Arc::new(move |sample| obs.record_transfer_sample(sample)));
+            tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
+
+            let _ = transfers.call("transfer.list", Value::Null).await;
+            let agent = AgentModule::new(core.clone(), transfers.clone());
+            let features = FeatureSettings::new(core.clone(), agent.clone(), Surface::Desktop);
+            features.restore().await;
+
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .map_err(|e| Error::new("SYSTEM", format!("无法启动本地媒体代理: {e}")))?;
+            let media_port = listener
+                .local_addr()
+                .map_err(|e| Error::new("SYSTEM", format!("无法读取本地媒体代理端口: {e}")))?
+                .port();
+
+            let state = Arc::new(BridgeState {
+                core,
+                transfers,
+                hub,
+                agent,
+                features,
+                account: RwLock::new(()),
+                profile_dir,
+                download_dir,
+                cache_dir,
+                staging_dir,
+                media_port,
+                media_token,
+                _lock: lock_file,
+            });
+
+            let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+            let proxy_state = state.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((stream, _)) = accepted else {
+                        continue;
+                    };
+                    let st = proxy_state.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req| {
+                            let st = st.clone();
+                            async move { Ok::<_, Infallible>(handle_media_request(st, req).await) }
+                        });
+                        let _ = http1::Builder::new()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(15))
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let init_ms = begun.elapsed().as_millis() as u64;
+            state.hub.record_event_rich(
+                if init_ms >= 4000 { "warn" } else { "info" },
+                "startup",
+                Some("NATIVE_INIT"),
+                "",
+                None,
+                None,
+                Some(init_ms),
+                Some(json!({ "surface": "android", "nativeInitMs": init_ms })),
+            );
+
+            Ok::<_, Error>((state, shutdown_tx))
+        })?;
+
+        Ok(Arc::new(Self {
+            runtime,
+            state,
+            proxy_shutdown: Mutex::new(Some(shutdown_tx)),
+        }))
+    }
+
+    pub fn info(&self) -> Value {
+        json!({
+            "version": VERSION,
+            "runtime": "Android + Kotlin Compose + Rust",
+            "platform": "android",
+            "arch": std::env::consts::ARCH,
+            "engineKind": self.state.transfers.engine_kind(),
+            "mediaProxyPort": self.state.media_port,
+            "mediaProxyBaseUrl": format!("http://127.0.0.1:{}/preview/{}", self.state.media_port, self.state.media_token),
+            "profileDir": self.state.profile_dir,
+            "downloadDir": self.state.download_dir,
+            "cacheDir": self.state.cache_dir,
+            "stagingDir": self.state.staging_dir,
+            "recommendedAssetKey": android_recommended_asset_key(),
+        })
+    }
+
+    pub fn call_sync(&self, method: &str, params: Value) -> Result<Value> {
+        let state = self.state.clone();
+        let method_owned = method.to_string();
+        self.runtime.block_on(async move {
+            let started = std::time::Instant::now();
+            let background = params["background"] == true;
+            let result = dispatch_rpc(state.clone(), &method_owned, params).await;
+            quark_core::diagnostics::record_rpc(
+                &state.hub,
+                &method_owned,
+                background,
+                started.elapsed(),
+                &result,
+            );
+            result
+        })
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut tx) = self.proxy_shutdown.lock() {
+            if let Some(sender) = tx.take() {
+                let _ = sender.send(());
+            }
+        }
+        let state = self.state.clone();
+        self.runtime.block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(6), state.transfers.pause_all()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), state.transfers.flush_pending())
+                .await;
+            if state.hub.is_opted_in() && state.hub.has_pending_telemetry() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    state.hub.flush_transfer_telemetry(VERSION),
+                )
+                .await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                state.features.shutdown().await;
+                state.agent.stop().await;
+            })
+            .await;
+        });
+    }
+}
+
+fn enrich_preview_urls(state: &BridgeState, result: &mut Value) {
+    let Some(ticket) = result.get("ticket").and_then(|v| v.as_str()).map(str::to_owned) else {
+        return;
+    };
+    let base = format!(
+        "http://127.0.0.1:{}/preview/{}/{}",
+        state.media_port, state.media_token, ticket
+    );
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("mediaBaseUrl".into(), json!(base));
+        if obj.get("hls").and_then(|v| v.as_bool()) == Some(true) {
+            obj.insert("mediaUrl".into(), json!(format!("{base}/play.m3u8")));
+        } else {
+            obj.insert("mediaUrl".into(), json!(base));
+        }
+    }
+}
+
+fn sanitize_android_hub_payload(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("platform".into(), json!("android"));
+        obj.insert("surface".into(), json!("android"));
+        let key = android_recommended_asset_key();
+        // Never allow desktop fallback keys like `windows-x64-portable` to surface on Android.
+        let rec_is_android = obj
+            .get("recommendedAssetKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("android-"));
+        if !rec_is_android {
+            obj.insert("recommendedAssetKey".into(), json!(key));
+            if let Some(assets) = obj.get("assets").and_then(|v| v.as_object()) {
+                let found = assets.get(key).cloned().unwrap_or(Value::Null);
+                obj.insert("recommendedAsset".into(), found);
+            } else {
+                obj.insert("recommendedAsset".into(), Value::Null);
+            }
+        }
+        obj.insert("hasUiHotfix".into(), Value::Bool(false));
+    }
+    val
+}
+
+fn parse_cookies_input(params: &Value) -> Result<Value> {
+    if let Some(arr) = params.get("cookies").and_then(|v| v.as_array()) {
+        return Ok(Value::Array(arr.clone()));
+    }
+    let raw = params["cookie"].as_str().unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(Error::new("INVALID_ARG", "Cookie 不能为空"));
+    }
+    if raw.starts_with('[') {
+        serde_json::from_str(raw)
+            .map_err(|_| Error::new("INVALID_ARG", "无法解析 Cookie JSON 数组"))
+    } else {
+        let domain = params["domain"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("quark.cn");
+        let list: Vec<Value> = raw
+            .split(';')
+            .filter_map(|pair| {
+                let (name, value) = pair.trim().split_once('=')?;
+                let n = name.trim();
+                let v = value.trim();
+                if n.is_empty() {
+                    return None;
+                }
+                Some(json!({
+                    "name": n,
+                    "value": v,
+                    "domain": domain,
+                    "path": "/",
+                    "secure": true
+                }))
+            })
+            .collect();
+        if list.is_empty() {
+            return Err(Error::new("INVALID_ARG", "未识别到有效的 Cookie 键值对"));
+        }
+        Ok(Value::Array(list))
+    }
+}
+
+async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "app.info" => Ok(json!({
+            "version": VERSION,
+            "runtime": "Android + Kotlin Compose + Rust",
+            "platform": "android",
+            "arch": std::env::consts::ARCH,
+            "engineKind": state.transfers.engine_kind(),
+            "mediaProxyPort": state.media_port,
+            "mediaProxyBaseUrl": format!("http://127.0.0.1:{}/preview/{}", state.media_port, state.media_token),
+            "profileDir": state.profile_dir,
+            "downloadDir": state.download_dir,
+            "stagingDir": state.staging_dir,
+            "recommendedAssetKey": android_recommended_asset_key(),
+        })),
+        "app.stateVersions" => Ok(json!({
+            "transferRevision": state.transfers.revision(),
+            "sessionGeneration": state.core.session_generation(),
+            "featureRevision": state.core.feature_revision(),
+        })),
+        "auth.qrPoll" => {
+            match state.core.qr_poll_verified(&params).await? {
+                quark_core::QrPollOutcome::State(res) => Ok(res),
+                quark_core::QrPollOutcome::Ready(verified) => {
+                    let _guard = state.account.write().await;
+                    let generation = state.core.session_generation();
+                    let paused_ids = state.transfers.pause_all_returning_ids().await?;
+                    let committed = match state.core.commit_qr_login(verified) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            if state.core.ensure_session(generation).is_ok() {
+                                let _ = state.transfers.resume_ids(&paused_ids).await;
+                            }
+                            state.transfers.notify_change();
+                            return Err(e);
+                        }
+                    };
+                    if committed["state"].as_str() != Some("ok") {
+                        if state.core.ensure_session(generation).is_ok() {
+                            let _ = state.transfers.resume_ids(&paused_ids).await;
+                        }
+                        state.transfers.notify_change();
+                        return Ok(committed);
+                    }
+                    state.agent.reset_for_account_change().await;
+                    state.transfers.notify_change();
+                    Ok(committed)
+                }
+            }
+        }
+        "auth.login" => {
+            let cookies = parse_cookies_input(&params)?;
+            let generation = state.core.session_generation();
+            let candidate = state.core.verify_login(cookies).await?;
+            let _guard = state.account.write().await;
+            state.core.ensure_session(generation)?;
+            let paused_ids = state.transfers.pause_all_returning_ids().await?;
+            if let Err(e) = state.core.commit_login(candidate) {
+                if state.core.ensure_session(generation).is_ok() {
+                    let _ = state.transfers.resume_ids(&paused_ids).await;
+                }
+                state.transfers.notify_change();
+                return Err(e);
+            }
+            state.agent.reset_for_account_change().await;
+            state.transfers.notify_change();
+            state.core.call("auth.status", Value::Null).await
+        }
+        "auth.logout" => {
+            let _guard = state.account.write().await;
+            state.transfers.pause_all().await?;
+            let result = state.core.call(method, params).await?;
+            state.agent.reset_for_account_change().await;
+            state.transfers.notify_change();
+            Ok(result)
+        }
+        "settings.set" | "features.applyPreset" => {
+            let saved = state.features.apply(method, params).await?;
+            state.transfers.notify_scheduler();
+            Ok(saved)
+        }
+        "preview.open" => {
+            let _guard = state.account.read().await;
+            let mut result = state.core.call(method, params).await?;
+            enrich_preview_urls(&state, &mut result);
+            Ok(result)
+        }
+        "transfer.upload"
+        | "transfer.download"
+        | "transfer.saveShare"
+        | "transfer.resume"
+        | "transfer.retry"
+        | "transfer.resumeAll"
+        | "transfer.retryFailed" => {
+            let _guard = state.account.read().await;
+            quark_app::transfer_call(&state.core, &state.transfers, method, params).await
+        }
+        "transfer.list"
+        | "transfer.sync"
+        | "transfer.activity"
+        | "transfer.pause"
+        | "transfer.pauseAll"
+        | "transfer.cancel" => {
+            quark_app::transfer_call(&state.core, &state.transfers, method, params).await
+        }
+        "transfer.clear" | "transfer.remove" => {
+            let _guard = state.account.write().await;
+            let mut result = state
+                .transfers
+                .remove_records(&params, method == "transfer.remove")
+                .await?;
+            for source in std::mem::take(&mut result.unreferenced_uploads) {
+                let path = Path::new(&source);
+                if let Ok(rel) = path.strip_prefix(&state.staging_dir) {
+                    if rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && tokio::fs::symlink_metadata(path)
+                            .await
+                            .is_ok_and(|m| m.is_file())
+                    {
+                        let _ = tokio::fs::remove_file(path).await;
+                        if let Some(parent) = path.parent() {
+                            if parent != state.staging_dir && parent.starts_with(&state.staging_dir)
+                            {
+                                let _ = tokio::fs::remove_dir(parent).await;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(if method == "transfer.remove" {
+                result.report()
+            } else {
+                Value::Null
+            })
+        }
+        "hub.config" => Ok(sanitize_android_hub_payload(state.hub.config_info(VERSION))),
+        "hub.setOptIn" => Ok(sanitize_android_hub_payload(state.hub.set_opt_in(
+            params["optIn"].as_bool().unwrap_or(false),
+            params["includeTelemetry"] == true,
+            VERSION,
+        )?)),
+        "hub.checkUpdate" => Ok(sanitize_android_hub_payload(
+            state.hub.check_update(VERSION).await?,
+        )),
+        "hub.sendTelemetry" => state.hub.send_telemetry(VERSION, params).await,
+        "hub.submitFeedback" => state.hub.submit_feedback(VERSION, params).await,
+        "hub.listFeedback" => state.hub.list_feedback_paged(params).await,
+        "hub.replyFeedback" => state.hub.reply_feedback(params).await,
+        "hub.logPreview" => Ok(json!({
+            "logs": state.hub.feedback_log_preview(None),
+            "calls": state.hub.call_summary(),
+        })),
+        "hub.recordEvent" => {
+            quark_core::diagnostics::record_renderer_event(&state.hub, &params);
+            Ok(json!({ "ok": true }))
+        }
+        _ if matches!(
+            method,
+            "preview.close"
+                | "auth.status"
+                | "auth.verify"
+                | "auth.quota"
+                | "auth.getUserInfo"
+                | "auth.qrStart"
+                | "auth.qrCancel"
+                | "auth.keepalive"
+                | "coupon.check"
+                | "coupon.consume"
+                | "settings.get"
+        ) || method.starts_with("fs.")
+            || method.starts_with("archive.")
+            || method.starts_with("recycle.")
+            || method.starts_with("share.")
+            || method.starts_with("secret.")
+            || method.starts_with("offline.") =>
+        {
+            let _guard = state.account.read().await;
+            let res = state.core.call(method, params).await?;
+            if method == "coupon.consume" && res["effective"] == true {
+                let ratio = res["accelRatio"]
+                    .as_f64()
+                    .filter(|r| *r > 0.0)
+                    .unwrap_or(2.0);
+                state
+                    .transfers
+                    .mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
+            }
+            Ok(res)
+        }
+        _ => Err(Error::new("UNAVAILABLE", format!("Android 端暂不支持该调用: {method}"))),
+    }
+}
+
+fn jstring_to_string(env: &mut JNIEnv, input: &JString) -> Result<String> {
+    env.get_string(input)
+        .map(|s| s.into())
+        .map_err(|e| Error::new("INVALID_ARG", format!("JNI 字符串解码失败: {e}")))
+}
+
+fn string_to_jstring(env: &mut JNIEnv, output: String) -> jstring {
+    env.new_string(output)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_quarkdrive_lite_bridge_QuarkNativeBridge_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    profile_dir: JString,
+    download_dir: JString,
+    cache_dir: JString,
+) -> jstring {
+    let profile = match jstring_to_string(&mut env, &profile_dir) {
+        Ok(s) => s,
+        Err(e) => return string_to_jstring(&mut env, err_envelope(&e)),
+    };
+    let download = match jstring_to_string(&mut env, &download_dir) {
+        Ok(s) => s,
+        Err(e) => return string_to_jstring(&mut env, err_envelope(&e)),
+    };
+    let cache = match jstring_to_string(&mut env, &cache_dir) {
+        Ok(s) => s,
+        Err(e) => return string_to_jstring(&mut env, err_envelope(&e)),
+    };
+
+    let response = std::panic::catch_unwind(|| {
+        let mut slot = global_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() {
+            return ok_envelope(existing.info());
+        }
+        match AndroidBridge::open(
+            PathBuf::from(profile),
+            PathBuf::from(download),
+            PathBuf::from(cache),
+        ) {
+            Ok(bridge) => {
+                let info = bridge.info();
+                *slot = Some(bridge);
+                ok_envelope(info)
+            }
+            Err(err) => err_envelope(&err),
+        }
+    })
+    .unwrap_or_else(|_| err_envelope(&Error::new("PANIC", "Rust 核心初始化发生异常")));
+
+    string_to_jstring(&mut env, response)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_quarkdrive_lite_bridge_QuarkNativeBridge_nativeCall(
+    mut env: JNIEnv,
+    _class: JClass,
+    method: JString,
+    params_json: JString,
+) -> jstring {
+    let method_str = match jstring_to_string(&mut env, &method) {
+        Ok(s) => s,
+        Err(e) => return string_to_jstring(&mut env, err_envelope(&e)),
+    };
+    let params_str = match jstring_to_string(&mut env, &params_json) {
+        Ok(s) => s,
+        Err(e) => return string_to_jstring(&mut env, err_envelope(&e)),
+    };
+
+    let response = std::panic::catch_unwind(|| {
+        let bridge = {
+            let slot = global_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.clone()
+        };
+        let Some(bridge) = bridge else {
+            return err_envelope(&Error::new("NOT_INITIALIZED", "Rust 核心尚未初始化"));
+        };
+        let params: Value = if params_str.trim().is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_str(&params_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    return err_envelope(&Error::new(
+                        "INVALID_ARG",
+                        format!("请求 JSON 无效: {e}"),
+                    ))
+                }
+            }
+        };
+        match bridge.call_sync(&method_str, params) {
+            Ok(result) => ok_envelope(result),
+            Err(err) => err_envelope(&err),
+        }
+    })
+    .unwrap_or_else(|_| err_envelope(&Error::new("PANIC", "Rust 调用发生内部异常")));
+
+    string_to_jstring(&mut env, response)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_quarkdrive_lite_bridge_QuarkNativeBridge_nativeShutdown(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let response = std::panic::catch_unwind(|| {
+        let taken = {
+            let mut slot = global_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.take()
+        };
+        if let Some(bridge) = taken {
+            bridge.shutdown();
+        }
+        ok_envelope(json!({ "shutdown": true }))
+    })
+    .unwrap_or_else(|_| err_envelope(&Error::new("PANIC", "Rust 关闭流程发生异常")));
+
+    string_to_jstring(&mut env, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_bridge_lifecycle_rpc_and_hub_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let downloads = dir.path().join("downloads");
+        let cache = dir.path().join("cache");
+
+        let bridge = AndroidBridge::open(profile.clone(), downloads.clone(), cache).unwrap();
+        let info = bridge.call_sync("app.info", Value::Null).unwrap();
+        assert_eq!(info["platform"], "android");
+        assert!(info["mediaProxyPort"].as_u64().unwrap_or(0) > 0);
+        assert!(info["mediaProxyBaseUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:"));
+
+        let auth = bridge.call_sync("auth.status", Value::Null).unwrap();
+        assert_eq!(auth["loggedIn"], false);
+
+        let saved = bridge
+            .call_sync("settings.set", json!({ "theme": "dark" }))
+            .unwrap();
+        assert_eq!(saved["theme"], "dark");
+
+        let hub = bridge.call_sync("hub.config", Value::Null).unwrap();
+        assert_eq!(hub["platform"], "android");
+        assert_eq!(hub["surface"], "android");
+        assert!(hub["recommendedAssetKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("android-"));
+        assert_ne!(hub["recommendedAssetKey"], "windows-x64-portable");
+
+        let tasks = bridge.call_sync("transfer.list", Value::Null).unwrap();
+        assert_eq!(tasks, json!([]));
+
+        let versions = bridge.call_sync("app.stateVersions", Value::Null).unwrap();
+        assert!(versions["transferRevision"].is_u64());
+
+        // transfer.saveShare must be routed on Android (not UNAVAILABLE).
+        let save_err = bridge
+            .call_sync("transfer.saveShare", json!({ "id": "missing" }))
+            .unwrap_err();
+        assert_ne!(save_err.code, "UNAVAILABLE");
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn android_media_proxy_rejects_bad_token_and_missing_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = AndroidBridge::open(
+            dir.path().join("p"),
+            dir.path().join("d"),
+            dir.path().join("c"),
+        )
+        .unwrap();
+        let info = bridge.info();
+        let port = info["mediaProxyPort"].as_u64().unwrap();
+        let base = info["mediaProxyBaseUrl"].as_str().unwrap().to_string();
+
+        bridge.runtime.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            async fn http_status(port: u16, path: &str) -> u16 {
+                let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let first_line = String::from_utf8_lossy(&buf)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0)
+            }
+
+            let port_u16 = port as u16;
+            assert_eq!(http_status(port_u16, "/preview/wrongtoken/abc").await, 401);
+            let token_path = base.strip_prefix(&format!("http://127.0.0.1:{port_u16}")).unwrap();
+            assert_eq!(
+                http_status(port_u16, &format!("{token_path}/nonexistent-ticket")).await,
+                404
+            );
+        });
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn parse_cookies_supports_header_string_and_json_array() {
+        let a = parse_cookies_input(&json!({ "cookie": "__pus=abc; __puus=def" })).unwrap();
+        assert_eq!(a.as_array().unwrap().len(), 2);
+        let b = parse_cookies_input(&json!({
+            "cookies": [{"name": "__pus", "value": "123", "domain": ".quark.cn", "path": "/", "secure": true}]
+        }))
+        .unwrap();
+        assert_eq!(b.as_array().unwrap().len(), 1);
+    }
+}

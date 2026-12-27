@@ -78,3 +78,15 @@ app.lock
 
 # Proprietary core engine overlay (never commit to public AGPL repo)
 crates/quark-transfer/src/engine_private/
+
+# Android native build outputs & signing material
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.jks
+*.keystore

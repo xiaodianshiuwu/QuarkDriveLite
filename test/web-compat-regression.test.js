@@ -111,9 +111,8 @@ test('Web server supports Chinese/space binary and profile paths plus resume sta
   let cookie = await authenticate(current.base);
   const info = (await callRpc(current.base, cookie, 'app.info')).result;
   assert.equal(info.runtime, 'Web + Rust');
-  if (process.env.QDL_REQUIRE_PROPRIETARY_ENGINE === '1') {
-    assert.notEqual(info.engineKind, 'public-stub');
-  }
+  assert.notEqual(info.engineKind, 'public-stub');
+  assert.equal(info.engineKind, 'open-source');
   const profileInfo = (await callRpc(current.base, cookie, 'app.profileInfo')).result;
   assert.equal(profileInfo.active, profileDir);
 

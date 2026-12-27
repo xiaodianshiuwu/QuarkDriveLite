@@ -6,15 +6,14 @@ Thank you for your interest in contributing to **Quark Drive Lite**! Bug fixes, 
 
 ---
 
-## 1. Open Core Architecture & Scope · 开闭源边界与贡献范围
+## 1. Open-Source Architecture & Scope · 开源范围与可选官方覆盖层边界
 
-Quark Drive Lite uses an **Open Core** model (see [`LICENSING.md`](LICENSING.md)):
+Quark Drive Lite's entire client codebase — **including the complete high-speed transfer engine** — is publicly open-sourced under **`AGPL-3.0-only`** (see [`LICENSING.md`](LICENSING.md)):
 
-- **Public repository (`AGPL-3.0-only`)**: Complete desktop/Web UI (`src/renderer`), Tauri 2 desktop shell & IPC bridge (`src-tauri`), Quark API client, encrypted local storage & cloud tools (`crates/quark-core`), persistent transfer queue & public engine adapter (`crates/quark-transfer`), AI Lab & local MCP gateway (`crates/quark-agent`), shared application lifecycle (`crates/quark-app`), headless Web server (`crates/quark-web`), automated tests, scripts, and documentation.
-- **Proprietary components (outside this repository)**: The in-house high-speed transfer engine (`crates/quark-transfer/src/engine_private/`) and private official online-service components (Hub overlay, private anti-abuse, VPS backend).
-- **Requesting proprietary engine source access**: If you have a genuine research, audit, or core-engine collaboration need, follow [`LICENSING.md`](LICENSING.md#4-核心自研引擎源码申请机制) to contact maintainer `xiaodianshiuwu`.
+- **Public repository (`AGPL-3.0-only`)**: Complete desktop/Web UI (`src/renderer`), Tauri 2 desktop shell & IPC bridge (`src-tauri`), native Android client & JNI bridge (`android/`, `crates/quark-android`), Quark API client, encrypted local storage & cloud tools (`crates/quark-core`), persistent transfer queue & **full high-speed transfer engine** (`crates/quark-transfer/src/engine/`, `ENGINE_KIND = "open-source"` — featuring 4-regime adaptive download concurrency, multi-IPv4 round-robin + per-IP EWMA slow-IP deprioritization, hard `< 384 MiB` chunking, tail-only speculative hedging, pipelined pre-auth upload, Fast Transfer channel & true resume), AI Lab & local MCP gateway (`crates/quark-agent`), shared application lifecycle (`crates/quark-app`), headless Web server (`crates/quark-web`), automated tests, scripts, and documentation.
+- **Separate / optional proprietary overlay (outside this repository)**: Only the author's private online Hub service components (private `hub.rs` client overlay for optional signed updates, announcements, two-way feedback & opt-in PII-stripped diagnostics, plus private anti-abuse & VPS backend).
 
-> Public source builds use `engine_public.rs` and the offline `hub.rs` stub — **no proprietary source code or private server credentials are needed** to compile, run, debug, and pass the full public test suite.
+> Public source builds compile the **complete client with the full open-source high-speed transfer engine** (`crates/quark-transfer/src/engine/`) and the offline `hub.rs` stub — **no proprietary source code or private server credentials are needed** to compile, run full transfers, debug, and pass the complete test suite. Legacy `--features proprietary-engine` and `QDL_REQUIRE_PROPRIETARY_ENGINE=1` remain harmless backward-compatible no-ops.
 
 ---
 
@@ -25,10 +24,11 @@ Quark Drive Lite uses an **Open Core** model (see [`LICENSING.md`](LICENSING.md)
 | `src/renderer/` | Built-in frontend UI, virtualized file/transfer lists, feature modules (`feature-*.js`), and `window.qk` bridge |
 | `src-tauri/` | Tauri 2 native shell, restricted IPC commands (`qk_call`), single-instance lock, native dialogs, and updater coordination |
 | `crates/quark-core/` | Quark HTTP API client, session/cookie handling, QCK2 AES-256-GCM local storage, cloud tools, feature flags, offline `hub.rs` stub |
-| `crates/quark-transfer/` | Persistent transfer queue (`manager.rs`), path/range sanitizers (`protocol.rs`), public engine adapter (`engine_public.rs`) |
+| `crates/quark-transfer/` | Persistent transfer queue (`manager/`), path/range sanitizers (`protocol.rs`), and full open-source `AGPL-3.0-only` high-speed transfer engine (`engine/`) |
 | `crates/quark-agent/` | Opt-in AI Lab, 20 drive/transfer tools, directory allowlist, audit logs, and local MCP gateway |
-| `crates/quark-app/` | Shared desktop/Web application orchestration and feature lifecycle |
+| `crates/quark-app/` | Shared desktop/Web/Android application orchestration and feature lifecycle |
 | `crates/quark-web/` | Standalone headless Linux Web server (`quark-web`) embedding the same frontend & Rust core |
+| `crates/quark-android/` & `android/` | 16KB page-aligned Android JNI bridge, local authenticated media proxy, and native Kotlin + Jetpack Compose client |
 | `test/` & `scripts/` | Automated test suites (Node/Chrome/Web/native smoke), build scripts, and license/integrity checkers |
 
 ---
@@ -84,6 +84,7 @@ npm run verify:native          # Native WebView end-to-end smoke test (requires 
 
 ## 5. Good First Contribution Areas · 推荐外部贡献方向
 
+- **Open-source transfer engine (`crates/quark-transfer/src/engine/`)**: Adaptive download concurrency, multi-IPv4 edge pooling, chunking/tail hedging, pipelined pre-auth uploads, checksums, and loopback throughput benchmarks.
 - **Frontend UX & accessibility**: Keyboard navigation, dark/light contrast polish, error message clarity, and UI internationalization (`src/renderer/`).
 - **Cross-platform packaging & desktop integration**: Linux distro packaging (`.deb` / `.rpm` / `.AppImage`), Wayland/X11 portal behavior, and macOS/Windows ergonomics (`src-tauri/`, `scripts/`).
 - **Headless Web mode**: `quark-web` UX, mobile/responsive polish, and container deployment documentation (`crates/quark-web/`).
@@ -104,7 +105,7 @@ npm run verify:native          # Native WebView end-to-end smoke test (requires 
 
 ## 7. Security & Quality Red Lines · 安全与质量红线
 
-- **Never commit secrets or user data**: Never commit local profile directories, cookies, signed download URLs, account credentials, `.work/` staging directories, private server endpoints, or proprietary engine files.
+- **Never commit secrets or user data**: Never commit local profile directories, cookies, signed download URLs, account credentials, `.work/` staging directories, private server endpoints, or private official Hub overlay files.
 - **Respect cross-platform behavior**: Account for Windows, macOS, and Linux differences when touching file paths, locks, dialogs, trays, or subprocess spawning.
 - **License hygiene**: Do not introduce third-party dependencies incompatible with `AGPL-3.0-only` or official dual licensing; keep `Cargo.lock`, `package-lock.json`, and `THIRD_PARTY_LICENSES.md` in sync.
 - **User-friendly errors, structured diagnostics**: Keep user-facing errors concise and actionable while preserving structured error codes for troubleshooting.

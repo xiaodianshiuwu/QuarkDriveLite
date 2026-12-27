@@ -25,7 +25,21 @@ const VIRTUAL_PATH = path.join(ROOT, 'src/renderer/virtual-list.js');
 const STYLES_PATH = path.join(ROOT, 'src/renderer/styles.css');
 
 const html = fs.readFileSync(HTML_PATH, 'utf8');
-const appSrc = fs.readFileSync(APP_PATH, 'utf8');
+const CORE_MODULE_FILES = [
+  'app-utils.js',
+  'app-dialogs.js',
+  'app-inspector.js',
+  'app-recycle.js',
+  'app-file-ops.js',
+  'app-transfers.js',
+  'app-hub.js',
+];
+const coreModules = CORE_MODULE_FILES.map((name) => {
+  const filePath = path.join(path.dirname(APP_PATH), name);
+  return { name, filePath, src: fs.readFileSync(filePath, 'utf8') };
+});
+const rawAppSrc = fs.readFileSync(APP_PATH, 'utf8');
+const appSrc = coreModules.map((m) => m.src).concat(rawAppSrc).join('\n');
 const aiSrc = fs.readFileSync(path.join(path.dirname(APP_PATH), 'feature-ai.js'), 'utf8');
 const apiSrc = fs.readFileSync(API_PATH, 'utf8');
 const virtualSrc = fs.readFileSync(VIRTUAL_PATH, 'utf8');
@@ -801,7 +815,10 @@ async function bootApp(opts = {}) {
   };
   vm.runInContext(apiSrc, sandbox, { filename: API_PATH });
   vm.runInContext(virtualSrc, sandbox, { filename: VIRTUAL_PATH });
-  vm.runInContext(appSrc, sandbox, { filename: APP_PATH });
+  for (const mod of coreModules) {
+    vm.runInContext(mod.src, sandbox, { filename: mod.filePath });
+  }
+  vm.runInContext(rawAppSrc, sandbox, { filename: APP_PATH });
   await flush();
   await flush();
   await flush();
