@@ -396,3 +396,259 @@ object Formatters {
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
 }
+
+data class HubConfigInfo(
+    val configured: Boolean = false,
+    val optIn: Boolean = false,
+    val includeTelemetry: Boolean = false,
+    val telemetryRequired: Boolean = false,
+    val channel: String = "beta",
+    val hubUrl: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): HubConfigInfo = HubConfigInfo(
+            configured = obj.optBoolean("configured", false),
+            optIn = obj.optBoolean("optIn", false),
+            includeTelemetry = obj.optBoolean("includeTelemetry", false),
+            telemetryRequired = obj.optBoolean("telemetryRequired", false),
+            channel = obj.optString("channel", "beta"),
+            hubUrl = obj.optString("hubUrl", ""),
+        )
+    }
+}
+
+data class HubLiveBanner(
+    val id: String,
+    val level: String,
+    val text: String,
+    val dismissible: Boolean,
+    val ctaLabel: String = "",
+    val ctaUrl: String = "",
+    val ctaAction: String = "",
+) {
+    companion object {
+        fun fromUpdateJson(obj: JSONObject): HubLiveBanner? {
+            val lb = obj.optJSONObject("liveBanner")
+            if (lb != null && lb.optBoolean("enabled", false)) {
+                val txt = lb.optString("text", "").trim()
+                if (txt.isNotEmpty()) {
+                    return HubLiveBanner(
+                        id = lb.optString("id", txt).take(80),
+                        level = lb.optString("level", "info"),
+                        text = txt,
+                        dismissible = lb.optBoolean("dismissible", true),
+                        ctaLabel = lb.optString("ctaLabel", "").take(24),
+                        ctaUrl = lb.optString("ctaUrl", ""),
+                        ctaAction = lb.optString("ctaAction", ""),
+                    )
+                }
+            }
+            val notice = obj.optString("notice", "").trim()
+            if (notice.isNotEmpty()) {
+                return HubLiveBanner(
+                    id = "notice:${notice.take(64)}",
+                    level = "info",
+                    text = notice,
+                    dismissible = true,
+                )
+            }
+            return null
+        }
+    }
+}
+
+data class HubPopup(
+    val id: String,
+    val level: String,
+    val title: String,
+    val body: String,
+    val dismissible: Boolean,
+    val ctaLabel: String = "",
+    val ctaUrl: String = "",
+    val ctaAction: String = "",
+) {
+    companion object {
+        fun fromUpdateJson(obj: JSONObject): HubPopup? {
+            val p = obj.optJSONObject("popup") ?: return null
+            if (!p.optBoolean("enabled", false)) return null
+            val title = p.optString("title", "").trim()
+            val body = p.optString("body", "").trim()
+            if (title.isEmpty() && body.isEmpty()) return null
+            return HubPopup(
+                id = p.optString("id", "$title:$body").take(80),
+                level = p.optString("level", "info"),
+                title = title.ifEmpty { "系统通知" },
+                body = body,
+                dismissible = p.optBoolean("dismissible", true),
+                ctaLabel = p.optString("ctaLabel", "").take(24),
+                ctaUrl = p.optString("ctaUrl", ""),
+                ctaAction = p.optString("ctaAction", ""),
+            )
+        }
+    }
+}
+
+data class HubUpdateAsset(
+    val assetKey: String,
+    val filename: String,
+    val url: String,
+    val sha256: String,
+    val size: Long,
+    val fromHub: Boolean,
+)
+
+data class HubUpdateCheck(
+    val currentVersion: String = "",
+    val latestVersion: String = "",
+    val hasUpdate: Boolean = false,
+    val forceUpgrade: Boolean = false,
+    val changelog: String = "",
+    val releaseUrl: String = "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases",
+    val recommendedAsset: HubUpdateAsset? = null,
+    val liveBanner: HubLiveBanner? = null,
+    val popup: HubPopup? = null,
+    val verifiedByHub: Boolean = false,
+) {
+    companion object {
+        fun fromHubJson(obj: JSONObject, currentVer: String): HubUpdateCheck {
+            val recObj = obj.optJSONObject("recommendedAsset")
+            val recKey = obj.optString("recommendedAssetKey", "android-arm64-apk")
+            val asset = if (recObj != null && recObj.optString("filename", "").isNotBlank()) {
+                HubUpdateAsset(
+                    assetKey = recKey,
+                    filename = recObj.optString("filename", ""),
+                    url = recObj.optString("url", ""),
+                    sha256 = recObj.optString("sha256", ""),
+                    size = recObj.optLong("size", 0L),
+                    fromHub = true,
+                )
+            } else {
+                null
+            }
+            return HubUpdateCheck(
+                currentVersion = obj.optString("currentVersion", currentVer),
+                latestVersion = obj.optString("latestVersion", ""),
+                hasUpdate = obj.optBoolean("hasUpdate", false),
+                forceUpgrade = obj.optBoolean("forceUpgrade", false),
+                changelog = obj.optString("changelog", ""),
+                releaseUrl = obj.optString("releaseUrl", "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases")
+                    .ifBlank { "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases" },
+                recommendedAsset = asset,
+                liveBanner = HubLiveBanner.fromUpdateJson(obj),
+                popup = HubPopup.fromUpdateJson(obj),
+                verifiedByHub = true,
+            )
+        }
+    }
+}
+
+data class FeedbackReply(
+    val id: String,
+    val role: String,
+    val message: String,
+    val createdAt: String,
+)
+
+data class FeedbackItem(
+    val id: String,
+    val category: String,
+    val status: String,
+    val message: String,
+    val adminReply: String,
+    val createdAt: String,
+    val updatedAt: String,
+    val replies: List<FeedbackReply>,
+) {
+    companion object {
+        fun listFromJson(arr: JSONArray?): List<FeedbackItem> {
+            if (arr == null) return emptyList()
+            return List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                val repArr = o.optJSONArray("replies")
+                val reps = if (repArr != null) {
+                    List(repArr.length()) { j ->
+                        val r = repArr.getJSONObject(j)
+                        FeedbackReply(
+                            id = r.optString("id", "$j"),
+                            role = r.optString("role", r.optString("sender", "user")),
+                            message = r.optString("message", r.optString("body", "")),
+                            createdAt = r.optString("createdAt", r.optString("created_at", "")),
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+                FeedbackItem(
+                    id = o.optString("id", ""),
+                    category = o.optString("category", "other"),
+                    status = o.optString("status", "open"),
+                    message = o.optString("message", ""),
+                    adminReply = o.optString("adminReply", o.optString("admin_reply", "")),
+                    createdAt = o.optString("createdAt", o.optString("created_at", "")),
+                    updatedAt = o.optString("updatedAt", o.optString("updated_at", "")),
+                    replies = reps,
+                )
+            }
+        }
+    }
+}
+
+data class ChatConfigStatus(
+    val configured: Boolean = false,
+    val baseUrl: String = "",
+    val model: String = "",
+    val running: Boolean = false,
+    val lastError: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): ChatConfigStatus = ChatConfigStatus(
+            configured = obj.optBoolean("configured", false),
+            baseUrl = obj.optString("baseUrl", ""),
+            model = obj.optString("model", ""),
+            running = obj.optBoolean("running", false),
+            lastError = obj.optString("lastError", ""),
+        )
+    }
+}
+
+data class ChatHistoryEntry(
+    val role: String,
+    val content: String,
+) {
+    companion object {
+        fun listFromJson(arr: JSONArray?): List<ChatHistoryEntry> {
+            if (arr == null) return emptyList()
+            val out = mutableListOf<ChatHistoryEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val role = o.optString("role", "")
+                val content = o.optString("content", o.optString("text", "")).trim()
+                if (role in setOf("user", "assistant") && content.isNotEmpty()) {
+                    out.add(ChatHistoryEntry(role = role, content = content))
+                }
+            }
+            return out
+        }
+    }
+}
+
+data class CouponInfo(
+    val qualified: Boolean = false,
+    val active: Boolean = false,
+    val productId: String = "",
+    val accelRatio: Double = 0.0,
+    val remainingSec: Long = 0L,
+    val label: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): CouponInfo = CouponInfo(
+            qualified = obj.optBoolean("qualified", false),
+            active = obj.optBoolean("active", false),
+            productId = obj.optString("productId", obj.optString("product_id", "")),
+            accelRatio = obj.optDouble("accelRatio", obj.optDouble("accel_ratio", 0.0)),
+            remainingSec = obj.optLong("remainingSec", obj.optLong("remaining_sec", 0L)),
+            label = obj.optString("label", obj.optString("status", "")),
+        )
+    }
+}
+

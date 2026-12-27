@@ -30,6 +30,7 @@ fun SettingsScreen(vm: MainViewModel) {
     val auth by vm.auth.collectAsState()
     val settings by vm.settings.collectAsState()
     val appInfo by vm.appInfo.collectAsState()
+    val hub by vm.hubUi.collectAsState()
     var confirmLogout by remember { mutableStateOf(false) }
     var keepAliveGuide by remember { mutableStateOf(BackgroundKeepAliveHelper.inspect(context)) }
     var showGuideSteps by remember { mutableStateOf(false) }
@@ -79,6 +80,14 @@ fun SettingsScreen(vm: MainViewModel) {
                         leadingContent = { Icon(Icons.Rounded.Recycling, contentDescription = null) },
                         trailingContent = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
                         modifier = Modifier.clickable { vm.openRecycleBin() },
+                    )
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("AI 网盘助手") },
+                        supportingContent = { Text("配置自定义 OpenAI 兼容模型，对话检索、统计并整理网盘文件") },
+                        leadingContent = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { vm.openAiAssistant() },
                     )
                 }
             }
@@ -290,7 +299,79 @@ fun SettingsScreen(vm: MainViewModel) {
             }
 
             item {
-                SettingsGroupCard("内核与诊断") {
+                SettingsGroupCard("作者服务、公告与一键更新") {
+                    val upd = hub.updateCheck
+                    val canToggleOptIn = !hub.config.telemetryRequired
+                    ListItem(
+                        headlineContent = { Text("连接作者更新与公告服务") },
+                        supportingContent = {
+                            Text(
+                                if (hub.config.telemetryRequired) {
+                                    "公测 Beta 版默认开启安全遥测、实时公告与更新验签服务"
+                                } else {
+                                    "开启后自动接收官方公告、检查 Android 新版与提交问题反馈"
+                                },
+                            )
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = hub.config.optIn || hub.config.telemetryRequired,
+                                enabled = canToggleOptIn,
+                                onCheckedChange = { vm.setHubOptIn(it, it) },
+                            )
+                        },
+                    )
+                    HorizontalDivider()
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val updateSummary = when {
+                            hub.checking -> "正在检查更新并校验签名…"
+                            hub.downloading -> hub.downloadStatus.ifBlank { "正在下载更新包 (${hub.downloadPercent}%)…" }
+                            upd?.hasUpdate == true -> "发现 Android 新版本 v${upd.latestVersion}（支持 SHA-256 验签一键安装）"
+                            upd != null -> "当前 v${appInfo.version} 已是最新 Android 版本"
+                            else -> "当前版本 v${appInfo.version} · 点击检查 Android 最新版本与公告"
+                        }
+                        Text(updateSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (hub.downloading) {
+                            LinearProgressIndicator(
+                                progress = { (hub.downloadPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (upd?.hasUpdate == true && upd.changelog.isNotBlank()) {
+                            Text(
+                                upd.changelog.take(280),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { vm.checkForUpdates(silent = false) },
+                                enabled = !hub.checking && !hub.downloading,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (hub.checking) "检查中…" else "检查更新与公告")
+                            }
+                            if (upd?.hasUpdate == true) {
+                                Button(
+                                    onClick = { vm.downloadAndInstallUpdate() },
+                                    enabled = !hub.downloading,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (hub.downloading) "${hub.downloadPercent}%" else "一键下载安装")
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text("意见反馈与作者回复") },
+                        supportingContent = { Text("加密提交问题、可选附带脱敏日志并查看处理进度") },
+                        leadingContent = { Icon(Icons.Rounded.Feedback, contentDescription = null) },
+                        trailingContent = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
+                        modifier = Modifier.clickable { vm.openFeedbackCenter() },
+                    )
+                    HorizontalDivider()
                     ListItem(
                         headlineContent = { Text("查看本地诊断日志") },
                         supportingContent = { Text("所有敏感凭据与路径均已脱敏") },

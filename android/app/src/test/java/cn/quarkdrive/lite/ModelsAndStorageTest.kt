@@ -3,11 +3,18 @@ package cn.quarkdrive.lite
 import cn.quarkdrive.lite.bridge.QuarkApiException
 import cn.quarkdrive.lite.bridge.QuarkNativeBridge
 import cn.quarkdrive.lite.data.AuthStatus
+import cn.quarkdrive.lite.data.ChatConfigStatus
+import cn.quarkdrive.lite.data.ChatHistoryEntry
 import cn.quarkdrive.lite.data.DriveFile
+import cn.quarkdrive.lite.data.FeedbackItem
 import cn.quarkdrive.lite.data.Formatters
+import cn.quarkdrive.lite.data.HubLiveBanner
+import cn.quarkdrive.lite.data.HubPopup
+import cn.quarkdrive.lite.data.HubUpdateCheck
 import cn.quarkdrive.lite.data.PreviewSession
 import cn.quarkdrive.lite.data.TransferTask
 import cn.quarkdrive.lite.storage.AndroidStorageHelper
+import cn.quarkdrive.lite.storage.ApkUpdater
 import cn.quarkdrive.lite.storage.ShareLinkDetector
 import org.json.JSONArray
 import org.json.JSONObject
@@ -146,5 +153,53 @@ class ModelsAndStorageTest {
         assertEquals(1, list.size)
         assertTrue(list[0].isActive)
         assertEquals(0.5f, list[0].progress, 0.001f)
+    }
+
+    @Test
+    fun apkUpdaterSemVerAndSha256SumsWork() {
+        assertTrue(ApkUpdater.isNewerVersion("1.6.0-beta.2", "1.6.0-beta.1"))
+        assertTrue(ApkUpdater.isNewerVersion("1.6.0", "1.6.0-beta.2"))
+        assertTrue(ApkUpdater.isNewerVersion("1.6.1", "1.6.0"))
+        assertFalse(ApkUpdater.isNewerVersion("1.6.0-beta.1", "1.6.0-beta.1"))
+        assertFalse(ApkUpdater.isNewerVersion("1.6.0-beta.1", "1.6.0-beta.2"))
+        assertEquals(
+            "1.6.0-beta.2",
+            ApkUpdater.extractVersionFromApkFilename("QuarkDriveLite-1.6.0-beta.2-Android-universal.apk"),
+        )
+        val hex = "a".repeat(64)
+        val sums = "$hex  QuarkDriveLite-1.6.0-beta.2-Android-universal.apk\n"
+        assertEquals(hex, ApkUpdater.parseSha256Sums(sums, "QuarkDriveLite-1.6.0-beta.2-Android-universal.apk"))
+        assertEquals("", ApkUpdater.parseSha256Sums(sums, "other.apk"))
+    }
+
+    @Test
+    fun hubBannerPopupFeedbackAndChatModelsParseCleanly() {
+        val updJson = JSONObject(
+            """
+            {
+              "currentVersion": "1.6.0-beta.1",
+              "latestVersion": "1.6.0-beta.2",
+              "hasUpdate": true,
+              "liveBanner": { "enabled": true, "id": "b1", "level": "warn", "text": "测试公告", "dismissible": true, "ctaLabel": "查看", "ctaAction": "update" },
+              "popup": { "enabled": true, "id": "p1", "title": "重要提醒", "body": "请升级", "dismissible": true }
+            }
+            """.trimIndent(),
+        )
+        val chk = HubUpdateCheck.fromHubJson(updJson, "1.6.0-beta.1")
+        assertTrue(chk.hasUpdate)
+        assertEquals("测试公告", HubLiveBanner.fromUpdateJson(updJson)?.text)
+        assertEquals("重要提醒", HubPopup.fromUpdateJson(updJson)?.title)
+
+        val fbs = FeedbackItem.listFromJson(
+            JSONArray("""[{"id":"42","category":"download","status":"replied","message":"下载慢","adminReply":"已修复","replies":[{"id":"1","role":"admin","message":"请升级"}]}]"""),
+        )
+        assertEquals(1, fbs.size)
+        assertEquals("42", fbs[0].id)
+        assertEquals(1, fbs[0].replies.size)
+
+        val chat = ChatConfigStatus.fromJson(JSONObject("""{"configured":true,"baseUrl":"https://api.deepseek.com/v1","model":"deepseek-chat"}"""))
+        assertTrue(chat.configured)
+        val hist = ChatHistoryEntry.listFromJson(JSONArray("""[{"role":"user","content":"找大文件"},{"role":"tool","content":"ignored"},{"role":"assistant","content":"已找到"}]"""))
+        assertEquals(2, hist.size)
     }
 }

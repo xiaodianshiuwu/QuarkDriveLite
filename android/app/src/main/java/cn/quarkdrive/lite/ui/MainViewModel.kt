@@ -1,6 +1,7 @@
 package cn.quarkdrive.lite.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +9,7 @@ import cn.quarkdrive.lite.QuarkApplication
 import cn.quarkdrive.lite.bridge.QuarkApiException
 import cn.quarkdrive.lite.data.*
 import cn.quarkdrive.lite.service.TransferForegroundService
+import cn.quarkdrive.lite.storage.ApkUpdater
 import cn.quarkdrive.lite.storage.PublicExportResult
 import cn.quarkdrive.lite.storage.ShareLinkDetector
 import kotlinx.coroutines.Job
@@ -80,16 +82,47 @@ data class CloudToolsUiState(
     val error: String? = null,
 )
 
+data class HubUiState(
+    val config: HubConfigInfo = HubConfigInfo(),
+    val updateCheck: HubUpdateCheck? = null,
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadPercent: Int = 0,
+    val downloadStatus: String = "",
+    val downloadedApkPath: String = "",
+    val activeBanner: HubLiveBanner? = null,
+    val activePopup: HubPopup? = null,
+    val updateBannerDismissed: Boolean = false,
+    val feedbackItems: List<FeedbackItem> = emptyList(),
+    val feedbackLoading: Boolean = false,
+    val feedbackSubmitting: Boolean = false,
+    val coupon: CouponInfo = CouponInfo(),
+)
+
+data class ChatUiState(
+    val status: ChatConfigStatus = ChatConfigStatus(),
+    val messages: List<ChatHistoryEntry> = emptyList(),
+    val sending: Boolean = false,
+    val error: String? = null,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as QuarkApplication
     val repo = app.repository
     val storage = app.storageHelper
+    private val hubPrefs = app.getSharedPreferences("qdl_hub_prefs", Context.MODE_PRIVATE)
 
     val appInfo: StateFlow<AppInfo> = repo.appInfo
     val auth: StateFlow<AuthStatus> = repo.auth
     val settings: StateFlow<JSONObject> = repo.settings
     val transfers: StateFlow<List<TransferTask>> = repo.transfers
     val transferSummary: StateFlow<TransferSummary> = repo.transferSummary
+
+    private val _hubUi = MutableStateFlow(HubUiState())
+    val hubUi: StateFlow<HubUiState> = _hubUi.asStateFlow()
+
+    private val _chatUi = MutableStateFlow(ChatUiState())
+    val chatUi: StateFlow<ChatUiState> = _chatUi.asStateFlow()
 
     private val _initialized = MutableStateFlow(false)
     val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
@@ -147,8 +180,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess {
                 _initialized.value = true
                 startTransferPolling()
+                refreshHubConfigAndCheckSilent()
                 if (repo.auth.value.loggedIn) {
                     loadDirectory("0", resetBreadcrumbs = true)
+                    refreshCoupon()
                 }
             }.onFailure { err ->
                 _initError.value = err.message ?: "Rust 内核启动失败"
@@ -1003,6 +1038,370 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeCloudToolsModal() {
         _cloudTools.value = CloudToolsUiState()
+    }
+
+    fun openFeedbackCenter() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "feedback")
+        refreshFeedback()
+    }
+
+    fun openAiAssistant() {
+        _cloudTools.value = CloudToolsUiState(activeModal = "ai_chat")
+        refreshChatState()
+    }
+
+    // ---- Hub: Announcements, 1-Click Update & Feedback ----
+
+    private fun refreshHubConfigAndCheckSilent() {
+        viewModelScope.launch {
+            val cfg = runCatching { repo.hubConfig() }.getOrElse { HubConfigInfo() }
+            _hubUi.update { it.copy(config = cfg) }
+            checkForUpdates(silent = true)
+        }
+    }
+
+    fun setHubOptIn(optIn: Boolean, includeTelemetry: Boolean) {
+        viewModelScope.launch {
+            runCatching { repo.hubSetOptIn(optIn, includeTelemetry) }
+                .onSuccess { cfg ->
+                    _hubUi.update { it.copy(config = cfg) }
+                    if (cfg.optIn) checkForUpdates(silent = true)
+                }
+                .onFailure { toast(it.message ?: "保存服务器连接设置失败") }
+        }
+    }
+
+    fun checkForUpdates(silent: Boolean) {
+        if (_hubUi.value.checking) return
+        viewModelScope.launch {
+            _hubUi.update { it.copy(checking = true) }
+            val currentVer = appInfo.value.version.ifBlank { "1.6.0-beta.2" }
+            val isBeta = currentVer.contains("beta", ignoreCase = true)
+
+            var hubRes: HubUpdateCheck? = null
+            val cfg = runCatching { repo.hubConfig() }.getOrElse { _hubUi.value.config }
+            _hubUi.update { it.copy(config = cfg) }
+            if (cfg.configured && cfg.optIn) {
+                hubRes = runCatching { repo.hubCheckUpdate(background = silent) }.getOrNull()
+            }
+
+            // Also inspect GitHub Releases for Android-specific hotfix APKs so Android-only releases
+            // can always be discovered & verified with SHA256SUMS.txt without touching Desktop Hub feeds.
+            val ghRel = runCatching {
+                ApkUpdater.fetchLatestGitHubAndroidRelease(includePrerelease = isBeta || cfg.channel == "beta")
+            }.getOrNull()
+
+            val merged = mergeAndroidUpdateResult(currentVer, hubRes, ghRel)
+            if (merged != null) {
+                val dismissedBannerId = hubPrefs.getString("dismissed_banner_id", "").orEmpty()
+                val dismissedPopupId = hubPrefs.getString("dismissed_popup_id", "").orEmpty()
+                val banner = merged.liveBanner?.takeIf { !it.dismissible || it.id != dismissedBannerId }
+                val popup = merged.popup?.takeIf { !it.dismissible || it.id != dismissedPopupId }
+                _hubUi.update {
+                    it.copy(
+                        checking = false,
+                        updateCheck = merged,
+                        activeBanner = banner,
+                        activePopup = popup,
+                        updateBannerDismissed = if (merged.hasUpdate && merged.latestVersion != it.updateCheck?.latestVersion) false else it.updateBannerDismissed,
+                    )
+                }
+                if (!silent) {
+                    if (merged.hasUpdate) {
+                        toast("发现 Android 新版本 v${merged.latestVersion}，可一键下载并安装")
+                    } else {
+                        toast("当前 v$currentVer 已是最新 Android 版本")
+                    }
+                }
+            } else {
+                _hubUi.update { it.copy(checking = false) }
+                if (!silent) toast("检查更新失败，请检查网络连接后重试")
+            }
+        }
+    }
+
+    private fun mergeAndroidUpdateResult(
+        currentVer: String,
+        hub: HubUpdateCheck?,
+        gh: cn.quarkdrive.lite.storage.GitHubAndroidRelease?,
+    ): HubUpdateCheck? {
+        if (hub == null && gh == null) return null
+        val hubHasApk = hub?.recommendedAsset?.filename?.endsWith(".apk", ignoreCase = true) == true
+        val ghNewer = gh != null && ApkUpdater.isNewerVersion(gh.version, currentVer)
+        val hubNewer = hub != null && (hub.hasUpdate || ApkUpdater.isNewerVersion(hub.latestVersion, currentVer))
+
+        val preferGh = gh != null && (
+            !hubHasApk ||
+                ApkUpdater.isNewerVersion(gh.version, hub.latestVersion.ifBlank { currentVer })
+            )
+        return if (preferGh) {
+            HubUpdateCheck(
+                currentVersion = currentVer,
+                latestVersion = gh.version,
+                hasUpdate = ghNewer,
+                forceUpgrade = hub?.forceUpgrade == true,
+                changelog = gh.changelog.ifBlank { hub?.changelog.orEmpty() },
+                releaseUrl = gh.htmlUrl,
+                recommendedAsset = HubUpdateAsset(
+                    assetKey = "android-universal-apk",
+                    filename = gh.apkFilename,
+                    url = gh.apkDownloadUrl,
+                    sha256 = gh.expectedSha256,
+                    size = gh.apkSize,
+                    fromHub = false,
+                ),
+                liveBanner = hub?.liveBanner,
+                popup = hub?.popup,
+                verifiedByHub = hub?.verifiedByHub == true,
+            )
+        } else {
+            hub?.copy(hasUpdate = hubNewer)
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val state = _hubUi.value
+        val upd = state.updateCheck ?: run {
+            checkForUpdates(silent = false)
+            return
+        }
+        val asset = upd.recommendedAsset
+        if (asset == null) {
+            toast("未检测到可直链下载的 APK，请前往 GitHub Releases 获取")
+            return
+        }
+        if (state.downloading) return
+        viewModelScope.launch {
+            _hubUi.update {
+                it.copy(
+                    downloading = true,
+                    downloadPercent = 0,
+                    downloadStatus = "正在准备下载 ${asset.filename}…",
+                )
+            }
+            val updateDir = ApkUpdater.updateDir(app)
+            val result = runCatching {
+                if (asset.fromHub) {
+                    val pollJob = viewModelScope.launch {
+                        while (isActive) {
+                            runCatching { repo.hubUpdateProgress() }.getOrNull()?.let { p ->
+                                val pct = p.optInt("percent", 0).coerceIn(0, 100)
+                                _hubUi.update { st ->
+                                    st.copy(
+                                        downloadPercent = pct,
+                                        downloadStatus = "正在从作者服务器下载并验签 ($pct%)…",
+                                    )
+                                }
+                            }
+                            delay(250L)
+                        }
+                    }
+                    try {
+                        val res = repo.hubDownloadUpdate(asset.assetKey, updateDir.absolutePath)
+                        val path = res.optString("path", "")
+                        require(path.isNotBlank()) { "更新包下载返回路径为空" }
+                        File(path)
+                    } finally {
+                        pollJob.cancel()
+                    }
+                } else {
+                    ApkUpdater.downloadAndVerifyApk(
+                        context = app,
+                        downloadUrl = asset.url,
+                        filename = asset.filename,
+                        expectedSha256 = asset.sha256,
+                    ) { downloaded, total, pct ->
+                        val status = if (total > 0L) {
+                            "正在下载 ${Formatters.bytes(downloaded)} / ${Formatters.bytes(total)} ($pct%)"
+                        } else {
+                            "正在下载 ${Formatters.bytes(downloaded)}…"
+                        }
+                        _hubUi.update { it.copy(downloadPercent = pct, downloadStatus = status) }
+                    }
+                }
+            }
+            result.onSuccess { apkFile ->
+                _hubUi.update {
+                    it.copy(
+                        downloading = false,
+                        downloadPercent = 100,
+                        downloadStatus = "已通过 SHA-256 校验，正在拉起系统安装器…",
+                        downloadedApkPath = apkFile.absolutePath,
+                    )
+                }
+                ApkUpdater.launchInstall(app, apkFile)
+                    .onFailure { err -> toast(err.message ?: "无法拉起系统安装器") }
+            }.onFailure { err ->
+                _hubUi.update {
+                    it.copy(
+                        downloading = false,
+                        downloadPercent = 0,
+                        downloadStatus = "下载失败：${err.message}",
+                    )
+                }
+                toast("更新下载失败：${err.message}")
+            }
+        }
+    }
+
+    fun dismissLiveBanner(id: String) {
+        hubPrefs.edit().putString("dismissed_banner_id", id).apply()
+        _hubUi.update { it.copy(activeBanner = null) }
+    }
+
+    fun dismissPopup(id: String) {
+        hubPrefs.edit().putString("dismissed_popup_id", id).apply()
+        _hubUi.update { it.copy(activePopup = null) }
+    }
+
+    fun dismissUpdateBanner() {
+        _hubUi.update { it.copy(updateBannerDismissed = true) }
+    }
+
+    fun refreshFeedback() {
+        viewModelScope.launch {
+            _hubUi.update { it.copy(feedbackLoading = true) }
+            runCatching { repo.listFeedback() }
+                .onSuccess { items -> _hubUi.update { it.copy(feedbackLoading = false, feedbackItems = items) } }
+                .onFailure { err ->
+                    _hubUi.update { it.copy(feedbackLoading = false) }
+                    toast(err.message ?: "加载反馈记录失败")
+                }
+        }
+    }
+
+    fun submitFeedback(
+        category: String,
+        message: String,
+        contact: String,
+        includeLogs: Boolean,
+        onSubmitted: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            _hubUi.update { it.copy(feedbackSubmitting = true) }
+            runCatching { repo.submitFeedback(category, message, contact, includeLogs) }
+                .onSuccess { res ->
+                    _hubUi.update { it.copy(feedbackSubmitting = false) }
+                    val id = res.optString("id", "")
+                    toast(if (id.isNotBlank()) "反馈已加密送达（编号 #$id）" else "反馈已加密送达")
+                    onSubmitted()
+                    refreshFeedback()
+                }
+                .onFailure { err ->
+                    _hubUi.update { it.copy(feedbackSubmitting = false) }
+                    toast("提交反馈失败：${err.message}")
+                }
+        }
+    }
+
+    fun replyFeedback(feedbackId: String, message: String) {
+        viewModelScope.launch {
+            runCatching { repo.replyFeedback(feedbackId, message) }
+                .onSuccess {
+                    toast("已发送追加回复")
+                    refreshFeedback()
+                }
+                .onFailure { toast("回复失败：${it.message}") }
+        }
+    }
+
+    // ---- AI Assistant ----
+
+    fun refreshChatState() {
+        viewModelScope.launch {
+            runCatching {
+                val st = repo.chatStatus()
+                val hist = repo.chatHistory()
+                st to hist
+            }.onSuccess { (st, hist) ->
+                _chatUi.update { it.copy(status = st, messages = hist, error = null) }
+            }.onFailure { err ->
+                _chatUi.update { it.copy(error = err.message) }
+            }
+        }
+    }
+
+    fun saveChatConfig(baseUrl: String, apiKey: String, model: String, onSaved: () -> Unit) {
+        viewModelScope.launch {
+            runCatching { repo.chatSaveConfig(baseUrl, apiKey, model) }
+                .onSuccess { st ->
+                    _chatUi.update { it.copy(status = st, error = null) }
+                    toast("AI 助手配置已加密保存")
+                    onSaved()
+                }
+                .onFailure { toast("保存配置失败：${it.message}") }
+        }
+    }
+
+    fun testChatConfig(baseUrl: String, apiKey: String, model: String) {
+        viewModelScope.launch {
+            toast("正在测试模型连接…")
+            runCatching { repo.chatTestConnection(baseUrl, apiKey, model) }
+                .onSuccess { toast("模型连接测试通过") }
+                .onFailure { toast("连接失败：${it.message}") }
+        }
+    }
+
+    fun sendChatMessage(text: String) {
+        if (_chatUi.value.sending) return
+        viewModelScope.launch {
+            _chatUi.update {
+                it.copy(
+                    sending = true,
+                    messages = it.messages + ChatHistoryEntry("user", text),
+                )
+            }
+            runCatching { repo.chatSend(text) }
+                .onSuccess {
+                    val hist = runCatching { repo.chatHistory() }.getOrElse { _chatUi.value.messages }
+                    val st = runCatching { repo.chatStatus() }.getOrElse { _chatUi.value.status }
+                    _chatUi.update { it.copy(sending = false, status = st, messages = hist) }
+                }
+                .onFailure { err ->
+                    _chatUi.update { it.copy(sending = false) }
+                    toast("助手回复失败：${err.message}")
+                    refreshChatState()
+                }
+        }
+    }
+
+    fun clearChatHistory() {
+        viewModelScope.launch {
+            runCatching { repo.chatClear() }
+                .onSuccess {
+                    _chatUi.update { it.copy(messages = emptyList()) }
+                    toast("已清空对话记录")
+                }
+                .onFailure { toast("清空失败：${it.message}") }
+        }
+    }
+
+    fun cancelChat() {
+        viewModelScope.launch {
+            runCatching { repo.chatCancel() }
+            _chatUi.update { it.copy(sending = false) }
+        }
+    }
+
+    // ---- Download Accel Coupon ----
+
+    fun refreshCoupon() {
+        viewModelScope.launch {
+            runCatching { repo.checkCoupon() }
+                .onSuccess { c -> _hubUi.update { it.copy(coupon = c) } }
+        }
+    }
+
+    fun consumeCoupon() {
+        val c = _hubUi.value.coupon
+        viewModelScope.launch {
+            runCatching { repo.consumeCoupon(productId = c.productId) }
+                .onSuccess {
+                    toast("极速下载券已激活，正在加速当前下载")
+                    refreshCoupon()
+                }
+                .onFailure { toast("使用加速券失败：${it.message}") }
+        }
     }
 
     fun selectDownloadChannel(fast: Boolean) {

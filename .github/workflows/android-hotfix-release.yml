@@ -112,10 +112,15 @@ jobs:
 
           > 本次更新**仅针对 Android 客户端发布**，桌面端（Windows / macOS / Linux）与 Web 端保持 `v1.6.0-beta.1` 不变、不推送服务器更新。
 
-          ### 修复内容
-          1. **修复 Android 外置存储下载必现「无写入权限 / 发布失败」致命 Bug**：在 `crates/quark-transfer` 中补齐 `target_os = "android"` 的无覆盖发布链路，使用 `SYS_renameat2` 保持 Android 8.0 (API 26) 零高版本符号兼容，并在 Android FUSE/sdcardfs 不支持 `RENAME_NOREPLACE` 时依托独占 `.qkreserve` 锁安全回退重命名；同步为 Android 启用 `posix_fallocate` 预分配。
-          2. **启动下载目录可写性自愈**：Android Rust 内核初始化时实际探测 `downloadDir` 可写性，若不可写自动回退到应用私有可写目录。
-          3. **补齐 Android 8.0–9.0 (API 26–28) 存储权限动态申请与精确导出提示**：按需申请 `WRITE_EXTERNAL_STORAGE`，授权后自动继续导出至系统「下载/QuarkDriveLite」目录，杜绝未授权时静默回退私有目录却误报导出成功的问题（Android 10–16 继续走免权限 `MediaStore.Downloads`）。
+          ### 修复与补齐内容
+          1. **彻底修复 Android 外置存储下载必现「无写入权限 / 发布失败」致命 Bug**：在 `crates/quark-transfer` 中补齐 `target_os = "android"` 无覆盖发布链路（`SYS_renameat2` 保持 API 26 兼容 + FUSE/sdcardfs 不支持 `RENAME_NOREPLACE` 时依托 `.qkreserve` 独占锁安全回退重命名）；同步为 Android 启用 `posix_fallocate` 与启动 `downloadDir` 可写性自愈。
+          2. **补齐 Android 8.0–9.0 (API 26–28) 存储权限动态申请与精确导出提示**：按需请求 `WRITE_EXTERNAL_STORAGE`，授权后自动继续导出至系统「下载/QuarkDriveLite」目录，消除未授权时的假成功提示（Android 10–16 继续走免权限 `MediaStore.Downloads`）。
+          3. **全量对齐 PC 端核心服务与交互能力**：
+             - **实时公告横幅与独立弹窗**：对接作者服务器 `liveBanner` / `notice` / `popup`，支持关闭去重与 CTA 一键跳转；
+             - **应用内一键更新（Hub 验签 + GitHub Releases `SHA256SUMS.txt` 强校验兜底）**：实时进度下载、SHA-256 校验、自动引导未知来源安装权限并拉起系统安装器；
+             - **意见反馈中心**：支持分类提交、可选附带脱敏诊断日志、查看作者回复与追问；
+             - **AI 网盘助手（`quark-agent`）**：接入 OpenAI 兼容模型配置、连接测试与多轮网盘工具对话；
+             - **极速下载券**：传输页自动检测并支持一键激活加速。
           """
           open("release-notes.md", "w", encoding="utf-8").write("\n".join(l.lstrip() for l in notes.splitlines()) + "\n")
           PYEOF

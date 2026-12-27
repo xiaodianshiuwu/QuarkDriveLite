@@ -39,6 +39,8 @@ fun CloudToolsOverlay(
         "archive" -> CloudArchiveScreen(state, vm)
         "features" -> FeatureManagerScreen(vm)
         "diagnostics" -> DiagnosticsScreen(state, vm)
+        "feedback" -> FeedbackCenterScreen(vm)
+        "ai_chat" -> AiAssistantScreen(vm)
     }
 }
 

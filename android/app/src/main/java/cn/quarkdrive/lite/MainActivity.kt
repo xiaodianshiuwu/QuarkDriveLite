@@ -300,19 +300,22 @@ private fun QuarkDriveAppRoot(
                         }
                         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                             Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPad ->
-                                Box(modifier = Modifier.fillMaxSize().padding(bottom = innerPad.calculateBottomPadding())) {
-                                    when (activeTab) {
-                                        MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
-                                            vm = vm,
-                                            onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
-                                            onPickUploadMedia = {
-                                                mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                                            },
-                                            onPickUploadFolder = { folderPicker.launch(null) },
-                                        )
-                                        MainTab.TRANSFERS -> TransfersScreen(vm = vm)
-                                        MainTab.SHARE -> ShareScreen(vm = vm)
-                                        MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                                Column(modifier = Modifier.fillMaxSize().padding(bottom = innerPad.calculateBottomPadding())) {
+                                    Box(modifier = Modifier.statusBarsPadding()) { HubGlobalBanners(vm) }
+                                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                        when (activeTab) {
+                                            MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
+                                                vm = vm,
+                                                onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
+                                                onPickUploadMedia = {
+                                                    mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                                },
+                                                onPickUploadFolder = { folderPicker.launch(null) },
+                                            )
+                                            MainTab.TRANSFERS -> TransfersScreen(vm = vm)
+                                            MainTab.SHARE -> ShareScreen(vm = vm)
+                                            MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                                        }
                                     }
                                 }
                             }
@@ -352,19 +355,22 @@ private fun QuarkDriveAppRoot(
                             }
                         },
                     ) { outerPadding ->
-                        Box(modifier = Modifier.fillMaxSize().padding(bottom = outerPadding.calculateBottomPadding())) {
-                            when (activeTab) {
-                                MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
-                                    vm = vm,
-                                    onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
-                                    onPickUploadMedia = {
-                                        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                                    },
-                                    onPickUploadFolder = { folderPicker.launch(null) },
-                                )
-                                MainTab.TRANSFERS -> TransfersScreen(vm = vm)
-                                MainTab.SHARE -> ShareScreen(vm = vm)
-                                MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                        Column(modifier = Modifier.fillMaxSize().padding(bottom = outerPadding.calculateBottomPadding())) {
+                            Box(modifier = Modifier.statusBarsPadding()) { HubGlobalBanners(vm) }
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                when (activeTab) {
+                                    MainTab.FILES -> if (atHome) A1Home(vm, { visit(it) }, { filePicker.launch(arrayOf("*/*")) }) else FilesScreen(
+                                        vm = vm,
+                                        onPickUploadFiles = { filePicker.launch(arrayOf("*/*")) },
+                                        onPickUploadMedia = {
+                                            mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                        },
+                                        onPickUploadFolder = { folderPicker.launch(null) },
+                                    )
+                                    MainTab.TRANSFERS -> TransfersScreen(vm = vm)
+                                    MainTab.SHARE -> ShareScreen(vm = vm)
+                                    MainTab.SETTINGS -> SettingsScreen(vm = vm)
+                                }
                             }
                         }
                     }

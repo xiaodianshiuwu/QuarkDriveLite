@@ -58,6 +58,7 @@ struct BridgeState {
     staging_dir: PathBuf,
     media_port: u16,
     media_token: String,
+    update_progress: Arc<Mutex<Value>>,
     _lock: std::fs::File,
 }
 
@@ -296,6 +297,7 @@ impl AndroidBridge {
             let agent = AgentModule::new(core.clone(), transfers.clone());
             let features = FeatureSettings::new(core.clone(), agent.clone(), Surface::Desktop);
             features.restore().await;
+            let _ = agent.restore().await;
 
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -318,6 +320,7 @@ impl AndroidBridge {
                 staging_dir,
                 media_port,
                 media_token,
+                update_progress: Arc::new(Mutex::new(json!({ "phase": "idle", "percent": 0 }))),
                 _lock: lock_file,
             });
 
@@ -660,6 +663,43 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
         "hub.checkUpdate" => Ok(sanitize_android_hub_payload(
             state.hub.check_update(VERSION).await?,
         )),
+        "hub.downloadUpdate" => {
+            let asset_key = params["assetKey"].as_str();
+            let local_dir = params["localDir"].as_str();
+            let progress_slot = state.update_progress.clone();
+            if let Ok(mut guard) = progress_slot.lock() {
+                *guard = json!({ "phase": "starting", "percent": 0, "downloaded": 0, "total": 0 });
+            }
+            let res = state
+                .hub
+                .download_update(VERSION, asset_key, local_dir, move |prog| {
+                    if let Ok(mut guard) = progress_slot.lock() {
+                        *guard = prog;
+                    }
+                })
+                .await;
+            if let Ok(ref ok) = res {
+                if let Ok(mut guard) = state.update_progress.lock() {
+                    *guard = json!({
+                        "phase": "done",
+                        "percent": 100,
+                        "path": ok["path"],
+                        "filename": ok["filename"],
+                    });
+                }
+            } else if let Ok(mut guard) = state.update_progress.lock() {
+                *guard = json!({ "phase": "error", "percent": 0 });
+            }
+            res
+        }
+        "hub.updateProgress" => {
+            let snapshot = state
+                .update_progress
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| json!({ "phase": "idle", "percent": 0 }));
+            Ok(snapshot)
+        }
         "hub.sendTelemetry" => state.hub.send_telemetry(VERSION, params).await,
         "hub.submitFeedback" => state.hub.submit_feedback(VERSION, params).await,
         "hub.listFeedback" => state.hub.list_feedback_paged(params).await,
@@ -671,6 +711,10 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
         "hub.recordEvent" => {
             quark_core::diagnostics::record_renderer_event(&state.hub, &params);
             Ok(json!({ "ok": true }))
+        }
+        _ if method.starts_with("agent.") || method.starts_with("chat.") => {
+            let _guard = state.account.read().await;
+            state.agent.call(method, params, None).await
         }
         _ if matches!(
             method,

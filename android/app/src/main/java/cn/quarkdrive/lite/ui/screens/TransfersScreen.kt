@@ -35,6 +35,7 @@ fun TransfersScreen(vm: MainViewModel) {
     val summary by vm.transferSummary.collectAsState()
     val settings by vm.settings.collectAsState()
     val appInfo by vm.appInfo.collectAsState()
+    val hub by vm.hubUi.collectAsState()
     var filterTab by remember { mutableIntStateOf(0) } // 0=进行中, 1=已完成, 2=全部
     var keepAliveGuide by remember { mutableStateOf(BackgroundKeepAliveHelper.inspect(context)) }
     var keepAliveHintDismissed by remember { mutableStateOf(false) }
@@ -111,6 +112,35 @@ fun TransfersScreen(vm: MainViewModel) {
                             "当前构建未启用内置传输引擎，仅队列与断点管理可用。",
                             style = MaterialTheme.typography.bodySmall,
                         )
+                    }
+                }
+            }
+
+            if (hub.coupon.qualified && !hub.coupon.active) {
+                Surface(
+                    color = QuarkGreen.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = QuarkGreen, modifier = Modifier.size(18.dp))
+                        Text(
+                            "检测到可用极速下载券，点击可立即加速当前下载",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { vm.consumeCoupon() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("一键加速", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }

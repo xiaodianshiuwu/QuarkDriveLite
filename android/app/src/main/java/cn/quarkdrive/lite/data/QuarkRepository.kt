@@ -509,4 +509,115 @@ class QuarkRepository {
             )
         }
     }
+
+    // ---- Hub: Config, Announcements, Updates & Feedback ----
+
+    suspend fun hubConfig(): HubConfigInfo =
+        HubConfigInfo.fromJson(QuarkNativeBridge.callObject("hub.config"))
+
+    suspend fun hubSetOptIn(optIn: Boolean, includeTelemetry: Boolean): HubConfigInfo =
+        HubConfigInfo.fromJson(
+            QuarkNativeBridge.callObject(
+                "hub.setOptIn",
+                JSONObject().put("optIn", optIn).put("includeTelemetry", includeTelemetry),
+            ),
+        )
+
+    suspend fun hubCheckUpdate(background: Boolean = false): HubUpdateCheck =
+        HubUpdateCheck.fromHubJson(
+            QuarkNativeBridge.callObject("hub.checkUpdate", JSONObject().put("background", background)),
+            _appInfo.value.version,
+        )
+
+    suspend fun hubDownloadUpdate(assetKey: String?, localDir: String): JSONObject {
+        val params = JSONObject().put("localDir", localDir)
+        if (!assetKey.isNullOrBlank()) params.put("assetKey", assetKey)
+        return QuarkNativeBridge.callObject("hub.downloadUpdate", params)
+    }
+
+    suspend fun hubUpdateProgress(): JSONObject =
+        QuarkNativeBridge.callObject("hub.updateProgress")
+
+    suspend fun listFeedback(limit: Int = 20): List<FeedbackItem> {
+        val res = QuarkNativeBridge.callObject("hub.listFeedback", JSONObject().put("limit", limit))
+        return FeedbackItem.listFromJson(res.optJSONArray("items"))
+    }
+
+    suspend fun submitFeedback(
+        category: String,
+        message: String,
+        contact: String,
+        includeLogs: Boolean,
+    ): JSONObject = QuarkNativeBridge.callObject(
+        "hub.submitFeedback",
+        JSONObject()
+            .put("category", category)
+            .put("message", message)
+            .put("contact", contact)
+            .put("includeLogs", includeLogs),
+    )
+
+    suspend fun replyFeedback(feedbackId: String, message: String): JSONObject =
+        QuarkNativeBridge.callObject(
+            "hub.replyFeedback",
+            JSONObject().put("feedbackId", feedbackId).put("message", message),
+        )
+
+    // ---- AI Assistant (quark-agent) ----
+
+    suspend fun chatStatus(): ChatConfigStatus =
+        ChatConfigStatus.fromJson(QuarkNativeBridge.callObject("chat.status"))
+
+    suspend fun chatSaveConfig(baseUrl: String, apiKey: String, model: String): ChatConfigStatus {
+        val params = JSONObject()
+            .put("baseUrl", baseUrl.trim())
+            .put("model", model.trim())
+        if (apiKey.isNotBlank()) params.put("apiKey", apiKey.trim())
+        return ChatConfigStatus.fromJson(QuarkNativeBridge.callObject("chat.saveConfig", params))
+    }
+
+    suspend fun chatClearConfig(): ChatConfigStatus =
+        ChatConfigStatus.fromJson(QuarkNativeBridge.callObject("chat.clearConfig"))
+
+    suspend fun chatTestConnection(baseUrl: String, apiKey: String, model: String): JSONObject {
+        val params = JSONObject()
+            .put("baseUrl", baseUrl.trim())
+            .put("model", model.trim())
+        if (apiKey.isNotBlank()) params.put("apiKey", apiKey.trim())
+        return QuarkNativeBridge.callObject("chat.test", params)
+    }
+
+    suspend fun chatHistory(limit: Int = 60): List<ChatHistoryEntry> {
+        val res = QuarkNativeBridge.callAny("chat.history", JSONObject().put("limit", limit))
+        val arr = when (res) {
+            is JSONArray -> res
+            is JSONObject -> res.optJSONArray("items") ?: res.optJSONArray("messages")
+            else -> null
+        }
+        return ChatHistoryEntry.listFromJson(arr)
+    }
+
+    suspend fun chatSend(text: String): JSONObject =
+        QuarkNativeBridge.callObject("chat.send", JSONObject().put("text", text))
+
+    suspend fun chatClear() {
+        QuarkNativeBridge.callAny("chat.clear")
+    }
+
+    suspend fun chatCancel() {
+        QuarkNativeBridge.callAny("chat.cancel")
+    }
+
+    // ---- Download Accel Coupon ----
+
+    suspend fun checkCoupon(): CouponInfo =
+        CouponInfo.fromJson(QuarkNativeBridge.callObject("coupon.check"))
+
+    suspend fun consumeCoupon(productId: String = "", taskId: String = ""): JSONObject {
+        val params = JSONObject()
+        if (productId.isNotBlank()) params.put("productId", productId)
+        if (taskId.isNotBlank()) params.put("taskId", taskId)
+        return QuarkNativeBridge.callObject("coupon.consume", params)
+    }
 }
+
