@@ -163,7 +163,6 @@
     delete api.app.quit;
     delete api.app.scheduleProfileMove;
     delete api.app.openView;
-    delete api.clipboard.writeText;
     delete api.hub.installUpdate;
     delete api.hub.downloadUpdate;
     delete api.hub.applyUiHotfix;

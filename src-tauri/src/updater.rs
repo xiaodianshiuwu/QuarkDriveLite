@@ -523,6 +523,25 @@ fn linux_package_owner(exe: &std::path::Path) -> Option<&'static str> {
             }
         }
     }
+    for pacman_bin in ["/usr/bin/pacman", "/bin/pacman"] {
+        if std::path::Path::new(pacman_bin).is_file() {
+            if let Ok(out) = std::process::Command::new(pacman_bin)
+                .args(["-Qoq"])
+                .arg(exe)
+                .output()
+            {
+                if out.status.success() {
+                    let owner = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if matches!(
+                        owner.as_str(),
+                        "quark-drive-lite" | "quark-drive-lite-bin" | "quark-drive-lite-git"
+                    ) {
+                        return Some("aur");
+                    }
+                }
+            }
+        }
+    }
     None
 }
 

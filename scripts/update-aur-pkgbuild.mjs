@@ -17,6 +17,7 @@ const DESKTOP_DEPENDS = [
   'gtk3',
   'webkit2gtk-4.1',
   'glib2',
+  'glib-networking',
   'glibc',
   'cairo',
   'gdk-pixbuf2',
@@ -27,6 +28,8 @@ const DESKTOP_DEPENDS = [
 
 const DESKTOP_OPTDEPENDS = [
   'xdg-desktop-portal: native file picker and desktop integration',
+  'gst-plugins-good: in-app WebKitGTK audio and video playback',
+  'gst-libav: H.264/MP4 decoding for in-app video preview',
 ];
 
 /**

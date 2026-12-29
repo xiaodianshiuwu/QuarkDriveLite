@@ -350,13 +350,19 @@ window.QDLFeatureFactories.author = function (context, signal) {
       var hasRec = !!(res && res.recommendedAsset && res.recommendedAsset.filename);
       var autoInstall = canInstallHubUpdate(res);
       var isAppImagePkg = !!(res && (res.installType === 'appimage' || /^linux-.*-appimage$/i.test(res.recommendedAssetKey || '')));
+      var isAurPkg = !!(res && res.installType === 'aur');
+      var isDockerPkg = !!(res && res.installType === 'docker');
       if (el.hubUpdateSummary) {
         el.hubUpdateSummary.textContent = res.hasUpdate
           ? (hasRec
             ? ('发现新版本 v' + res.latestVersion + '，已通过 Ed25519 签名验证，' + (autoInstall ? '可一键下载并安装。' : '可直接下载。'))
-            : (isAppImagePkg
-              ? ('发现新版本 v' + res.latestVersion + '（已验签）。Linux AppImage 便携版请前往 GitHub Releases 下载最新 .AppImage 覆盖升级。')
-              : ('发现新版本 v' + res.latestVersion + '（已验签），请前往 GitHub Releases 下载对应系统安装包。')))
+            : (isAurPkg
+              ? ('发现新版本 v' + res.latestVersion + '（已验签）。Arch Linux (AUR) 请执行 yay -Syu quark-drive-lite-bin 或 paru -Syu 升级。')
+              : isDockerPkg
+                ? ('发现新版本 v' + res.latestVersion + '（已验签）。Docker 部署请在宿主机执行 docker compose pull && docker compose up -d 升级。')
+                : isAppImagePkg
+                  ? ('发现新版本 v' + res.latestVersion + '（已验签）。Linux AppImage 便携版请前往 GitHub Releases 下载最新 .AppImage 覆盖升级。')
+                  : ('发现新版本 v' + res.latestVersion + '（已验签），请前往 GitHub Releases 下载对应系统安装包。')))
           : (rollback
             ? ('当前测试版 v' + res.currentVersion + ' 已紧急撤回，建议立即切换回稳定版 v' + res.latestVersion + '。')
             : (channelSwitch

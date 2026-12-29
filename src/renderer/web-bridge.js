@@ -79,7 +79,7 @@
     if (response.status === 401 && retry !== false) {
       if (!access) {
         var waitStarted = performance.now();
-        access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取，不要分享给他人。', async function (key) {
+        access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取（Docker 部署可查看容器日志或 QDL_WEB_ACCESS_KEY 环境变量），切勿分享给他人。', async function (key) {
           await request('/api/access', json({ key: key }), false);
           return true;
         }).finally(function () {
@@ -207,11 +207,11 @@
           return;
         }
         if (upload.status >= 200 && upload.status < 300 && data.path) resolve(data);
-        else reject(data.error || { code: 'HTTP_' + upload.status, message: 'Linux 主机未接收文件' });
+        else reject(data.error || { code: 'HTTP_' + upload.status, message: '服务端未接收文件' });
       };
-      upload.onerror = function () { cleanup(); reject({ code: 'NETWORK', message: '浏览器到 Linux 主机的上传已中断' }); };
-      upload.onabort = function () { cleanup(); reject({ code: 'ABORTED', message: '已取消发送到 Linux 主机' }); };
-      upload.ontimeout = function () { cleanup(); reject({ code: 'TIMEOUT', message: '发送到 Linux 主机超时' }); };
+      upload.onerror = function () { cleanup(); reject({ code: 'NETWORK', message: '浏览器到服务端的上传已中断' }); };
+      upload.onabort = function () { cleanup(); reject({ code: 'ABORTED', message: '已取消发送到服务端' }); };
+      upload.ontimeout = function () { cleanup(); reject({ code: 'TIMEOUT', message: '发送到服务端超时' }); };
       if (signal) {
         onAbortSignal = function () { upload.abort(); };
         signal.addEventListener('abort', onAbortSignal, { once: true });
@@ -268,9 +268,9 @@
     status.className = 'web-stage-status';
     status.setAttribute('role', 'status');
     var label = document.createElement('span');
-    label.textContent = '正在发送到 Linux 主机';
+    label.textContent = '正在发送到服务端';
     var progress = document.createElement('progress');
-    progress.setAttribute('aria-label', '正在发送到 Linux 主机');
+    progress.setAttribute('aria-label', '正在发送到服务端');
     progress.max = files.reduce(function (sum, item) {
       var f = item && item.file ? item.file : item;
       return sum + (f && f.size ? f.size : 0);
@@ -404,6 +404,33 @@
         }
       } catch (_) {}
       return { text: '' };
+    }
+    if (method === 'clipboard.writeText') {
+      var textToCopy = String(params.text == null ? '' : params.text);
+      if (!textToCopy) return { ok: false };
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(textToCopy);
+          return { ok: true };
+        }
+      } catch (_) {}
+      // Plain HTTP LAN/Docker origins do not expose navigator.clipboard; fall back to execCommand.
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = textToCopy;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        var copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+        ta.remove();
+        return { ok: !!copied };
+      } catch (_) {
+        return { ok: false };
+      }
     }
     if (method === 'auth.login') {
       return await secret('登录夸克', '输入你自己的夸克登录 Cookie 或 Cookie JSON，服务端会校验后保存。', function (cookie) {

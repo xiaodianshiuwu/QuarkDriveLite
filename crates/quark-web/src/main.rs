@@ -1144,6 +1144,13 @@ impl State {
                 let mut result = self.hub.check_update(VERSION).await?;
                 result["recommendedAsset"] = Value::Null;
                 result["recommendedAssetKey"] = Value::Null;
+                result["installType"] = json!(if env_flag_enabled("QDL_WEB_CONTAINER")
+                    || Path::new("/.dockerenv").exists()
+                {
+                    "docker"
+                } else {
+                    "web"
+                });
                 result["hasUiHotfix"] = Value::Bool(false); // The Web UI is embedded in the server binary.
                 Ok(result)
             }

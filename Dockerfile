@@ -5,7 +5,7 @@
 ARG RUST_VERSION=1.98
 FROM rust:${RUST_VERSION}-alpine AS builder
 
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache build-base musl-dev
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -38,6 +38,7 @@ RUN chmod 0755 /usr/local/bin/quark-web /usr/local/bin/docker-entrypoint.sh
 
 ENV QDL_WEB_BIND=0.0.0.0 \
     QDL_WEB_PORT=8787 \
+    QDL_WEB_CONTAINER=1 \
     QK_PROFILE_DIR=/data \
     QDL_WEB_DOWNLOAD_DIR=/downloads \
     PUID=1000 \
@@ -48,6 +49,6 @@ EXPOSE 8787
 VOLUME ["/data", "/downloads"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- "http://127.0.0.1:${QDL_WEB_PORT:-8787}/healthz" >/dev/null || exit 1
+    CMD sh -c 'h="${QDL_WEB_BIND:-127.0.0.1}"; case "$h" in 0.0.0.0|"") h=127.0.0.1 ;; ::) h="[::1]" ;; *:*) h="[$h]" ;; esac; wget -qO- "http://${h}:${QDL_WEB_PORT:-8787}/healthz" >/dev/null' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

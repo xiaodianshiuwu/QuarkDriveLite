@@ -284,6 +284,9 @@ window.QDLCoreModules.hub = function (ctx) {
     }
     var rec = actionable && info.recommendedAsset && info.recommendedAsset.filename ? info.recommendedAsset : null;
     var isAppImage = info.installType === 'appimage' || /^linux-.*-appimage$/i.test(info.recommendedAssetKey || '');
+    var isAur = info.installType === 'aur';
+    var isDocker = info.installType === 'docker';
+    var isWeb = info.installType === 'web' || (typeof window !== 'undefined' && window.qk && window.qk.runtime === 'web' && !isDocker);
     var canAuto = canInstallHubUpdate(info);
     if (el.btnHubUpdateAll) {
       el.btnHubUpdateAll.hidden = !canAuto;
@@ -311,9 +314,15 @@ window.QDLCoreModules.hub = function (ctx) {
     if (el.hubUpdateFallbackHint) {
       if (!rec && actionable) {
         el.hubUpdateFallbackHint.hidden = false;
-        el.hubUpdateFallbackHint.textContent = isAppImage
-          ? '当前运行的是 Linux AppImage 便携版（因打包了完整 WebKitGTK/GTK3 运行库约 80 MB，不走海外中转直链）。请点击下方按钮前往 GitHub Releases 下载对应 .AppImage 覆盖即可；如使用 Ubuntu/Debian 或 Fedora/RHEL，也可改用约 5 MB 的 .deb / .rpm 安装包以获得应用内更新。'
-          : '当前系统架构对应的安装包未托管在海外中转服务器，请点击下方按钮前往 GitHub Releases 页面下载完整安装包。';
+        el.hubUpdateFallbackHint.textContent = isAur
+          ? '当前为 Arch Linux (AUR) 安装，请使用包管理器升级：yay -Syu quark-drive-lite-bin（或 paru -Syu / makepkg -si），也可前往 GitHub Releases 查看版本说明。'
+          : isDocker
+            ? '当前运行于 Docker 容器内，请在宿主机执行 docker compose pull && docker compose up -d 拉取最新多架构镜像完成升级。'
+            : isWeb
+              ? '当前运行于无桌面静态 Web 服务端，请前往 GitHub Releases 下载对应架构的 -Web.tar.gz 替换 quark-web 二进制后重启服务。'
+              : isAppImage
+                ? '当前运行的是 Linux AppImage 便携版（因打包了完整 WebKitGTK/GTK3 运行库约 80 MB，不走海外中转直链）。请点击下方按钮前往 GitHub Releases 下载对应 .AppImage 覆盖即可；如使用 Ubuntu/Debian 或 Fedora/RHEL，也可改用约 5 MB 的 .deb / .rpm 安装包以获得应用内更新。'
+                : '当前系统架构对应的安装包未托管在海外中转服务器，请点击下方按钮前往 GitHub Releases 页面下载完整安装包。';
       } else {
         el.hubUpdateFallbackHint.hidden = true;
         el.hubUpdateFallbackHint.textContent = '';
