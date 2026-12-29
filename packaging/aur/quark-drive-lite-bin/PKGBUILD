@@ -23,7 +23,11 @@ package() {
         echo "ERROR: data.tar.* not found inside QuarkDriveLite-${_ver}-Linux-x64.deb" >&2
         return 1
     fi
-    tar -xf "$data_tar" -C "$pkgdir"
+    tar --no-same-owner -xf "$data_tar" -C "$pkgdir"
+    chmod -R u=rwX,go=rX "$pkgdir/usr"
+    if [[ -f "$pkgdir/usr/bin/quark-drive-lite-tauri" ]]; then
+        chmod 0755 "$pkgdir/usr/bin/quark-drive-lite-tauri"
+    fi
     if [[ -x "$pkgdir/usr/bin/quark-drive-lite-tauri" && ! -e "$pkgdir/usr/bin/quark-drive-lite" ]]; then
         ln -s quark-drive-lite-tauri "$pkgdir/usr/bin/quark-drive-lite"
     fi

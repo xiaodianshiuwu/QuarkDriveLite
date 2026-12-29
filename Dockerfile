@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
 COPY src/renderer ./src/renderer
+COPY tools/agent-mcp.js tools/agent-bridge-client.js ./tools/
 COPY src-tauri/Cargo.toml ./src-tauri/Cargo.toml
 # Provide a minimal stub for the desktop workspace member so cargo resolves the
 # locked workspace cleanly while compiling only `quark-web`.

@@ -8,7 +8,9 @@ node_modules
 reference
 target
 test
-tools
+tools/*
+!tools/agent-mcp.js
+!tools/agent-bridge-client.js
 verify
 *.AppImage
 *.apk

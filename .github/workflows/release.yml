@@ -1059,7 +1059,7 @@ jobs:
             exit 0
           fi
           install -d -m 700 "$HOME/.ssh"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/aur"
           chmod 600 "$HOME/.ssh/aur"
           ssh-keyscan -H aur.archlinux.org >> "$HOME/.ssh/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o StrictHostKeyChecking=yes"
@@ -1074,5 +1074,5 @@ jobs:
             echo "AUR quark-drive-lite-bin is already up to date."
           else
             git commit -m "chore(aur): update quark-drive-lite-bin to ${TAG_NAME}"
-            git push origin master
+            git push origin HEAD:master
           fi

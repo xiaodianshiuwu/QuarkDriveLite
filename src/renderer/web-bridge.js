@@ -425,6 +425,7 @@
         document.body.appendChild(ta);
         ta.focus();
         ta.select();
+        try { ta.setSelectionRange(0, textToCopy.length); } catch (_) {}
         var copied = typeof document.execCommand === 'function' && document.execCommand('copy');
         ta.remove();
         return { ok: !!copied };
