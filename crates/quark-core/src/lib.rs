@@ -114,6 +114,8 @@ pub(crate) struct Inner {
     profile: PathBuf,
     pub(crate) client: Client,
     no_proxy: bool,
+    #[cfg(test)]
+    pub(crate) api_origin_override: Option<String>,
     state: Mutex<State>,
 }
 enum RequestBody<'a> {
@@ -144,6 +146,12 @@ impl Core {
     /// Open Core with an HTTP client that bypasses environment/system proxies (for loopback tests).
     pub fn open_no_proxy(profile: impl AsRef<Path>) -> Result<Self> {
         Self::open_inner(profile, true)
+    }
+    #[cfg(test)]
+    pub(crate) fn open_with_api_origin(profile: impl AsRef<Path>, origin: String) -> Result<Self> {
+        let mut core = Self::open_inner(profile, true)?;
+        Arc::get_mut(&mut core.inner).unwrap().api_origin_override = Some(origin);
+        Ok(core)
     }
     fn open_inner(profile: impl AsRef<Path>, no_proxy: bool) -> Result<Self> {
         let profile = profile.as_ref().to_owned();
@@ -178,6 +186,8 @@ impl Core {
                 profile,
                 client,
                 no_proxy,
+                #[cfg(test)]
+                api_origin_override: None,
                 state: Mutex::new(State {
                     store,
                     document,
@@ -361,7 +371,7 @@ impl Core {
     pub fn session_generation(&self) -> u64 {
         self.lock_state().session_generation
     }
-    fn request_generation(&self, params: &Value) -> Result<u64> {
+    pub fn request_generation(&self, params: &Value) -> Result<u64> {
         match params.get("_expectedSessionGeneration") {
             None => Ok(self.session_generation()),
             Some(value) => {
@@ -390,7 +400,7 @@ impl Core {
         Ok(session::cookie_header(&json!({"cookies": normalized})))
     }
     pub fn settings(&self) -> Value {
-        session::settings(&self.lock_state().document)
+        session::settings_for_profile(&self.lock_state().document, Some(&self.inner.profile))
     }
     pub fn feature_revision(&self) -> u64 {
         self.inner.state.lock().unwrap().document["settings"]["featureRevision"]
@@ -413,8 +423,22 @@ impl Core {
         if !patch.is_object() {
             return Err(Error::new("INVALID_ARG", "设置必须是对象"));
         }
+        if let Some(raw_dir) = patch.get("downloadDir") {
+            let dir = raw_dir
+                .as_str()
+                .ok_or_else(|| Error::new("INVALID_ARG", "下载目录必须是有效的绝对路径字符串"))?;
+            session::validate_download_dir(dir)?;
+        }
         let mut state = self.inner.state.lock().unwrap();
-        let before = session::settings(&state.document);
+        if let Some(expected_gen) = patch.get("_expectedSessionGeneration") {
+            let generation = expected_gen
+                .as_u64()
+                .ok_or_else(|| Error::new("INVALID_ARG", "账号会话参数无效"))?;
+            if generation != state.session_generation {
+                return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
+            }
+        }
+        let before = session::settings_for_profile(&state.document, Some(&self.inner.profile));
         let selection = patch["downloadChannel"].as_str().map(str::to_owned);
         if selection.is_some() && patch.get("channelGeneration")
             .is_some_and(|g| g.as_u64() != Some(state.session_generation))
@@ -473,7 +497,7 @@ impl Core {
     ) -> Result<T> {
         let activity = {
             let mut state = self.inner.state.lock().unwrap();
-            if !feature.enabled(&session::settings(&state.document)) {
+            if !feature.enabled(&session::settings_for_profile(&state.document, Some(&self.inner.profile))) {
                 return Err(features::disabled());
             }
             let slot = &mut state.feature_uses[feature as usize];
@@ -716,6 +740,19 @@ impl Core {
         (seconds != 0).then(|| Duration::from_secs(seconds))
     }
 
+    pub(crate) fn build_api_url(&self, path: &str, query: &[(&str, String)]) -> Result<Url> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut url = api_url(path, query)?;
+        #[cfg(test)]
+        if let Some(origin) = self.inner.api_origin_override.as_deref() {
+            let base = Url::parse(origin).map_err(|_| Error::new("INVALID_ARG", "测试 API 地址无效"))?;
+            url.set_scheme(base.scheme()).map_err(|_| Error::new("INVALID_ARG", "测试 API scheme 无效"))?;
+            url.set_host(base.host_str()).map_err(|_| Error::new("INVALID_ARG", "测试 API host 无效"))?;
+            url.set_port(base.port()).map_err(|_| Error::new("INVALID_ARG", "测试 API port 无效"))?;
+        }
+        Ok(url)
+    }
+
     async fn get_metadata(
         &self,
         generation: u64,
@@ -725,10 +762,45 @@ impl Core {
     ) -> Result<Value> {
         match timeout {
             Some(timeout) => {
-                self.request_once(generation, Method::GET, api_url(path, query)?, None, timeout).await
+                let url = self.build_api_url(path, query)?;
+                self.get_metadata_url(generation, url, timeout).await
             }
             None => self.get_in_session(generation, path, query).await,
         }
+    }
+
+    async fn get_metadata_url(
+        &self,
+        generation: u64,
+        url: Url,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let deadline = std::time::Instant::now() + timeout;
+        for attempt in 0..2 {
+            self.ensure_session(generation)?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new("TIMEOUT", "请求超时，请检查网络"));
+            }
+            let result = self
+                .request_once(generation, Method::GET, url.clone(), None, remaining)
+                .await;
+            self.ensure_session(generation)?;
+            let retryable = result.as_ref().err().is_some_and(|e| {
+                matches!(e.code.as_str(), "NETWORK" | "SERVER")
+                    && e.http_status.is_none_or(|s| s >= 500)
+            });
+            if attempt == 1 || !retryable {
+                return result;
+            }
+            let backoff = Duration::from_millis(250);
+            let after_err_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if after_err_remaining <= backoff {
+                return result;
+            }
+            tokio::time::sleep(backoff).await;
+        }
+        unreachable!()
     }
 
     async fn fetch_browser_account_endpoint(
@@ -880,7 +952,7 @@ impl Core {
         body: Option<Value>,
         extra_headers: &[(&str, &str)],
     ) -> Result<Value> {
-        let url = api_url(path, query)?;
+        let url = self.build_api_url(path, query)?;
         self.ensure_session(generation)?;
         let tries = if method == Method::GET { 3 } else { 1 };
         for attempt in 0..tries {
@@ -917,7 +989,7 @@ impl Core {
         encoded_body: String,
         content_type: &str,
     ) -> Result<Value> {
-        let url = api_url(path, query)?;
+        let url = self.build_api_url(path, query)?;
         self.ensure_session(generation)?;
         self.request_once_with(
             generation,
@@ -1070,6 +1142,10 @@ impl Core {
         Ok(env)
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        Box::pin(self.call_inner(method, params)).await
+    }
+
+    async fn call_inner(&self, method: &str, params: Value) -> Result<Value> {
         match method {
             "preview.open" => self.preview_open(params).await,
             "preview.close" => self.preview_close(params),
@@ -1078,7 +1154,7 @@ impl Core {
             "auth.qrPoll" => self.qr_poll(&params).await,
             "auth.qrCancel" => Ok(self.qr_cancel(&params)),
             "auth.keepalive" => self.flush_session_keepalive().await,
-            "coupon.check" => self.coupon_check().await,
+            "coupon.check" => self.coupon_check(&params).await,
             "coupon.consume" => self.coupon_consume(&params).await,
             "auth.verify" => {
                 let generation = self.session_generation();
@@ -1122,16 +1198,16 @@ impl Core {
                 Ok(Value::Null)
             }
             "auth.quota" => {
+                let generation = self.request_generation(&params)?;
                 if params["dlFlow"] == true {
                     let env = self
-                        .get("/1/clouddrive/quota/remain", &[("type", "DL_FLOW".into())])
+                        .get_in_session(generation, "/1/clouddrive/quota/remain", &[("type", "DL_FLOW".into())])
                         .await?;
                     let flow = env["data"].get("DL_FLOW").unwrap_or(&env["data"]);
                     return Ok(
                         json!({"total":files::number(&flow["total"], -1),"used":files::number(&flow["used"], -1),"free":files::number(&flow["remain"], -1)}),
                     );
                 }
-                let generation = self.session_generation();
                 let env = self.member_info(generation, self.metadata_timeout(&params)).await?;
                 if let Some(tier) = session::classify_member_tier(&env) {
                     let _ = self.update_in_session_if_changed(generation, |doc| {
@@ -1167,7 +1243,7 @@ impl Core {
         }
     }
     async fn user_info(&self, params: &Value) -> Result<Value> {
-        let generation = self.session_generation();
+        let generation = self.request_generation(params)?;
         let timeout = self.metadata_timeout(params);
         let started = std::time::Instant::now();
         let avatar_budget = || {
@@ -1303,8 +1379,8 @@ impl Core {
         status
     }
 
-    async fn coupon_check(&self) -> Result<Value> {
-        let generation = self.session_generation();
+    async fn coupon_check(&self, params: &Value) -> Result<Value> {
+        let generation = self.request_generation(params)?;
         let tier = self.member_tier();
         if tier != "NORMAL" && tier != "UNKNOWN" {
             return Ok(json!({
@@ -1568,8 +1644,10 @@ pub(crate) fn api_url(path: &str, query: &[(&str, String)]) -> Result<Url> {
     let mut url = base
         .join(path)
         .map_err(|_| Error::new("INVALID_ARG", "API 路径无效"))?;
+    let allowed_path = url.path().starts_with("/1/clouddrive/")
+        || url.path() == "/2/clouddrive/file/advanced_sort";
     if url.origin() != base.origin()
-        || !url.path().starts_with("/1/clouddrive/")
+        || !allowed_path
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()

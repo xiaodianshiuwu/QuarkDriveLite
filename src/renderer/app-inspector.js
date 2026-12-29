@@ -27,6 +27,28 @@ window.QDLCoreModules.inspector = function (ctx) {
     previewLabel = function () { return ctx.previewLabel.apply(null, arguments); };
 
   var inspectorSeq = 0;
+  var infoDetailCache = new Map();
+  var infoDetailPending = new Set();
+
+  function pickSafeInfoFields(baseItem, full) {
+    var out = {};
+    if (!full || typeof full !== 'object') return out;
+    var keys = ['formatType', 'fullPath', 'duration', 'fps', 'source', 'md5', 'sha1', 'createdAt', 'updatedAt', 'operatedAt', 'includeItems'];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (full[k] !== undefined && full[k] !== null && full[k] !== '') {
+        out[k] = full[k];
+      }
+    }
+    if (!baseItem.pdirFid && full.pdirFid) {
+      out.pdirFid = String(full.pdirFid);
+    }
+    if (!baseItem.dir && full.size !== undefined && full.size !== null) {
+      var sz = Number(full.size);
+      if (Number.isFinite(sz) && sz >= 0) out.size = sz;
+    }
+    return out;
+  }
 
   /* ================================================================== *
    * 文件详情侧栏（Inspector）+ 文件夹大小自动回填 + 历史版本
@@ -183,9 +205,9 @@ window.QDLCoreModules.inspector = function (ctx) {
   function renderInspector(detailedItem) {
     if (!state.inspectorOpen || !el.inspectorBody) return;
     var body = el.inspectorBody;
-    body.textContent = '';
     var sel = selectedItems();
     if (!detailedItem && sel.length > 1) {
+      body.textContent = '';
       state.inspectorFid = null;
       var selDirs = sel.filter(function (x) { return x.dir; });
       var selFiles = sel.filter(function (x) { return !x.dir; });
@@ -294,17 +316,32 @@ window.QDLCoreModules.inspector = function (ctx) {
     }
     var item = detailedItem || (sel.length === 1 ? sel[0] : (state.inspectorFid ? findItem(state.inspectorFid) : null));
     if (!item) {
+      body.textContent = '';
       body.appendChild(h('div', 'inspector-empty', '单击任意文件或文件夹可在此查看详细信息与快捷操作。'));
       return;
     }
     var fidStr = String(item.fid);
+    var isDir = !!item.dir;
+    var cachedInfo = infoDetailCache.get(fidStr);
+    var displayItem = cachedInfo ? Object.assign({}, item, cachedInfo, { dir: isDir }) : item;
+    var existingRevSec = body.querySelector('.inspector-rev-section');
+    var preserveRevSec = !!(
+      existingRevSec &&
+      existingRevSec.dataset.fid === fidStr &&
+      existingRevSec.dataset.dir === String(isDir) &&
+      !isDir &&
+      API.has('fs', 'revisions')
+    );
     state.inspectorFid = fidStr;
+
+    var detailPane = h('div', 'inspector-detail-pane');
+    detailPane.dataset.fid = fidStr;
     var hero = h('div', 'inspector-hero');
-    var ic = h('span', 'fileicon ' + catClass(item));
-    ic.appendChild(icon(iconFor(item)));
+    var ic = h('span', 'fileicon ' + catClass(displayItem));
+    ic.appendChild(icon(iconFor(displayItem)));
     hero.appendChild(ic);
-    hero.appendChild(h('div', 'inspector-name', item.name));
-    body.appendChild(hero);
+    hero.appendChild(h('div', 'inspector-name', displayItem.name));
+    detailPane.appendChild(hero);
 
     var meta = h('div', 'inspector-meta');
     function addKv(k, v, opts) {
@@ -332,12 +369,12 @@ window.QDLCoreModules.inspector = function (ctx) {
       meta.appendChild(row);
     }
 
-    var typeDesc = item.dir
+    var typeDesc = isDir
       ? '文件夹'
-      : ((item.ext ? item.ext.toUpperCase() + ' 文件' : '文件') + (item.formatType ? ' · ' + item.formatType : ''));
+      : ((displayItem.ext ? displayItem.ext.toUpperCase() + ' 文件' : '文件') + (displayItem.formatType ? ' · ' + displayItem.formatType : ''));
     addKv('类型', typeDesc);
 
-    if (item.dir) {
+    if (isDir) {
       var dInfo = dirDetailCache.get(fidStr);
       var refreshDirBtn = h('button', 'inspector-mini-btn');
       refreshDirBtn.type = 'button';
@@ -358,24 +395,24 @@ window.QDLCoreModules.inspector = function (ctx) {
         addKv('内含项目', fmtInt(dInfo.items) + ' 项' + (dInfo.finished ? '' : '（扫描中…）'));
       } else if (API.has('fs', 'dirDetail')) {
         addKv('文件夹大小', canRefresh('detail') ? '正在统计…' : '自动统计已暂停 · 可手动重试', { actionBtn: refreshDirBtn });
-        if (item.includeItems > 0) addKv('直接子项', fmtInt(item.includeItems) + ' 项');
-      } else if (item.includeItems > 0) {
-        addKv('直接子项', fmtInt(item.includeItems) + ' 项');
+        if (displayItem.includeItems > 0) addKv('直接子项', fmtInt(displayItem.includeItems) + ' 项');
+      } else if (displayItem.includeItems > 0) {
+        addKv('直接子项', fmtInt(displayItem.includeItems) + ' 项');
       }
     } else {
-      addKv('大小', fmtSize(item.size) + '（' + fmtInt(item.size) + ' 字节）');
+      addKv('大小', fmtSize(displayItem.size) + '（' + fmtInt(displayItem.size) + ' 字节）');
     }
 
-    var fullPathText = formatFullPath(item.fullPath);
+    var fullPathText = formatFullPath(displayItem.fullPath);
     if (fullPathText) {
       var pathRow = h('div', 'inspector-kv');
       pathRow.appendChild(h('span', 'inspector-k', '云端位置'));
-      if (item.pdirFid && (state.mode === 'search' || String(item.pdirFid) !== String(state.fid))) {
+      if (displayItem.pdirFid && (state.mode === 'search' || String(displayItem.pdirFid) !== String(state.fid))) {
         var pathBtn = h('button', 'inspector-path-link', fullPathText);
         pathBtn.type = 'button';
         pathBtn.title = '前往所在目录';
         pathBtn.addEventListener('click', function () {
-          navigate(item.pdirFid, item.pdirFid === ROOT_FID ? '全部文件' : '上级目录');
+          navigate(displayItem.pdirFid, displayItem.pdirFid === ROOT_FID ? '全部文件' : '上级目录');
         });
         pathRow.appendChild(pathBtn);
       } else {
@@ -384,28 +421,28 @@ window.QDLCoreModules.inspector = function (ctx) {
       meta.appendChild(pathRow);
     }
 
-    var durText = fmtDuration(item.duration);
-    if (durText || (item.fps && item.fps > 0)) {
+    var durText = fmtDuration(displayItem.duration);
+    if (durText || (displayItem.fps && displayItem.fps > 0)) {
       var mediaParts = [];
       if (durText) mediaParts.push('时长 ' + durText);
-      if (item.fps && item.fps > 0) mediaParts.push(Math.round(item.fps * 10) / 10 + ' fps');
+      if (displayItem.fps && displayItem.fps > 0) mediaParts.push(Math.round(displayItem.fps * 10) / 10 + ' fps');
       addKv('媒体参数', mediaParts.join(' · '));
     }
-    var srcText = fmtSource(item.source);
+    var srcText = fmtSource(displayItem.source);
     if (srcText) addKv('文件来源', srcText);
-    addKv('修改时间', fmtTime(item.updatedAt || item.createdAt));
-    if (item.createdAt) addKv('创建时间', fmtTime(item.createdAt));
-    if (item.operatedAt && item.operatedAt !== item.updatedAt) addKv('最近操作', fmtTime(item.operatedAt));
+    addKv('修改时间', fmtTime(displayItem.updatedAt || displayItem.createdAt));
+    if (displayItem.createdAt) addKv('创建时间', fmtTime(displayItem.createdAt));
+    if (displayItem.operatedAt && displayItem.operatedAt !== displayItem.updatedAt) addKv('最近操作', fmtTime(displayItem.operatedAt));
     addKv('云端 ID (fid)', fidStr, { mono: true, copyLabel: '云端 ID' });
-    if (item.md5) addKv('MD5', String(item.md5), { mono: true, copyLabel: 'MD5' });
-    if (item.sha1) addKv('SHA-1', String(item.sha1), { mono: true, copyLabel: 'SHA-1' });
-    body.appendChild(meta);
+    if (displayItem.md5) addKv('MD5', String(displayItem.md5), { mono: true, copyLabel: 'MD5' });
+    if (displayItem.sha1) addKv('SHA-1', String(displayItem.sha1), { mono: true, copyLabel: 'SHA-1' });
+    detailPane.appendChild(meta);
 
     var acts = h('div', 'inspector-actions');
     var primary = h('button', 'btn btn-sm btn-primary');
     primary.type = 'button';
-    primary.appendChild(icon(item.dir ? 'folder-open' : previewKey(item) ? 'preview' : 'download'));
-    primary.appendChild(h('span', null, item.dir ? '打开文件夹' : previewKey(item) ? previewLabel(item) : '下载到本地'));
+    primary.appendChild(icon(isDir ? 'folder-open' : previewKey(item) ? 'preview' : 'download'));
+    primary.appendChild(h('span', null, isDir ? '打开文件夹' : previewKey(item) ? previewLabel(item) : '下载到本地'));
     primary.addEventListener('click', function () { openItem(item); });
     acts.appendChild(primary);
 
@@ -419,7 +456,7 @@ window.QDLCoreModules.inspector = function (ctx) {
       acts.appendChild(unzipBtn);
     }
 
-    if (item.dir) {
+    if (isDir) {
       var dlDirBtn = h('button', 'btn btn-sm');
       dlDirBtn.type = 'button';
       dlDirBtn.appendChild(icon('download'));
@@ -455,11 +492,22 @@ window.QDLCoreModules.inspector = function (ctx) {
     delBtn.appendChild(h('span', null, '删除'));
     delBtn.addEventListener('click', function () { doRemove([item]); });
     acts.appendChild(delBtn);
-    body.appendChild(acts);
+    detailPane.appendChild(acts);
 
-    // 历史版本（仅普通文件，按需展开查询）
-    if (!item.dir && API.has('fs', 'revisions')) {
+    if (preserveRevSec) {
+      var oldPane = body.querySelector('.inspector-detail-pane');
+      if (oldPane) body.replaceChild(detailPane, oldPane);
+      else body.insertBefore(detailPane, existingRevSec);
+    } else {
+      body.textContent = '';
+      body.appendChild(detailPane);
+    }
+
+    // 历史版本（仅普通文件，按需展开查询；同 fid 详情迟到时不重建已展开区域）
+    if (!isDir && API.has('fs', 'revisions') && !preserveRevSec) {
       var revSec = h('div', 'inspector-rev-section');
+      revSec.dataset.fid = fidStr;
+      revSec.dataset.dir = 'false';
       var revBtn = h('button', 'btn btn-sm btn-ghost inspector-rev-toggle');
       revBtn.type = 'button';
       revBtn.id = 'btn-inspector-revisions';
@@ -491,6 +539,7 @@ window.QDLCoreModules.inspector = function (ctx) {
       async function revisionPage(page) {
         if (revBusy) return;
         revBusy = true;
+        var revAccount = state.account;
         if (page === 1) { revBox.textContent = ''; revSeen.clear(); }
         var note = h('div', 'inspector-rev-empty', '正在读取历史版本…');
         revBox.appendChild(note);
@@ -502,10 +551,10 @@ window.QDLCoreModules.inspector = function (ctx) {
         }
         try {
           var res = await API.fs.revisions({ fid: fidStr, page: page, size: 50 });
-          if (!revBox.isConnected) return;
-          var list = (res && Array.isArray(res.list)) ? res.list.filter(function (item) {
-            if (revSeen.has(item.version)) return false;
-            revSeen.add(item.version);
+          if (!revBox.isConnected || state.inspectorFid !== fidStr || !sameAccountSession(revAccount)) return;
+          var list = (res && Array.isArray(res.list)) ? res.list.filter(function (rv) {
+            if (revSeen.has(rv.version)) return false;
+            revSeen.add(rv.version);
             return true;
           }) : [];
           revLoaded = true;
@@ -541,7 +590,7 @@ window.QDLCoreModules.inspector = function (ctx) {
                   if (!sameAccountSession(writeAccount)) return;
                   toast('ok', '已恢复到所选历史版本');
                   invalidateDirCache(state.fid);
-                  item._infoLoaded = false;
+                  infoDetailCache.delete(fidStr);
                   reloadCurrent();
                   revLoaded = false;
                   revBox.hidden = true;
@@ -556,6 +605,7 @@ window.QDLCoreModules.inspector = function (ctx) {
           });
           if (list.length && res.hasMore) more('更多历史版本', page + 1);
         } catch (err) {
+          if (!revBox.isConnected || state.inspectorFid !== fidStr) return;
           note.remove();
           var e2 = API.normalizeError(err, '读取历史版本失败');
           more((e2.message || '读取失败') + ' · 重试', page);
@@ -566,8 +616,8 @@ window.QDLCoreModules.inspector = function (ctx) {
       body.appendChild(revSec);
     }
 
-    // 后台自动补齐文件夹真实大小 + 完整元信息（fs.info），同 fid 重复渲染不取消在途请求
-    if (item.dir && API.has('fs', 'dirDetail') && !item._dirDetailPending) {
+    // 后台自动补齐文件夹真实大小 + 完整元信息（fs.info），同 fid 重复渲染不取消在途请求且绝不污染原列表项的 dir 类型
+    if (isDir && API.has('fs', 'dirDetail') && !item._dirDetailPending) {
       var curDir = dirDetailCache.get(fidStr);
       if (!curDir) {
         item._dirDetailPending = true;
@@ -590,27 +640,28 @@ window.QDLCoreModules.inspector = function (ctx) {
         }).catch(function () { item._dirDetailPending = false; });
       }
     }
-    if (!item._infoLoaded && !item._infoPending && API.has('fs', 'info')) {
-      item._infoPending = true;
+    if (!infoDetailCache.has(fidStr) && !infoDetailPending.has(fidStr) && API.has('fs', 'info')) {
+      infoDetailPending.add(fidStr);
       var infoListSeq = ctx.getListSeq();
       var infoAccount = state.account;
       API.fs.info(fidStr).then(function (full) {
-        item._infoPending = false;
-        item._infoLoaded = true;
+        infoDetailPending.delete(fidStr);
+        if (!sameAccountSession(infoAccount)) return;
         if (full && typeof full === 'object') {
-          Object.assign(item, full);
-          item._infoLoaded = true;
-          if (infoListSeq === ctx.getListSeq() && sameAccountSession(infoAccount) && state.inspectorOpen && state.inspectorFid === fidStr) {
+          var safeFields = pickSafeInfoFields(item, full);
+          infoDetailCache.set(fidStr, safeFields);
+          trimMapLimit(infoDetailCache, 500);
+          if (infoListSeq === ctx.getListSeq() && state.inspectorOpen && state.inspectorFid === fidStr) {
             renderInspector(item);
           }
         }
-      }).catch(function () { item._infoPending = false; });
+      }).catch(function () { infoDetailPending.delete(fidStr); });
     }
   }
 
 
   function clearDirPrefetchQueue() { dirPrefetchQueue.length = 0; }
-  function resetDetailFailures() { detailServiceFailures = 0; }
+  function resetDetailFailures() { detailServiceFailures = 0; infoDetailCache.clear(); infoDetailPending.clear(); }
   function bumpInspectorSeq() { inspectorSeq += 1; }
 
   return {

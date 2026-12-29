@@ -2,11 +2,13 @@ package cn.quarkdrive.lite
 
 import cn.quarkdrive.lite.bridge.QuarkApiException
 import cn.quarkdrive.lite.bridge.QuarkNativeBridge
+import cn.quarkdrive.lite.data.ArchiveEntry
 import cn.quarkdrive.lite.data.AuthStatus
 import cn.quarkdrive.lite.data.ChatConfigStatus
 import cn.quarkdrive.lite.data.ChatHistoryEntry
 import cn.quarkdrive.lite.data.CouponInfo
 import cn.quarkdrive.lite.data.DriveFile
+import cn.quarkdrive.lite.data.FeedbackCategoryMapper
 import cn.quarkdrive.lite.data.FeedbackItem
 import cn.quarkdrive.lite.data.Formatters
 import cn.quarkdrive.lite.data.HubLiveBanner
@@ -16,6 +18,10 @@ import cn.quarkdrive.lite.data.PreviewSession
 import cn.quarkdrive.lite.data.QrSession
 import cn.quarkdrive.lite.data.QuarkRepository
 import cn.quarkdrive.lite.data.TransferTask
+import cn.quarkdrive.lite.data.extractAsyncTaskIds
+import cn.quarkdrive.lite.data.mergeArchiveBatch
+import cn.quarkdrive.lite.data.optNonNullString
+import cn.quarkdrive.lite.data.parsePreviewSession
 import cn.quarkdrive.lite.storage.AndroidStorageHelper
 import cn.quarkdrive.lite.storage.ApkUpdater
 import cn.quarkdrive.lite.storage.ShareLinkDetector
@@ -239,5 +245,127 @@ class ModelsAndStorageTest {
         assertFalse(coupon.active)
         assertEquals("prod-9", coupon.productId)
         assertEquals(30L, coupon.durationSec)
+    }
+
+    @Test
+    fun g30JsonNullNeverBecomesLiteralNullString() {
+        val obj = JSONObject("""{"text":null,"title":null,"adminReply":null,"ok":"real"}""")
+        assertEquals("", obj.optNonNullString("text"))
+        assertEquals("fallback", obj.optNonNullString("title", "fallback"))
+        assertEquals("real", obj.optNonNullString("ok"))
+
+        val updWithNulls = JSONObject(
+            """
+            {
+              "latestVersion": null,
+              "changelog": null,
+              "liveBanner": { "enabled": true, "id": "b-null", "text": null },
+              "popup": { "enabled": true, "id": "p-null", "title": null, "body": null }
+            }
+            """.trimIndent(),
+        )
+        val chk = HubUpdateCheck.fromHubJson(updWithNulls, "1.6.0-beta.3")
+        assertEquals("", chk.latestVersion)
+        assertEquals("", chk.changelog)
+        assertNull(HubLiveBanner.fromUpdateJson(updWithNulls))
+        assertNull(HubPopup.fromUpdateJson(updWithNulls))
+
+        val fb = FeedbackItem.listFromJson(
+            JSONArray("""[{"id":"9","category":"bug","status":"open","message":"hi","adminReply":null}]"""),
+        )
+        assertEquals(1, fb.size)
+        assertEquals("", fb[0].adminReply)
+    }
+
+    @Test
+    fun a25DotfilesPreservedWhileDotAndDotDotRejected() {
+        assertEquals(".env", AndroidStorageHelper.sanitizeFilename(".env"))
+        assertEquals(".gitignore", AndroidStorageHelper.sanitizeFilename(".gitignore"))
+        assertEquals(".config", AndroidStorageHelper.sanitizeFilename(".config"))
+        assertNotEquals(".", AndroidStorageHelper.sanitizeFilename("."))
+        assertNotEquals("..", AndroidStorageHelper.sanitizeFilename(".."))
+        assertNotEquals("", AndroidStorageHelper.sanitizeFilename("   "))
+    }
+
+    @Test
+    fun g24G25PreviewSessionParsesSourceHlsRustQualitiesAndRejectsUnavailable() {
+        val file = DriveFile.fromJson(JSONObject("""{"fid":"v1","name":"demo.mp4","dir":false,"size":2048}"""))
+        val okRes = JSONObject(
+            """
+            {
+              "ticket": "tk-hls",
+              "source": "hls",
+              "mime": "video/mp4",
+              "mediaUrl": "http://127.0.0.1:41234/preview/tok/tk-hls/play.m3u8",
+              "quality": "high",
+              "qualities": [
+                {"code":"high","enabled":true,"height":720,"member":"普通","reason":""},
+                {"code":"4k","enabled":false,"height":2160,"member":"SVIP","reason":"需相应权益"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val session = parsePreviewSession(file, "high", okRes)
+        assertTrue(session.hls)
+        assertEquals(2, session.qualities.size)
+        assertEquals("high", session.qualities[0].resolution)
+        assertFalse(session.qualities[0].locked)
+        assertEquals("4k", session.qualities[1].resolution)
+        assertTrue(session.qualities[1].locked)
+        assertTrue(session.qualities[1].label.contains("需相应权益"))
+
+        val unavailable = JSONObject(
+            """{"mime":"video/mp4","unavailable":true,"qualities":[{"code":"high","enabled":false,"reason":"转码中"}]}""",
+        )
+        try {
+            parsePreviewSession(file, null, unavailable)
+            fail("Expected PREVIEW_UNAVAILABLE")
+        } catch (ex: QuarkApiException) {
+            assertEquals("PREVIEW_UNAVAILABLE", ex.code)
+        }
+
+        val blankUrl = JSONObject("""{"ticket":"tk-empty","mime":"video/mp4","mediaUrl":""}""")
+        try {
+            parsePreviewSession(file, null, blankUrl)
+            fail("Expected PREVIEW_UNAVAILABLE for blank mediaUrl")
+        } catch (ex: QuarkApiException) {
+            assertEquals("PREVIEW_UNAVAILABLE", ex.code)
+        }
+    }
+
+    @Test
+    fun a06A10A13A24G39HelpersWorkCleanly() {
+        // A06: multi-task extraction deduplicates taskIds + taskId
+        val ids = extractAsyncTaskIds(JSONObject("""{"taskIds":["t1","t2","t1"],"taskId":"t3"}"""))
+        assertEquals(listOf("t1", "t2", "t3"), ids)
+
+        // A10: fallbackReason preserved and mapped
+        val task = TransferTask.fromJson(
+            JSONObject("""{"id":"t1","kind":"download","name":"a.bin","status":"running","channel":"fallback","fallbackReason":"fast_403"}"""),
+        )
+        assertEquals("fast_403", task.fallbackReason)
+        assertTrue(task.fallbackReasonLabel.isNotBlank())
+
+        // A13: feedback category mapper maps UI categories to Hub-supported categories
+        val (cat, msg) = FeedbackCategoryMapper.toHubSubmission("download", "速度慢")
+        assertEquals("bug", cat)
+        assertTrue(msg.contains("[下载问题]"))
+        assertEquals("bug" to "崩溃", FeedbackCategoryMapper.toHubSubmission("bug", "崩溃"))
+
+        // A24: archive page dedup ignores duplicate entries
+        val seen = mutableSetOf<String>()
+        val entries = mutableListOf<ArchiveEntry>()
+        val batch = JSONArray("""[{"pathNo":1,"name":"a.txt","size":10,"dir":false},{"pathNo":1,"name":"a.txt","size":10,"dir":false},{"pathNo":2,"name":"b.txt","size":20,"dir":false}]""")
+        assertEquals(2, mergeArchiveBatch(seen, entries, batch))
+        assertEquals(0, mergeArchiveBatch(seen, entries, batch))
+        assertEquals(2, entries.size)
+
+        // G39: DriveFile.isPreviewable aligns with Rust preview.rs extensions
+        for (name in listOf("pic.avif", "clip.m4v", "song.oga", "sub.lrc", "sheet.xlsx")) {
+            val f = DriveFile.fromJson(JSONObject("""{"fid":"x","name":"$name","dir":false,"size":10}"""))
+            assertTrue("Expected $name to be previewable", f.isPreviewable)
+        }
+        val bmp = DriveFile.fromJson(JSONObject("""{"fid":"x","name":"raw.bmp","dir":false,"size":10}"""))
+        assertFalse("bmp is not in Rust preview.rs whitelist", bmp.isPreviewable)
     }
 }

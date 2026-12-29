@@ -66,8 +66,9 @@ case "$pkg_path" in
     [ -n "$dmg_app" ] || start_previous
     src_app="$unpacked/$(basename "$dmg_app")"
     /usr/bin/ditto "$dmg_app" "$src_app" || start_previous
-    /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null || true
-    dmg_mounted=0
+    if /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null; then
+      dmg_mounted=0
+    fi
     ;;
   *)
     /usr/bin/ditto -x -k "$pkg_path" "$unpacked" || start_previous

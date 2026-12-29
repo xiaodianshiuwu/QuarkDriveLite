@@ -156,7 +156,17 @@ pub(crate) fn report_update_ready() -> bool {
     }
     let tmp = stage.join("ready.tmp");
     let dst = stage.join("ready");
+    let ver_tmp = stage.join("ready.version.tmp");
+    let ver_dst = stage.join("ready.version");
     let written = (|| -> std::io::Result<()> {
+        let mut ver_marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&ver_tmp)?;
+        writeln!(ver_marker, "{}", env!("CARGO_PKG_VERSION"))?;
+        ver_marker.sync_all()?;
+        std::fs::rename(&ver_tmp, &ver_dst)?;
         let mut marker = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -169,6 +179,7 @@ pub(crate) fn report_update_ready() -> bool {
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&ver_tmp);
     }
     written.is_ok()
 }
@@ -330,14 +341,204 @@ pub(crate) async fn discard_managed_update(state: &State, path: &std::path::Path
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn normalize_win_path_components(raw: &str) -> Vec<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.trim().strip_prefix(r"\\?\"))
+        .unwrap_or(raw.trim());
+    trimmed
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn win_path_under_prefix(path: &str, prefix: &str) -> bool {
+    let p = normalize_win_path_components(path);
+    let pre = normalize_win_path_components(prefix);
+    !pre.is_empty() && p.len() >= pre.len() && p[..pre.len()] == pre[..]
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_install_type(
+    exe_path: &str,
+    standard_install_roots: &[String],
+    registry_install_dirs: &[String],
+) -> &'static str {
+    let exe_comps = normalize_win_path_components(exe_path);
+    if exe_comps.len() < 2 {
+        return "win_portable";
+    }
+    let parent_dir = exe_comps[..exe_comps.len() - 1].join("\\");
+    if standard_install_roots
+        .iter()
+        .any(|root| !root.trim().is_empty() && win_path_under_prefix(&parent_dir, root))
+    {
+        return "win_setup";
+    }
+    if registry_install_dirs
+        .iter()
+        .any(|dir| !dir.trim().is_empty() && normalize_win_path_components(dir) == exe_comps[..exe_comps.len() - 1])
+    {
+        return "win_setup";
+    }
+    "win_portable"
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_install_type_for_exe(exe: &std::path::Path) -> &'static str {
+    let mut standard_roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                standard_roots.push(val);
+            }
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if !local_app.trim().is_empty() {
+            standard_roots.push(format!(
+                r"{}\Programs",
+                local_app.trim_end_matches(['\\', '/'])
+            ));
+        }
+    }
+    let mut reg_dirs = Vec::new();
+    for root in [
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ] {
+        for sub in ["QuarkDriveLite", "quark-drive-lite", "夸克网盘极简版"] {
+            let full = format!(r"{root}\{sub}");
+            if let Ok(out) = std::process::Command::new("reg")
+                .args(["query", &full, "/v", "InstallLocation"])
+                .output()
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        if let Some(idx) = line.find("REG_SZ") {
+                            let val = line[idx + "REG_SZ".len()..].trim();
+                            if !val.is_empty() {
+                                reg_dirs.push(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    classify_windows_install_type(&exe.to_string_lossy(), &standard_roots, &reg_dirs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LinuxPackageVersionDecision {
+    pub is_downgrade: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn normalize_linux_pkg_version(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let no_epoch = trimmed
+        .split_once(':')
+        .filter(|(epoch, _)| !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let tilde_norm = no_epoch.replace('~', "-");
+    if let Some((base, suffix)) = tilde_norm.split_once('-') {
+        let low = suffix.to_ascii_lowercase();
+        if !(low.starts_with("alpha") || low.starts_with("beta") || low.starts_with("rc")) {
+            return base.to_string();
+        }
+    }
+    tilde_norm
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn validate_linux_package_version(
+    raw_pkg_version: &str,
+    current_version: &str,
+    verified_manifest_version: &str,
+    allow_rollback: bool,
+) -> Result<LinuxPackageVersionDecision> {
+    let normalized_pkg = normalize_linux_pkg_version(raw_pkg_version);
+    let normalized_cur = normalize_linux_pkg_version(current_version);
+    let normalized_manifest = normalize_linux_pkg_version(verified_manifest_version);
+    if normalized_pkg.is_empty() {
+        return Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"));
+    }
+    if quark_core::hub::version_is_newer(&normalized_pkg, &normalized_cur) {
+        let needs_downgrade_flag = !normalized_pkg.contains('-')
+            && normalized_cur.starts_with(&format!("{normalized_pkg}-"));
+        return Ok(LinuxPackageVersionDecision {
+            is_downgrade: needs_downgrade_flag,
+        });
+    }
+    if allow_rollback
+        && !normalized_manifest.is_empty()
+        && normalized_pkg == normalized_manifest
+        && quark_core::hub::version_is_newer(&normalized_cur, &normalized_pkg)
+    {
+        return Ok(LinuxPackageVersionDecision { is_downgrade: true });
+    }
+    Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_package_owner(exe: &std::path::Path) -> Option<&'static str> {
+    for rpm_bin in ["/usr/bin/rpm", "/bin/rpm"] {
+        if std::path::Path::new(rpm_bin).is_file() {
+            if let Ok(out) = std::process::Command::new(rpm_bin)
+                .args(["-qf", "--qf", "%{NAME}\n"])
+                .arg(exe)
+                .output()
+            {
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).trim() == "quark-drive-lite"
+                {
+                    return Some("rpm");
+                }
+            }
+        }
+    }
+    for dpkg_bin in ["/usr/bin/dpkg-query", "/bin/dpkg-query"] {
+        if std::path::Path::new(dpkg_bin).is_file() {
+            if let Ok(out) = std::process::Command::new(dpkg_bin)
+                .arg("-S")
+                .arg(exe)
+                .output()
+            {
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|line| line.starts_with("quark-drive-lite:"))
+                {
+                    return Some("deb");
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) async fn install_verified_update(
     state: &tauri::State<'_, State>,
     update: quark_core::hub::VerifiedUpdate,
     silent_install: bool,
     cleanup_source: bool,
+    allow_rollback: bool,
 ) -> Result<Value> {
     #[cfg(target_os = "macos")]
-    let _ = silent_install;
+    let _ = (silent_install, allow_rollback);
+    #[cfg(target_os = "windows")]
+    let _ = allow_rollback;
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let target_version = update.version().to_owned();
     let source_cleanup_path = cleanup_source.then(|| update.path().to_path_buf());
     let filename = update
         .path()
@@ -359,8 +560,10 @@ pub(crate) async fn install_verified_update(
             .as_str()
             .unwrap_or("")
             .to_owned();
+        let detected_portable = matches!(rec_key.as_str(), "windows-x64-portable" | "windows-arm64-portable")
+            || (rec_key.is_empty() && detect_windows_install_type_for_exe(&target) == "win_portable");
         let portable = filename.ends_with("-portable.zip")
-            && matches!(rec_key.as_str(), "windows-x64-portable" | "windows-arm64-portable")
+            && detected_portable
             && std::fs::symlink_metadata(&target)
                 .is_ok_and(|meta| meta.is_file() && meta.file_attributes() & 0x400 == 0);
         let is_msi = filename.ends_with(".msi");
@@ -401,7 +604,8 @@ pub(crate) async fn install_verified_update(
                     .env("QDL_UPDATE_SETUP", &staged_path)
                     .env("QDL_UPDATE_APP", &target)
                     .env("QDL_UPDATE_PARENT", std::process::id().to_string())
-                    .env("QDL_UPDATE_STATUS", profile.join("update-result.txt"));
+                    .env("QDL_UPDATE_STATUS", profile.join("update-result.txt"))
+                    .env("QDL_UPDATE_TARGET_VERSION", &target_version);
                 if let Some(ref src) = source_cleanup_path {
                     cmd.env("QDL_UPDATE_CLEANUP_SOURCE", src);
                 }
@@ -486,11 +690,13 @@ pub(crate) async fn install_verified_update(
                             stage_verified_update(&update, &state.core.profile_dir()).await
                         {
                             let paused_ids = state.transfers.pause_all_returning_ids().await?;
+                            let status_path = state.core.profile_dir().join("update-result.txt");
                             if spawn_macos_privileged_update(
                                 std::process::id(),
                                 &staged_path,
                                 staging.path(),
                                 &app_bundle,
+                                &status_path,
                                 source_cleanup_path.as_deref(),
                             )
                             .is_ok()
@@ -571,6 +777,7 @@ pub(crate) async fn install_verified_update(
         let target = std::env::current_exe().map_err(shell_error)?;
         let can_auto_deb = silent_install
             && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
+            && linux_package_owner(&target) == Some("deb")
             && (std::path::Path::new("/usr/bin/pkcon").is_file()
                 || (std::path::Path::new("/usr/bin/pkexec").is_file()
                     && (std::path::Path::new("/usr/bin/apt-get").is_file()
@@ -579,8 +786,9 @@ pub(crate) async fn install_verified_update(
             let (staging, staged_path) =
                 stage_verified_update(&update, &state.core.profile_dir()).await?;
             let paused_ids = state.transfers.pause_all_returning_ids().await?;
+            let manifest_ver = target_version.clone();
             let joined = tauri::async_runtime::spawn_blocking(move || {
-                let result = install_deb_package(&staged_path);
+                let result = install_deb_package(&staged_path, &manifest_ver, allow_rollback);
                 drop(staging);
                 result
             })
@@ -629,6 +837,7 @@ pub(crate) async fn install_verified_update(
         let target = std::env::current_exe().map_err(shell_error)?;
         let can_auto_rpm = silent_install
             && target == std::path::Path::new("/usr/bin/quark-drive-lite-tauri")
+            && linux_package_owner(&target) == Some("rpm")
             && std::path::Path::new("/usr/bin/rpm").is_file()
             && (std::path::Path::new("/usr/bin/pkcon").is_file()
                 || std::path::Path::new("/usr/bin/pkexec").is_file());
@@ -636,8 +845,9 @@ pub(crate) async fn install_verified_update(
             let (staging, staged_path) =
                 stage_verified_update(&update, &state.core.profile_dir()).await?;
             let paused_ids = state.transfers.pause_all_returning_ids().await?;
+            let manifest_ver = target_version.clone();
             let joined = tauri::async_runtime::spawn_blocking(move || {
-                let result = install_rpm_package(&staged_path);
+                let result = install_rpm_package(&staged_path, &manifest_ver, allow_rollback);
                 drop(staging);
                 result
             })
@@ -697,99 +907,231 @@ pub(crate) async fn install_verified_update(
     }))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PRIVILEGED_HELPER: &str = r##"#!/bin/sh
+pid=$1
+pkg_path=$2
+stage=$3
+app_dest=$4
+status_file=$5
+orig_uid=$6
+cleanup_source=${7:-}
+mnt_dir="$stage/mnt"
+unpacked="$stage/unpacked"
+previous="$stage/previous.app"
+dmg_mounted=0
+keep_previous=1
+
+cleanup_elevated() {
+  if [ "$dmg_mounted" = 1 ]; then
+    /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$mnt_dir" -force -quiet 2>/dev/null || true
+  fi
+  /bin/rm -rf -- "$unpacked" "$mnt_dir" "$stage/failed.app" "$stage/launched_pid" "$stage/ready" "$stage/ready.tmp" "$stage/ready.version" "$stage/ready.version.tmp" "$stage/result" 2>/dev/null || true
+  if [ "$keep_previous" = 0 ] && [ -d "$app_dest" ]; then
+    /bin/rm -rf -- "$previous" 2>/dev/null || true
+  fi
+}
+trap cleanup_elevated EXIT
+
+save_status() {
+  /usr/bin/printf '%s\n' "$1" > "$stage/result" || return 1
+  if [ "$(/usr/bin/id -u)" = 0 ] && [ -n "$orig_uid" ] && [ "$orig_uid" != 0 ]; then
+    /usr/sbin/chown "$orig_uid" "$stage/result" 2>/dev/null || true
+  fi
+  /bin/mv -f "$stage/result" "$status_file"
+}
+
+launch_bundle_exec() {
+  exec_name=$1
+  /bin/rm -f -- "$stage/launched_pid" 2>/dev/null || true
+  if [ "$(/usr/bin/id -u)" = 0 ] && [ -n "$orig_uid" ] && [ "$orig_uid" != 0 ]; then
+    /bin/launchctl asuser "$orig_uid" /usr/bin/sudo -u "#$orig_uid" -- \
+      /bin/sh -c 'echo $$ > "$1/launched_pid"; exec /usr/bin/env QDL_MAC_UPDATE_STAGE="$1" "$2"' _ "$stage" "$app_dest/Contents/MacOS/$exec_name" \
+      </dev/null >/dev/null 2>&1 &
+  else
+    QDL_MAC_UPDATE_STAGE="$stage" "$app_dest/Contents/MacOS/$exec_name" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$stage/launched_pid"
+  fi
+  for _ in $(/usr/bin/seq 1 40); do
+    if [ -s "$stage/launched_pid" ]; then
+      break
+    fi
+    /bin/sleep 0.1
+  done
+  /bin/cat "$stage/launched_pid" 2>/dev/null || true
+}
+
+open_bundle_as_user() {
+  if [ "$(/usr/bin/id -u)" = 0 ] && [ -n "$orig_uid" ] && [ "$orig_uid" != 0 ]; then
+    /bin/launchctl asuser "$orig_uid" /usr/bin/sudo -u "#$orig_uid" -- /usr/bin/open "$app_dest" >/dev/null 2>&1 || true
+  else
+    /usr/bin/open "$app_dest" >/dev/null 2>&1 || true
+  fi
+}
+
+fail_before_swap() {
+  save_status failed || true
+  keep_previous=0
+  exit 1
+}
+
+for _ in $(/usr/bin/seq 1 160); do
+  kill -0 "$pid" 2>/dev/null || break
+  /bin/sleep 0.25
+done
+if kill -0 "$pid" 2>/dev/null; then fail_before_swap; fi
+
+plist=/usr/libexec/PlistBuddy
+bundle_id=$("$plist" -c 'Print CFBundleIdentifier' "$app_dest/Contents/Info.plist") || fail_before_swap
+old_executable=$("$plist" -c 'Print CFBundleExecutable' "$app_dest/Contents/Info.plist") || fail_before_swap
+/bin/mkdir -p "$unpacked" || fail_before_swap
+case "$pkg_path" in
+  *.dmg|*.DMG)
+    /bin/mkdir -p "$mnt_dir" || fail_before_swap
+    /usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt_dir" "$pkg_path" >/dev/null 2>&1 || fail_before_swap
+    dmg_mounted=1
+    dmg_app=$(/usr/bin/find "$mnt_dir" -maxdepth 2 -name '*.app' -type d -print -quit)
+    [ -n "$dmg_app" ] || fail_before_swap
+    src_app="$unpacked/$(basename "$dmg_app")"
+    /usr/bin/ditto "$dmg_app" "$src_app" || fail_before_swap
+    if /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null; then
+      dmg_mounted=0
+    fi
+    ;;
+  *)
+    /usr/bin/ditto -x -k "$pkg_path" "$unpacked" || fail_before_swap
+    src_app=$(/usr/bin/find "$unpacked" -maxdepth 2 -name '*.app' -type d -print -quit)
+    ;;
+esac
+[ -n "$src_app" ] || fail_before_swap
+/usr/bin/xattr -dr com.apple.quarantine "$src_app" >/dev/null 2>&1 || true
+if [ "${QDL_SKIP_CODESIGN_FOR_TEST:-0}" != 1 ]; then
+  /usr/bin/codesign --verify --deep --strict "$src_app" >/dev/null 2>&1 || fail_before_swap
+fi
+[ "$("$plist" -c 'Print CFBundleIdentifier' "$src_app/Contents/Info.plist")" = "$bundle_id" ] || fail_before_swap
+executable=$("$plist" -c 'Print CFBundleExecutable' "$src_app/Contents/Info.plist") || fail_before_swap
+case "$executable" in ''|.|..|*/*) fail_before_swap ;; esac
+[ -f "$src_app/Contents/MacOS/$executable" ] && [ ! -L "$src_app/Contents/MacOS/$executable" ] || fail_before_swap
+
+/bin/mv "$app_dest" "$previous" || fail_before_swap
+if /bin/mv "$src_app" "$app_dest"; then
+  new_pid=$(launch_bundle_exec "$executable")
+  if [ -n "$new_pid" ]; then
+    for _ in $(/usr/bin/seq 1 45); do
+      kill -0 "$new_pid" 2>/dev/null || break
+      if [ "$(/bin/cat "$stage/ready" 2>/dev/null)" = "$new_pid" ]; then
+        /bin/sleep 1
+        if kill -0 "$new_pid" 2>/dev/null; then
+          keep_previous=0
+          /bin/rm -rf -- "$previous" "$unpacked" "$pkg_path"
+          if [ -n "$cleanup_source" ] && [ -f "$cleanup_source" ] && [ ! -L "$cleanup_source" ]; then
+            /bin/rm -f -- "$cleanup_source" 2>/dev/null || true
+          fi
+          open_bundle_as_user
+          exit 0
+        fi
+        break
+      fi
+      /bin/sleep 1
+    done
+    if kill -0 "$new_pid" 2>/dev/null; then
+      kill -TERM "$new_pid" 2>/dev/null || true
+      for _ in $(/usr/bin/seq 1 20); do
+        kill -0 "$new_pid" 2>/dev/null || break
+        /bin/sleep 0.25
+      done
+      if kill -0 "$new_pid" 2>/dev/null; then
+        kill -KILL "$new_pid" 2>/dev/null || true
+        for _ in $(/usr/bin/seq 1 20); do
+          kill -0 "$new_pid" 2>/dev/null || break
+          /bin/sleep 0.25
+        done
+      fi
+      if kill -0 "$new_pid" 2>/dev/null; then
+        /usr/bin/touch "$stage/keep_stage" 2>/dev/null || true
+        exit 1
+      fi
+    fi
+  fi
+  if ! /bin/mv "$app_dest" "$stage/failed.app"; then
+    /usr/bin/touch "$stage/keep_stage" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+if ! /bin/mv "$previous" "$app_dest"; then
+  /usr/bin/touch "$stage/keep_stage" 2>/dev/null || true
+  exit 1
+fi
+keep_previous=0
+save_status restored || true
+case "$old_executable" in
+  ''|.|..|*/*) ;;
+  *)
+    launch_bundle_exec "$old_executable" >/dev/null || true
+    open_bundle_as_user
+    ;;
+esac
+exit 1
+"##;
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PRIVILEGED_WRAPPER: &str = r#"
+stage=$1; helper=$2; pid=$3; pkg=$4; app=$5; status_file=$6; orig_uid=$7; cleanup=${8:-}
+osascript_bin=${QDL_OSASCRIPT_BIN:-/usr/bin/osascript}
+cleanup_wrapper() {
+  if [ ! -f "$stage/keep_stage" ]; then
+    /bin/rm -rf -- "$stage" 2>/dev/null || true
+  fi
+}
+trap cleanup_wrapper EXIT
+"$osascript_bin" \
+  -e 'on run argv' \
+  -e 'set cmd to "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 4 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv) & " " & quoted form of (item 7 of argv) & " " & quoted form of (item 8 of argv)' \
+  -e 'do shell script cmd with administrator privileges' \
+  -e 'end run' \
+  -- "$helper" "$pid" "$pkg" "$stage" "$app" "$status_file" "$orig_uid" "$cleanup" >/dev/null 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  if [ ! -f "$status_file" ]; then
+    /usr/bin/printf 'failed\n' > "$stage/result" 2>/dev/null &&
+      /bin/mv -f "$stage/result" "$status_file" 2>/dev/null || true
+  fi
+  exit "$rc"
+fi
+exit 0
+"#;
+
 #[cfg(target_os = "macos")]
 fn spawn_macos_privileged_update(
     pid: u32,
     pkg_path: &std::path::Path,
     stage: &std::path::Path,
     app_dest: &std::path::Path,
+    status_file: &std::path::Path,
     cleanup_source: Option<&std::path::Path>,
 ) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let helper = stage.join("elevated_swap.sh");
-    let script = r#"#!/bin/sh
-set -e
-pid=$1
-pkg_path=$2
-stage=$3
-app_dest=$4
-cleanup_source=${5:-}
-mnt_dir="$stage/mnt"
-dmg_mounted=0
-cleanup_elevated() {
-  if [ "$dmg_mounted" = 1 ]; then
-    /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$mnt_dir" -force -quiet 2>/dev/null || true
-  fi
-}
-trap cleanup_elevated EXIT
-for _ in $(/usr/bin/seq 1 160); do
-  kill -0 "$pid" 2>/dev/null || break
-  /bin/sleep 0.25
-done
-if kill -0 "$pid" 2>/dev/null; then exit 1; fi
-unpacked="$stage/unpacked"
-plist=/usr/libexec/PlistBuddy
-bundle_id=$("$plist" -c 'Print CFBundleIdentifier' "$app_dest/Contents/Info.plist")
-/bin/mkdir -p "$unpacked"
-case "$pkg_path" in
-  *.dmg|*.DMG)
-    /bin/mkdir -p "$mnt_dir"
-    /usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt_dir" "$pkg_path" >/dev/null 2>&1
-    dmg_mounted=1
-    dmg_app=$(/usr/bin/find "$mnt_dir" -maxdepth 2 -name '*.app' -type d -print -quit)
-    [ -n "$dmg_app" ]
-    src_app="$unpacked/$(basename "$dmg_app")"
-    /usr/bin/ditto "$dmg_app" "$src_app"
-    /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null || true
-    dmg_mounted=0
-    ;;
-  *)
-    /usr/bin/ditto -x -k "$pkg_path" "$unpacked"
-    src_app=$(/usr/bin/find "$unpacked" -maxdepth 2 -name '*.app' -type d -print -quit)
-    ;;
-esac
-[ -n "$src_app" ]
-/usr/bin/xattr -dr com.apple.quarantine "$src_app" >/dev/null 2>&1 || true
-/usr/bin/codesign --verify --deep --strict "$src_app" >/dev/null 2>&1
-[ "$("$plist" -c 'Print CFBundleIdentifier' "$src_app/Contents/Info.plist")" = "$bundle_id" ]
-previous="$stage/previous.app"
-/bin/mv "$app_dest" "$previous"
-if ! /bin/mv "$src_app" "$app_dest"; then
-  /bin/mv "$previous" "$app_dest"
-  exit 1
-fi
-/bin/rm -rf -- "$previous" "$unpacked" "$pkg_path"
-if [ -n "$cleanup_source" ] && [ -f "$cleanup_source" ] && [ ! -L "$cleanup_source" ]; then
-  /bin/rm -f -- "$cleanup_source" 2>/dev/null || true
-fi
-"#;
     {
         let mut f = std::fs::File::create_new(&helper)?;
-        f.write_all(script.as_bytes())?;
+        f.write_all(MACOS_PRIVILEGED_HELPER.as_bytes())?;
         f.sync_all()?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
     }
-    let wrapper = r#"
-stage=$1; helper=$2; pid=$3; pkg=$4; app=$5; cleanup=${6:-}
-trap '/bin/rm -rf -- "$stage"' EXIT
-/usr/bin/osascript \
-  -e 'on run argv' \
-  -e 'set cmd to "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 4 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv)' \
-  -e 'do shell script cmd with administrator privileges' \
-  -e 'end run' \
-  -- "$helper" "$pid" "$pkg" "$stage" "$app" "$cleanup" >/dev/null 2>&1
-/usr/bin/open "$app" >/dev/null 2>&1 || true
-"#;
+    let orig_uid = unsafe { libc::geteuid() }.to_string();
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c")
-        .arg(wrapper)
+        .arg(MACOS_PRIVILEGED_WRAPPER)
         .arg("qdl-elevated-updater")
         .arg(stage)
         .arg(&helper)
         .arg(pid.to_string())
         .arg(pkg_path)
         .arg(app_dest)
+        .arg(status_file)
+        .arg(orig_uid)
         .arg(cleanup_source.map(|p| p.as_os_str()).unwrap_or_default());
     cmd.spawn().map(|_| ())
 }
@@ -821,7 +1163,11 @@ done"#,
 }
 
 #[cfg(target_os = "linux")]
-fn install_deb_package(path: &std::path::Path) -> Result<bool> {
+fn install_deb_package(
+    path: &std::path::Path,
+    verified_manifest_version: &str,
+    allow_rollback: bool,
+) -> Result<bool> {
     const PACKAGE: &str = "quark-drive-lite";
     let control = |field: &str| {
         std::process::Command::new("/usr/bin/dpkg-deb")
@@ -835,16 +1181,21 @@ fn install_deb_package(path: &std::path::Path) -> Result<bool> {
             .map(|value| value.trim().to_owned())
     };
     let version = control("Version")
-        .filter(|version| quark_core::hub::version_is_newer(version, env!("CARGO_PKG_VERSION")))
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
+    let decision = validate_linux_package_version(
+        &version,
+        env!("CARGO_PKG_VERSION"),
+        verified_manifest_version,
+        allow_rollback,
+    )?;
     if control("Package").as_deref() != Some(PACKAGE) {
         return Err(Error::new(
             "INVALID_MANIFEST",
             "更新包与系统已安装的软件不一致",
         ));
     }
-    let is_downgrade = !version.contains('-')
-        && env!("CARGO_PKG_VERSION").starts_with(&format!("{version}-"));
+    let is_downgrade = decision.is_downgrade;
     let mut succeeded = false;
     if std::path::Path::new("/usr/bin/pkcon").is_file() {
         let mut command = std::process::Command::new("/usr/bin/pkcon");
@@ -909,7 +1260,11 @@ fn install_deb_package(path: &std::path::Path) -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_rpm_package(path: &std::path::Path) -> Result<bool> {
+fn install_rpm_package(
+    path: &std::path::Path,
+    verified_manifest_version: &str,
+    allow_rollback: bool,
+) -> Result<bool> {
     const PACKAGE: &str = "quark-drive-lite";
     let query = |fmt: &str| {
         std::process::Command::new("/usr/bin/rpm")
@@ -924,18 +1279,19 @@ fn install_rpm_package(path: &std::path::Path) -> Result<bool> {
     let raw_version = query("%{VERSION}")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"))?;
-    let normalized = raw_version.replace('~', "-");
-    if !quark_core::hub::version_is_newer(&normalized, env!("CARGO_PKG_VERSION")) {
-        return Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"));
-    }
+    let decision = validate_linux_package_version(
+        &raw_version,
+        env!("CARGO_PKG_VERSION"),
+        verified_manifest_version,
+        allow_rollback,
+    )?;
     if query("%{NAME}").as_deref() != Some(PACKAGE) {
         return Err(Error::new(
             "INVALID_MANIFEST",
             "更新包与系统已安装的软件不一致",
         ));
     }
-    let is_downgrade = !normalized.contains('-')
-        && env!("CARGO_PKG_VERSION").starts_with(&format!("{normalized}-"));
+    let is_downgrade = decision.is_downgrade;
     let mut succeeded = false;
     if std::path::Path::new("/usr/bin/pkcon").is_file() {
         let mut command = std::process::Command::new("/usr/bin/pkcon");
@@ -958,7 +1314,7 @@ fn install_rpm_package(path: &std::path::Path) -> Result<bool> {
     if !succeeded && std::path::Path::new("/usr/bin/pkexec").is_file() {
         if std::path::Path::new("/usr/bin/dnf").is_file() {
             let mut command = std::process::Command::new("/usr/bin/pkexec");
-            command.args(["/usr/bin/dnf", "install", "-y"]);
+            command.args(["/usr/bin/dnf", if is_downgrade { "downgrade" } else { "install" }, "-y"]);
             if command
                 .arg(path)
                 .stdin(std::process::Stdio::null())
@@ -1058,6 +1414,8 @@ mod tests {
             for (name, script) in [
                 ("macos_update.sh", macos),
                 ("linux_appimage_update.sh", linux),
+                ("macos_privileged_helper", MACOS_PRIVILEGED_HELPER),
+                ("macos_privileged_wrapper", MACOS_PRIVILEGED_WRAPPER),
             ] {
                 let mut child = std::process::Command::new("/bin/sh")
                     .arg("-n")
@@ -1079,6 +1437,222 @@ mod tests {
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn windows_install_type_does_not_misclassify_portable_program_files_n01() {
+        let std_roots = vec![
+            r"C:\Program Files".to_string(),
+            r"C:\Program Files (x86)".to_string(),
+            r"C:\Users\Alice\AppData\Local\Programs".to_string(),
+        ];
+        let reg_dirs = vec![r"D:\InstalledApps\QuarkDriveLite".to_string()];
+
+        assert_eq!(
+            classify_windows_install_type(
+                r"D:\Portable Program Files Backup\夸克网盘极简版.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_portable"
+        );
+        assert_eq!(
+            classify_windows_install_type(
+                r"D:\Downloads\夸克网盘极简版.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_portable"
+        );
+        assert_eq!(
+            classify_windows_install_type(
+                r"D:\工具[便携]\AppData\Local\Programs\夸克网盘极简版.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_portable"
+        );
+        assert_eq!(
+            classify_windows_install_type(
+                r"C:\Program Files\QuarkDriveLite\quark-drive-lite-tauri.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_setup"
+        );
+        assert_eq!(
+            classify_windows_install_type(
+                r"C:\Users\Alice\AppData\Local\Programs\QuarkDriveLite\quark-drive-lite-tauri.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_setup"
+        );
+        assert_eq!(
+            classify_windows_install_type(
+                r"D:\InstalledApps\QuarkDriveLite\quark-drive-lite-tauri.exe",
+                &std_roots,
+                &reg_dirs
+            ),
+            "win_setup"
+        );
+    }
+
+    #[test]
+    fn linux_package_version_allows_authorized_rollback_and_blocks_unauthorized_l04() {
+        // Authorized Beta -> Stable rollback (DEB & RPM tilde)
+        assert_eq!(
+            validate_linux_package_version("1.5.1", "1.6.0-beta.1", "1.5.1", true).unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: true }
+        );
+        assert_eq!(
+            validate_linux_package_version("1.5.1-1", "1.6.0~beta.1", "1.5.1", true).unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: true }
+        );
+        // Unauthorized downgrade MUST be rejected
+        assert_eq!(
+            validate_linux_package_version("1.5.1", "1.6.0-beta.1", "1.5.1", false)
+                .unwrap_err()
+                .code,
+            "INVALID_MANIFEST"
+        );
+        // Authorized rollback MUST match the signed manifest target version
+        assert_eq!(
+            validate_linux_package_version("1.4.0", "1.6.0-beta.1", "1.5.1", true)
+                .unwrap_err()
+                .code,
+            "INVALID_MANIFEST"
+        );
+        // Normal upgrades including RPM tilde prereleases
+        assert_eq!(
+            validate_linux_package_version("1.6.0~beta.1", "1.5.1", "1.6.0-beta.1", false).unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: false }
+        );
+        assert_eq!(
+            validate_linux_package_version("1.6.0~beta.2", "1.6.0-beta.1", "1.6.0-beta.2", false)
+                .unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: false }
+        );
+        // Same base version beta -> stable triggers package-manager downgrade flag for hyphenated beta
+        assert_eq!(
+            validate_linux_package_version("1.6.0", "1.6.0-beta.1", "1.6.0", false).unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: true }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_privileged_update_restores_on_early_exit_and_propagates_auth_denial_m01_g08() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let make_dummy_app = |dir: &std::path::Path, version: &str, body_script: &str| {
+            let app = dir.join("Dummy.app");
+            let macos = app.join("Contents").join("MacOS");
+            std::fs::create_dir_all(&macos).unwrap();
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>cn.quarkdrive.lite.test</string>
+  <key>CFBundleExecutable</key><string>dummy</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#
+            );
+            std::fs::write(app.join("Contents").join("Info.plist"), plist).unwrap();
+            let bin = macos.join("dummy");
+            std::fs::write(&bin, body_script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(app.join("Contents").join("version.txt"), version).unwrap();
+            app
+        };
+
+        // Case 1: Admin authorization denied (osascript exits 1) -> status=failed, old app intact, non-zero exit
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let app = make_dummy_app(tmp.path(), "1.5.1", "#!/bin/sh\nexit 0\n");
+            let stage = tmp.path().join("qdl-update-auth");
+            std::fs::create_dir_all(&stage).unwrap();
+            let helper = stage.join("elevated_swap.sh");
+            std::fs::write(&helper, MACOS_PRIVILEGED_HELPER).unwrap();
+            let pkg = stage.join("pkg.zip");
+            std::fs::write(&pkg, b"dummy").unwrap();
+            let status_file = tmp.path().join("update-result.txt");
+            let fake_osascript = tmp.path().join("fake-osascript.sh");
+            std::fs::write(&fake_osascript, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fake_osascript, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(MACOS_PRIVILEGED_WRAPPER)
+                .arg("qdl-elevated-updater")
+                .arg(&stage)
+                .arg(&helper)
+                .arg("999999")
+                .arg(&pkg)
+                .arg(&app)
+                .arg(&status_file)
+                .arg(unsafe { libc::geteuid() }.to_string())
+                .arg("")
+                .env("QDL_OSASCRIPT_BIN", &fake_osascript)
+                .output()
+                .unwrap();
+
+            assert!(!out.status.success(), "denied auth wrapper must exit non-zero");
+            assert_eq!(std::fs::read_to_string(&status_file).unwrap().trim(), "failed");
+            assert_eq!(
+                std::fs::read_to_string(app.join("Contents/version.txt")).unwrap(),
+                "1.5.1"
+            );
+            assert!(!stage.exists(), "stage directory should be cleaned on auth denial");
+        }
+
+        // Case 2: Privileged helper swaps new app that exits immediately without writing ready ->
+        // MUST restore previous.app (1.5.1), write "restored", clean unpacked, and exit non-zero!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let app = make_dummy_app(tmp.path(), "1.5.1", "#!/bin/sh\nexit 0\n");
+            let src_dir = tmp.path().join("src_new");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            let new_app = make_dummy_app(&src_dir, "1.6.0-beta.1", "#!/bin/sh\nexit 42\n");
+            let stage = tmp.path().join("qdl-update-early");
+            std::fs::create_dir_all(&stage).unwrap();
+            let pkg = stage.join("update.zip");
+            let zip_status = std::process::Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--keepParent"])
+                .arg(&new_app)
+                .arg(&pkg)
+                .status()
+                .unwrap();
+            assert!(zip_status.success());
+
+            let helper = stage.join("elevated_swap.sh");
+            std::fs::write(&helper, MACOS_PRIVILEGED_HELPER).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let status_file = tmp.path().join("update-result.txt");
+
+            let out = std::process::Command::new("/bin/sh")
+                .arg(&helper)
+                .arg("999999")
+                .arg(&pkg)
+                .arg(&stage)
+                .arg(&app)
+                .arg(&status_file)
+                .arg(unsafe { libc::geteuid() }.to_string())
+                .arg("")
+                .env("QDL_SKIP_CODESIGN_FOR_TEST", "1")
+                .output()
+                .unwrap();
+
+            assert!(!out.status.success(), "early-exiting replacement must fail and roll back");
+            assert_eq!(std::fs::read_to_string(&status_file).unwrap().trim(), "restored");
+            assert_eq!(
+                std::fs::read_to_string(app.join("Contents/version.txt")).unwrap(),
+                "1.5.1",
+                "previous.app must be restored intact"
+            );
+            assert!(!stage.join("unpacked").exists(), "unpacked must be cleaned in cleanup_elevated");
+            assert!(!stage.join("failed.app").exists(), "failed.app must be cleaned in cleanup_elevated");
         }
     }
 }

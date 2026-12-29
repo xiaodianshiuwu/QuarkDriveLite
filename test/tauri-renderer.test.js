@@ -2544,4 +2544,46 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params.allowHttpTransfer === false)', 'allowHttpTransfer disabled');
   });
 
+  await t.test('deep audit regressions: D01 same-account refresh, G03 string share import, G07 P1 dir filter reset, G16 deepRecycle label', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'audit fixture ready');
+
+    // D01: Background auth-changed with same sessionGeneration must NOT reset selection or close open dialogs
+    await evaluate('QKUI.state.selected.clear(); QKUI.state.selected.add("f1");');
+    await evaluate('__fixtureEmit("qk:auth-changed", Object.assign({}, __fixture.account, { nickname: "刷新昵称", sessionGeneration: QKUI.state.account.sessionGeneration }))');
+    await until('QKUI.state.account.nickname === "刷新昵称"', 'same-session profile refreshed');
+    assert.equal(await evaluate('QKUI.state.selected.has("f1")'), true, 'D01: same-session profile refresh must preserve selection');
+
+    // G03: openShareImportModal accepts plain string URL (as passed from series/library views)
+    await evaluate('QKUI.openShareImportModal("https://pan.quark.cn/s/AbCd1234EfGh")');
+    await until('!!document.querySelector(".overlay:not(.overlay-out) .share-import-dlg, .overlay:not(.overlay-out) input")', 'G03: share import dialog opened from string URL');
+    const shareInputVal = await evaluate('document.querySelector(".overlay:not(.overlay-out) textarea, .overlay:not(.overlay-out) input")?.value || ""');
+    assert.ok(shareInputVal.includes('AbCd1234EfGh'), 'G03: share import input populated from string URL');
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+    await until('!document.querySelector(".overlay:not(.overlay-out)")', 'share dialog closed');
+
+    // G07: P1 transferDirFilter counts as filtered and "清空筛选" resets transferDirFilter back to all
+    await evaluate('__fixture.tasks=[{id:"g07-dl",kind:"download",name:"one.bin",status:"done",size:100,transferred:100,speed:0}];__fixtureEmit("qk:transfer-update",__fixture.tasks);QKUI.setView("transfers")');
+    await until('document.querySelectorAll("#tlist .trow").length === 1', 'download task ready');
+    await click('#p1-tdir-filters [data-tdir="upload"]');
+    await until('document.querySelector("#tlist .empty button")?.textContent.trim() === "清空筛选"', 'G07: direction-only empty filter shows 清空筛选');
+    await click('#tlist .empty button');
+    await until('document.querySelector("#p1-tdir-filters [data-tdir=\\"all\\"]")?.classList.contains("active") && document.querySelectorAll("#tlist .trow").length === 1', 'G07: clear filters resets transferDirFilter');
+
+    // G16: Deep recycle secondary action accurately labels moving back to recycle bin (not permanent erase)
+    await evaluate('QKUI.setView("features")');
+    await click('#set-deepRecycle');
+    await until('document.getElementById("set-deepRecycle").checked === true && !document.getElementById("module-count").textContent.includes("保存中")', 'enable deepRecycle');
+    await click('[data-view="files"]');
+    await click('#library-tools');
+    await until('!!document.querySelector(".lib-panel")', 'library panel open');
+    await click('.lib-tabs button[data-key="deepRecycle"]');
+    await until('document.querySelector(".lib-info strong")?.textContent === "lost-report.pdf"', 'deep recycle tab ready');
+    const deepBtns = await evaluate('Array.from(document.querySelectorAll(".lib-row button")).map(b => b.textContent.trim())');
+    assert.ok(!deepBtns.some((t) => t.includes('彻底清除')), 'G16: must not mislead user with 彻底清除');
+    assert.ok(deepBtns.some((t) => t.includes('移回回收站')), 'G16: should show 移回回收站');
+    await click('.lib-panel .dlg-head button');
+    await until('!document.querySelector(".lib-panel")', 'library closed');
+  });
+
 });

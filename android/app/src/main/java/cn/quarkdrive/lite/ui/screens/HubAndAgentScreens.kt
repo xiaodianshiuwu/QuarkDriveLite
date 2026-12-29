@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import cn.quarkdrive.lite.data.FeedbackCategoryMapper
 import cn.quarkdrive.lite.data.FeedbackItem
 import cn.quarkdrive.lite.data.HubLiveBanner
 import cn.quarkdrive.lite.data.HubPopup
@@ -352,7 +353,11 @@ private fun FeedbackRecordCard(
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("#${item.id}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text(item.category, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    FeedbackCategoryMapper.displayLabel(item.category),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.weight(1f))
                 val statusLabel = when (item.status.lowercase()) {
                     "resolved", "closed" -> "已处理"
@@ -367,7 +372,9 @@ private fun FeedbackRecordCard(
                 )
             }
             Text(item.message, style = MaterialTheme.typography.bodyMedium)
-            if (item.adminReply.isNotBlank()) {
+            val adminReplyAlreadyInThread = item.adminReply.isNotBlank() &&
+                item.replies.any { it.isAdmin && it.message.trim() == item.adminReply.trim() }
+            if (item.adminReply.isNotBlank() && !adminReplyAlreadyInThread) {
                 Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f), shape = RoundedCornerShape(10.dp)) {
                     Text(
                         "作者回复：${item.adminReply}",
@@ -377,9 +384,9 @@ private fun FeedbackRecordCard(
                 }
             }
             item.replies.forEach { rep ->
-                val prefix = if (rep.role.equals("admin", true)) "作者" else "我"
+                val prefix = if (rep.isAdmin) "作者" else "我"
                 Surface(
-                    color = if (rep.role.equals("admin", true)) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    color = if (rep.isAdmin) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                     else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                     shape = RoundedCornerShape(10.dp),
                 ) {

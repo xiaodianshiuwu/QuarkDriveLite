@@ -2,11 +2,15 @@ package cn.quarkdrive.lite.storage
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import cn.quarkdrive.lite.data.optNonNullString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
@@ -138,8 +142,8 @@ object ApkUpdater {
             var sumsUrl = ""
             for (j in 0 until assets.length()) {
                 val a = assets.optJSONObject(j) ?: continue
-                val name = a.optString("name", "")
-                val dl = a.optString("browser_download_url", "")
+                val name = a.optNonNullString("name")
+                val dl = a.optNonNullString("browser_download_url")
                 if (name.endsWith("-Android-universal.apk", ignoreCase = true) && isTrustedDownloadUrl(dl)) {
                     apkName = name
                     apkUrl = dl
@@ -149,7 +153,7 @@ object ApkUpdater {
                 }
             }
             if (apkUrl.isEmpty()) continue
-            val tag = rel.optString("tag_name", "")
+            val tag = rel.optNonNullString("tag_name")
             val ver = extractVersionFromApkFilename(apkName).ifBlank { tag.removePrefix("v") }
             if (ver.isBlank()) continue
             if (best == null || isNewerVersion(ver, best.version)) {
@@ -162,9 +166,9 @@ object ApkUpdater {
                 best = GitHubAndroidRelease(
                     version = ver,
                     tag = tag,
-                    title = rel.optString("name", "").ifBlank { "v$ver" },
-                    changelog = rel.optString("body", ""),
-                    htmlUrl = rel.optString("html_url", "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases"),
+                    title = rel.optNonNullString("name").ifBlank { "v$ver" },
+                    changelog = rel.optNonNullString("body"),
+                    htmlUrl = rel.optNonNullString("html_url").ifBlank { "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases" },
                     apkFilename = apkName,
                     apkDownloadUrl = apkUrl,
                     apkSize = apkSize,
@@ -211,6 +215,7 @@ object ApkUpdater {
                 FileOutputStream(partFile).use { output ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val n = input.read(buf)
                         if (n <= 0) break
                         output.write(buf, 0, n)
@@ -238,9 +243,24 @@ object ApkUpdater {
             }
             onProgress(downloaded, if (total > 0L) total else downloaded, 100)
             finalFile
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            throw t
         } finally {
             conn.disconnect()
         }
+    }
+
+    private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+
+    internal fun isRedirectStatus(code: Int): Boolean = code in REDIRECT_STATUS_CODES
+
+    internal fun resolveHttpsRedirect(currentUrl: String, locationHeader: String): String {
+        val loc = locationHeader.trim()
+        require(loc.isNotEmpty()) { "更新跳转地址为空" }
+        val resolved = URL(URL(currentUrl), loc)
+        require(resolved.protocol.equals("https", ignoreCase = true)) { "更新跳转链接非 HTTPS" }
+        return resolved.toString()
     }
 
     private fun isTrustedDownloadUrl(rawUrl: String): Boolean {
@@ -261,11 +281,10 @@ object ApkUpdater {
                 setRequestProperty("Accept", "application/vnd.github+json, application/octet-stream, */*")
             }
             val code = conn.responseCode
-            if (code in 301..308) {
+            if (isRedirectStatus(code)) {
                 val loc = conn.getHeaderField("Location").orEmpty()
                 conn.disconnect()
-                require(loc.startsWith("https://", ignoreCase = true)) { "更新跳转链接非 HTTPS" }
-                current = loc
+                current = resolveHttpsRedirect(current, loc)
             } else {
                 return conn
             }
@@ -308,8 +327,59 @@ object ApkUpdater {
         }
     }
 
+    private fun signingDigests(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pkgInfo.signingInfo ?: return emptySet()
+            if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    /**
+     * Checks whether the downloaded APK shares a signing certificate with the installed app.
+     * Returns false only when both signing sets are readable and disjoint.
+     */
+    fun isApkSignatureCompatible(context: Context, apkFile: File): Boolean {
+        return runCatching {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, flags)
+            }
+            val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            }
+            val installedDigests = signingDigests(installed)
+            val archiveDigests = signingDigests(archive)
+            if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return@runCatching true
+            installedDigests.intersect(archiveDigests).isNotEmpty()
+        }.getOrDefault(true)
+    }
+
     fun launchInstall(context: Context, apkFile: File): Result<Unit> = runCatching {
         require(apkFile.isFile) { "更新安装包不存在" }
+        if (!isApkSignatureCompatible(context, apkFile)) {
+            error("检测到安装包签名证书与当前已安装版本不一致（例如早期测试包迁移到正式签名）。请先将已下载文件导出到系统「下载」目录并记录设置，再卸载旧版后安装新 APK。")
+        }
         if (!canInstallPackages(context) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val settingsIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -319,7 +389,7 @@ object ApkUpdater {
             error("请先允许安装来自此应用的更新包，返回后再次点击即可一键升级")
         }
         val authority = "${context.packageName}.fileprovider"
-        val uri = FileProvider.getUriForFile(context, authority, apkFile)
+        val uri = FileProvider.getUriForFile(context, authority, apkFile.canonicalFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

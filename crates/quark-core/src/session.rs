@@ -1,6 +1,7 @@
 use crate::{Error, Result};
 use cookie::Cookie;
 use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -535,9 +536,131 @@ pub(crate) fn merge_set_cookie_for_host(
     doc["cookies"] = next;
     true
 }
+pub(crate) fn default_update_channel_for_version(version: &str) -> &'static str {
+    let lower = version.trim().to_ascii_lowercase();
+    if lower.contains("-beta") || lower.contains("-alpha") || lower.contains("-rc") {
+        "beta"
+    } else {
+        "stable"
+    }
+}
+
+pub(crate) fn default_update_channel() -> &'static str {
+    default_update_channel_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+fn is_temp_like_dir(path: &Path) -> bool {
+    let tmp = std::env::temp_dir();
+    if path == tmp || path == Path::new("/tmp") || path == Path::new("/var/tmp") {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(path), std::fs::canonicalize(&tmp)) {
+        if a == b {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn default_download_dir_with(
+    xdg_download: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    profile_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = xdg_download.filter(|d| !d.as_os_str().is_empty() && d.is_absolute() && !is_temp_like_dir(d)) {
+        return dir;
+    }
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty() && h.is_absolute() && !is_temp_like_dir(h) && h.is_dir()) {
+        return home.join("Downloads");
+    }
+    if let Some(profile) = profile_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return profile.join("downloads");
+    }
+    std::env::current_dir()
+        .map(|d| d.join("downloads"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("quark-drive-lite-downloads"))
+}
+
+fn default_download_dir(profile_dir: Option<&Path>) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    default_download_dir_with(dirs::download_dir(), home, profile_dir)
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+pub(crate) fn validate_download_dir_for_host(raw: &str, windows_host: bool) -> Result<String> {
+    if raw.trim().is_empty() {
+        return Err(Error::new("INVALID_ARG", "下载目录不能为空"));
+    }
+    if raw.len() > 4096 || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err(Error::new("INVALID_ARG", "下载目录路径包含非法字符或过长"));
+    }
+    if windows_host {
+        let bytes = raw.as_bytes();
+        let is_drive_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let is_unc = raw.starts_with(r"\\") && {
+            let rest = &raw[2..];
+            let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+            parts.next().is_some() && parts.next().is_some()
+        };
+        if !is_drive_abs && !is_unc {
+            return Err(Error::new(
+                "INVALID_ARG",
+                "下载目录必须是完整的 Windows 绝对路径（例如 C:\\Downloads）",
+            ));
+        }
+    } else {
+        if has_windows_drive_prefix(raw) {
+            return Err(Error::new(
+                "INVALID_ARG",
+                "当前系统不支持 Windows 盘符路径，请输入以 / 开头的绝对路径",
+            ));
+        }
+        if !raw.starts_with('/') {
+            return Err(Error::new(
+                "INVALID_ARG",
+                "下载目录必须是绝对路径（以 / 开头）",
+            ));
+        }
+        if Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(Error::new("INVALID_ARG", "下载目录不能包含 .. 上级目录段"));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn validate_download_dir(raw: &str) -> Result<String> {
+    validate_download_dir_for_host(raw, cfg!(windows))
+}
+
+const LEGACY_UI_FEATURE_SWITCH_KEYS: [&str; 6] = [
+    "previewSubtitlesEnabled",
+    "speedCouponEnabled",
+    "storageBreakdownEnabled",
+    "folderStatsEnabled",
+    "fileHistoryEnabled",
+    "recycleBinEnabled",
+];
+
 pub(crate) fn settings(doc: &Value) -> Value {
+    settings_for_profile(doc, None)
+}
+
+pub(crate) fn settings_for_profile(doc: &Value, profile_dir: Option<&Path>) -> Value {
     let mut defaults = json!({
-            "downloadDir":dirs::download_dir().unwrap_or_else(std::env::temp_dir).to_string_lossy(),
+            "downloadDir": default_download_dir(profile_dir).to_string_lossy(),
             "askDownloadDir":false,
             "uploadConcurrency":3,
             "downloadConcurrency":2,
@@ -551,7 +674,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "aiBetaEnabled":false,
             "serverOptIn":false,
             "telemetryOptIn":false,
-            "updateChannel":"stable",
+            "updateChannel": default_update_channel(),
             "announcementTargeting":false,
             "serverPrompted":false,
             "tutorialSeen":false,
@@ -571,10 +694,15 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         return base;
     };
     crate::features::merge(&mut base, p);
+    for key in LEGACY_UI_FEATURE_SWITCH_KEYS {
+        if let Some(enabled) = p.get(key).and_then(Value::as_bool) {
+            base[key] = json!(enabled);
+        }
+    }
     if let Some(dir) = p
         .get("downloadDir")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .filter(|s| validate_download_dir(s).is_ok())
     {
         base["downloadDir"] = json!(dir);
     }
@@ -616,7 +744,11 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         base["downloadChannel"] = json!(ch);
     }
     if let Some(theme) = p.get("theme") {
-        base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
+        base["theme"] = json!(match theme.as_str() {
+            Some("dark") => "dark",
+            Some("system") => "system",
+            _ => "light",
+        });
     }
     if let Some(channel @ ("stable" | "beta")) = p.get("updateChannel").and_then(Value::as_str) {
         base["updateChannel"] = json!(channel);
@@ -1210,5 +1342,123 @@ mod tests {
             ]
         });
         assert_eq!(earliest_critical_cookie_expiry_ms(&doc), Some(future));
+    }
+
+    #[test]
+    fn default_download_dir_avoids_temp_dir_and_prefers_home_or_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+
+        // Headless Linux with no XDG and no HOME -> <profile>/downloads (never /tmp)
+        let from_profile = default_download_dir_with(None, None, Some(profile.path()));
+        assert_eq!(from_profile, profile.path().join("downloads"));
+        assert_ne!(from_profile, std::env::temp_dir());
+
+        // HOME=/tmp must not produce /tmp/Downloads; fall back to <profile>/downloads
+        let from_tmp_home =
+            default_download_dir_with(None, Some(std::env::temp_dir()), Some(profile.path()));
+        assert_eq!(from_tmp_home, profile.path().join("downloads"));
+
+        // Non-empty existing HOME -> $HOME/Downloads
+        let from_home = default_download_dir_with(None, Some(home.path().to_path_buf()), Some(profile.path()));
+        assert_eq!(from_home, home.path().join("Downloads"));
+
+        // Explicit XDG downloads dir wins over HOME and profile
+        let from_xdg = default_download_dir_with(
+            Some(xdg.path().to_path_buf()),
+            Some(home.path().to_path_buf()),
+            Some(profile.path()),
+        );
+        assert_eq!(from_xdg, xdg.path());
+    }
+
+    #[test]
+    fn download_dir_validation_enforces_host_os_absolute_path_rules() {
+        // Unix host rules
+        assert!(validate_download_dir_for_host("/var/lib/quark/下载 目录", false).is_ok());
+        assert!(validate_download_dir_for_host("/tmp/custom", false).is_ok());
+        for bad in [
+            "",
+            "   ",
+            "relative/downloads",
+            "./downloads",
+            "../downloads",
+            r"C:\Downloads",
+            "D:/Downloads",
+            "c:Downloads",
+            r"\\server\share",
+            "/tmp/bad\0dir",
+            "/tmp/a/../b",
+        ] {
+            let err = validate_download_dir_for_host(bad, false).unwrap_err();
+            assert_eq!(err.code, "INVALID_ARG", "unix should reject {bad:?}");
+        }
+
+        // Windows host rules
+        for good in [r"C:\Downloads", "D:/下载 目录", r"\\fileserver\share\dir"] {
+            assert!(
+                validate_download_dir_for_host(good, true).is_ok(),
+                "windows should accept {good:?}"
+            );
+        }
+        for bad in ["", "Downloads", "C:Downloads", "/Downloads", r"\Downloads", "C:\\bad\0dir"] {
+            let err = validate_download_dir_for_host(bad, true).unwrap_err();
+            assert_eq!(err.code, "INVALID_ARG", "windows should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_channel_defaults_beta_for_prerelease_and_respects_explicit_choice() {
+        assert_eq!(default_update_channel_for_version("1.6.0-beta.1"), "beta");
+        assert_eq!(default_update_channel_for_version("1.6.0-rc.2"), "beta");
+        assert_eq!(default_update_channel_for_version("1.6.0-alpha.1"), "beta");
+        assert_eq!(default_update_channel_for_version("1.6.0"), "stable");
+        assert_eq!(default_update_channel_for_version("1.5.1"), "stable");
+
+        let defaults = settings(&json!({}));
+        assert_eq!(defaults["updateChannel"], default_update_channel());
+        let explicit_stable = merge_settings(defaults.clone(), json!({"updateChannel": "stable"}));
+        assert_eq!(explicit_stable["updateChannel"], "stable");
+        let explicit_beta = merge_settings(explicit_stable.clone(), json!({"updateChannel": "beta"}));
+        assert_eq!(explicit_beta["updateChannel"], "beta");
+        let ignored = merge_settings(explicit_beta.clone(), json!({"updateChannel": "nightly"}));
+        assert_eq!(ignored["updateChannel"], "beta");
+    }
+
+    #[test]
+    fn theme_allows_system_and_legacy_feature_switches_roundtrip() {
+        let defaults = settings(&json!({}));
+        assert_eq!(defaults["theme"], "light");
+        assert_eq!(
+            merge_settings(defaults.clone(), json!({"theme": "system"}))["theme"],
+            "system"
+        );
+        assert_eq!(
+            merge_settings(defaults.clone(), json!({"theme": "dark"}))["theme"],
+            "dark"
+        );
+        assert_eq!(
+            merge_settings(defaults.clone(), json!({"theme": "neon"}))["theme"],
+            "light"
+        );
+
+        let switches = json!({
+            "previewSubtitlesEnabled": true,
+            "speedCouponEnabled": true,
+            "storageBreakdownEnabled": true,
+            "folderStatsEnabled": true,
+            "fileHistoryEnabled": true,
+            "recycleBinEnabled": true,
+            "unknownSwitch": true
+        });
+        let merged = merge_settings(defaults, switches);
+        for key in LEGACY_UI_FEATURE_SWITCH_KEYS {
+            assert_eq!(merged[key], true, "{key} should persist");
+        }
+        assert!(merged.get("unknownSwitch").is_none());
+        let toggled_off = merge_settings(merged, json!({"recycleBinEnabled": false, "fileHistoryEnabled": "bad"}));
+        assert_eq!(toggled_off["recycleBinEnabled"], false);
+        assert_eq!(toggled_off["fileHistoryEnabled"], true);
     }
 }

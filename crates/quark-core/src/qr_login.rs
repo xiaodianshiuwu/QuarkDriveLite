@@ -652,6 +652,7 @@ impl Core {
             state.active_qr = None;
             state.next_qr_flow_id = state.next_qr_flow_id.wrapping_add(1);
             state.active_coupon = None;
+            state.secret_token = None;
         }
         drop(_guard);
         let account = self.call_status();
@@ -672,5 +673,21 @@ pub(crate) fn qr_user_id(profile: &Value, config: &Value) -> Result<String> {
         return Err(Error::new("NEED_LOGIN", "扫码账号与网盘账号不一致，请重试"));
     }
     Ok(if uid.is_empty() { drive_uid } else { uid })
+}
+
+#[cfg(test)]
+pub(crate) fn test_verified_login(core: &Core, flow_id: u64, token: &str) -> QrVerifiedLogin {
+    QrVerifiedLogin {
+        _guard: QrExchangeGuard {
+            core: core.clone(),
+            flow_id,
+            token: token.to_owned(),
+        },
+        flow_id,
+        token: token.to_owned(),
+        cookies: json!([{"name": "__pus", "value": "qr-new", "domain": "quark.cn", "path": "/"}]),
+        uid: "qr-uid-2".to_owned(),
+        nick: "qr-user".to_owned(),
+    }
 }
 

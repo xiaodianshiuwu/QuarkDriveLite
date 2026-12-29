@@ -8,11 +8,15 @@
 
 use crate::{
     features::Feature,
-    files::{file_item, number, text, truth},
+    files::{
+        accepted_checked, file_item, merge_accepted_batches, number, page_metrics, text, truth,
+        BATCH_CHUNK_SIZE,
+    },
     wg, Core, Error, Result,
 };
 use reqwest::Method;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub(crate) const PRIVACY_ROOT_FID: &str = "2";
 pub(crate) const SECRET_AUTH_HEADER: &str = "X-U-Drive-Secret-Auth";
@@ -196,10 +200,9 @@ impl Core {
                         }
                         Err(e) => return Err(e),
                     };
-                    let raw = env["data"]["list"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
+                    let raw = env["data"]["list"].as_array().ok_or_else(|| {
+                        Error::new("SERVER", "隐私空间响应缺少文件列表，请刷新重试")
+                    })?;
                     let list: Vec<Value> = raw
                         .iter()
                         .map(|item| {
@@ -209,24 +212,26 @@ impl Core {
                             row
                         })
                         .collect();
-                    let total = number(&env["metadata"]["_total"], list.len() as i64);
-                    let has_more = page * size < total;
+                    let total = number(&env["metadata"]["_total"], -1);
+                    let (effective_size, has_more) =
+                        page_metrics(&env, page, size, raw.len(), total);
                     Ok(json!({
                         "list": list,
                         "total": total,
                         "page": page,
-                        "size": size,
+                        "size": effective_size,
                         "hasMore": has_more,
                         "pdirFid": pdir_fid,
                     }))
                 }
                 "secret.move" => {
+                    let mut seen = HashSet::new();
                     let fids: Vec<String> = params["fids"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(|v| sanitize_id(v.as_str(), 256).map(str::to_owned))
-                        .take(500)
+                        .filter(|id| seen.insert(id.clone()))
                         .collect();
                     if fids.is_empty() {
                         return Err(invalid("请选择要移入或移出隐私空间的文件"));
@@ -238,48 +243,82 @@ impl Core {
                     } else {
                         sanitize_id(params["toPdirFid"].as_str(), 256).unwrap_or(PRIVACY_ROOT_FID)
                     };
-                    let body = json!({
-                        "action_type": "2",
-                        "to_pdir_fid": to_pdir_fid,
-                        "filelist": fids,
-                        "exclude_fids": [],
-                        "check_bind_phone": true,
-                        "isToRemoveFromPrivacySpace": remove_from_secret,
-                        "lock_concurr_op": 1,
-                    });
-                    let env = if remove_from_secret {
-                        let token = self.secret_token_in_session(generation).ok_or_else(locked_err)?;
-                        match self
-                            .request_with_headers(
-                                generation,
-                                Method::POST,
-                                "/1/clouddrive/secret/file/move",
-                                &[],
-                                Some(body),
-                                &[(SECRET_AUTH_HEADER, token.as_str())],
-                            )
-                            .await
-                        {
-                            Ok(v) => v,
-                            Err(e) if e.biz_code == Some(24005) => {
-                                self.clear_secret_token();
-                                return Err(locked_err());
+                    let direction = if remove_from_secret { "out" } else { "in" };
+                    let mut succeeded: Vec<(Vec<String>, Value)> = Vec::new();
+                    let chunks: Vec<&[String]> = fids.chunks(BATCH_CHUNK_SIZE).collect();
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        self.ensure_session(generation)?;
+                        let body = json!({
+                            "action_type": "2",
+                            "to_pdir_fid": to_pdir_fid,
+                            "filelist": chunk,
+                            "exclude_fids": [],
+                            "check_bind_phone": true,
+                            "isToRemoveFromPrivacySpace": remove_from_secret,
+                            "lock_concurr_op": 1,
+                        });
+                        let req_res = if remove_from_secret {
+                            match self.secret_token_in_session(generation) {
+                                Some(token) => match self
+                                    .request_with_headers(
+                                        generation,
+                                        Method::POST,
+                                        "/1/clouddrive/secret/file/move",
+                                        &[],
+                                        Some(body),
+                                        &[(SECRET_AUTH_HEADER, token.as_str())],
+                                    )
+                                    .await
+                                {
+                                    Ok(v) => accepted_checked(&v),
+                                    Err(e) if e.biz_code == Some(24005) => {
+                                        self.clear_secret_token();
+                                        Err(locked_err())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                None => Err(locked_err()),
                             }
-                            Err(e) => return Err(e),
+                        } else {
+                            match self
+                                .post_in_session(generation, "/1/clouddrive/secret/file/move", body)
+                                .await
+                            {
+                                Ok(v) => accepted_checked(&v),
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match req_res {
+                            Ok(acc) => succeeded.push((chunk.to_vec(), acc)),
+                            Err(e) => {
+                                if succeeded.is_empty() {
+                                    return Err(e);
+                                }
+                                let unprocessed: Vec<String> = chunks[idx + 1..]
+                                    .iter()
+                                    .flat_map(|c| c.iter().cloned())
+                                    .collect();
+                                let mut out = merge_accepted_batches(
+                                    &succeeded,
+                                    Some((chunk.to_vec(), unprocessed, &e)),
+                                );
+                                if out.get("taskId").is_none() {
+                                    out["taskId"] = Value::Null;
+                                }
+                                out["toPdirFid"] = json!(to_pdir_fid);
+                                out["direction"] = json!(direction);
+                                return Ok(out);
+                            }
                         }
-                    } else {
-                        self.post_in_session(generation, "/1/clouddrive/secret/file/move", body)
-                            .await?
-                    };
-                    let task_id = text(&env["data"]["task_id"]);
-                    let finish = truth(&env["data"]["finish"]) || task_id.is_empty();
-                    Ok(json!({
-                        "ok": true,
-                        "done": finish,
-                        "taskId": if task_id.is_empty() { Value::Null } else { json!(task_id) },
-                        "toPdirFid": to_pdir_fid,
-                        "direction": if remove_from_secret { "out" } else { "in" },
-                    }))
+                    }
+                    let mut out = merge_accepted_batches(&succeeded, None);
+                    out["ok"] = json!(true);
+                    if out.get("taskId").is_none() {
+                        out["taskId"] = Value::Null;
+                    }
+                    out["toPdirFid"] = json!(to_pdir_fid);
+                    out["direction"] = json!(direction);
+                    Ok(out)
                 }
                 _ => Err(invalid("未知隐私空间方法")),
             }

@@ -71,6 +71,22 @@ async fn fresh_profile_has_no_optional_runtime_and_switches_presets() {
     assert_eq!(changed["featureRevision"],enabled["featureRevision"].as_u64().unwrap()+1);
     let reopened = Core::open(profile.path()).unwrap();
     assert_eq!(reopened.settings(), core.settings());
+
+    // D04: AgentModule::call rejects stale _expectedSessionGeneration with ABORTED
+    let stale_gen = core.session_generation();
+    core.call("auth.logout", Value::Null).await.unwrap();
+    assert_eq!(
+        agent
+            .call(
+                "chat.status",
+                json!({"_expectedSessionGeneration": stale_gen}),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "ABORTED"
+    );
 }
 
 #[cfg(unix)]

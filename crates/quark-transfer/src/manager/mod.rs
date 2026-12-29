@@ -166,6 +166,12 @@ pub(crate) struct Task {
     pub(crate) self_delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cloud_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) download_rel_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) download_rel_sources: Option<Vec<String>>,
     #[serde(skip)]
     pub sample: Option<(std::time::Instant, u64)>,
     #[serde(skip)]
@@ -231,6 +237,215 @@ impl Drop for WorkerCleanupGuard {
     }
 }
 type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
+
+type DownloadRelBatchItem = (PathBuf, Vec<(String, Option<String>)>);
+
+#[derive(Default)]
+struct DownloadDirMap {
+    /// parent_path_key -> (source_id -> resolved_segment)
+    by_source: HashMap<String, HashMap<String, String>>,
+    /// parent_path_key -> (target_collision_key -> source_id)
+    by_target: HashMap<String, HashMap<String, String>>,
+}
+
+impl DownloadDirMap {
+    fn normalize_parent_key(path: &Path) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let raw: String = path.to_string_lossy().nfc().collect();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            raw.to_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        }
+    }
+
+    fn make_source_id(raw: &str, dir_fid: Option<&str>) -> String {
+        match dir_fid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fid) => format!("fid:{fid}\0{raw}"),
+            None => format!("raw:{raw}"),
+        }
+    }
+
+    fn seed_from_tasks(&mut self, tasks: &[Task]) {
+        for task in tasks {
+            if task.kind != "download" {
+                continue;
+            }
+            let (Some(base), Some(sources), Some(local_dir)) = (
+                task.download_rel_base.as_deref(),
+                task.download_rel_sources.as_ref(),
+                task.local_dir.as_deref(),
+            ) else {
+                continue;
+            };
+            let base_path = Path::new(base);
+            let Ok(rel) = Path::new(local_dir).strip_prefix(base_path) else {
+                continue;
+            };
+            let resolved_segs: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            if resolved_segs.len() != sources.len() {
+                continue;
+            }
+            let mut parent = base_path.to_path_buf();
+            for (source_id, resolved_seg) in sources.iter().zip(resolved_segs) {
+                let pkey = Self::normalize_parent_key(&parent);
+                let tkey = crate::protocol::dir_collision_key(&resolved_seg);
+                self.by_source
+                    .entry(pkey.clone())
+                    .or_default()
+                    .entry(source_id.clone())
+                    .or_insert_with(|| resolved_seg.clone());
+                self.by_target
+                    .entry(pkey)
+                    .or_default()
+                    .entry(tkey)
+                    .or_insert_with(|| source_id.clone());
+                parent.push(&resolved_seg);
+            }
+        }
+    }
+
+    /// Resolve relative cloud directories for a batch of download items, ensuring:
+    /// 1. Distinct cloud dirs whose sanitized/truncated/case-folded names collide always get
+    ///    deterministic distinct local directory names.
+    /// 2. The same cloud dir across pages, batches, or restarts always maps to the same local dir.
+    fn resolve_batch(
+        &mut self,
+        items: &[DownloadRelBatchItem],
+    ) -> Result<Vec<(PathBuf, Vec<String>)>> {
+        let mut current_paths: Vec<PathBuf> = items.iter().map(|(base, _)| base.clone()).collect();
+        let mut source_ids_per_item: Vec<Vec<String>> = items
+            .iter()
+            .map(|(_, segs)| {
+                segs.iter()
+                    .map(|(raw, fid)| Self::make_source_id(raw, fid.as_deref()))
+                    .collect()
+            })
+            .collect();
+        let max_depth = items.iter().map(|(_, segs)| segs.len()).max().unwrap_or(0);
+
+        #[allow(clippy::needless_range_loop)]
+        for depth in 0..max_depth {
+            // Group item indices by normalized parent path at this depth.
+            let mut by_parent: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, (_, segs)) in items.iter().enumerate() {
+                if depth < segs.len() {
+                    let pkey = Self::normalize_parent_key(&current_paths[idx]);
+                    by_parent.entry(pkey).or_default().push(idx);
+                }
+            }
+            for (pkey, indices) in by_parent {
+                // Deduplicate distinct source_ids at this (parent, depth) in deterministic order.
+                let mut unique_sources: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                for &idx in &indices {
+                    let sid = &source_ids_per_item[idx][depth];
+                    let raw = &items[idx].1[depth].0;
+                    unique_sources.entry(sid.clone()).or_insert_with(|| raw.clone());
+                }
+                let mut group_counts: HashMap<String, usize> = HashMap::new();
+                let mut exact_counts: HashMap<String, usize> = HashMap::new();
+                let mut exact_reserved: HashSet<String> = HashSet::new();
+                for raw in unique_sources.values() {
+                    let def = crate::protocol::safe_dir_segment(raw);
+                    let dkey = crate::protocol::dir_collision_key(&def);
+                    *group_counts.entry(dkey.clone()).or_insert(0) += 1;
+                    if raw == &def {
+                        *exact_counts.entry(dkey.clone()).or_insert(0) += 1;
+                        exact_reserved.insert(dkey);
+                    }
+                }
+
+                let mut chosen_for_source: HashMap<String, String> = HashMap::new();
+                for (sid, raw) in &unique_sources {
+                    if let Some(existing) = self
+                        .by_source
+                        .get(&pkey)
+                        .and_then(|m| m.get(sid))
+                        .cloned()
+                    {
+                        chosen_for_source.insert(sid.clone(), existing);
+                        continue;
+                    }
+                    let def = crate::protocol::safe_dir_segment(raw);
+                    let dkey = crate::protocol::dir_collision_key(&def);
+                    let target_taken_by_other = self
+                        .by_target
+                        .get(&pkey)
+                        .and_then(|m| m.get(&dkey))
+                        .is_some_and(|owner| owner != sid);
+                    let batch_collides = group_counts.get(&dkey).copied().unwrap_or(0) > 1;
+                    let is_exact = raw == &def;
+                    let single_exact_in_batch = exact_counts.get(&dkey).copied().unwrap_or(0) == 1;
+                    let multi_exact_in_batch = exact_counts.get(&dkey).copied().unwrap_or(0) > 1;
+                    // Keep clean default name if:
+                    // - unclaimed in by_target, AND
+                    // - either no collision in this batch, OR this is the unique unmodified sibling,
+                    //   OR multiple unmodified siblings collide (e.g. "Docs" vs "docs") and this is
+                    //   the first in deterministic BTreeMap order (target_taken_by_other is false).
+                    let can_keep_default = !target_taken_by_other
+                        && (!batch_collides
+                            || (is_exact && (single_exact_in_batch || multi_exact_in_batch)));
+                    let chosen = if can_keep_default {
+                        def
+                    } else {
+                        let mut attempt = 0usize;
+                        loop {
+                            let cand = crate::protocol::disambiguate_dir_segment(raw, sid, attempt);
+                            let ckey = crate::protocol::dir_collision_key(&cand);
+                            let taken = self
+                                .by_target
+                                .get(&pkey)
+                                .and_then(|m| m.get(&ckey))
+                                .is_some_and(|owner| owner != sid);
+                            let hits_other_exact =
+                                exact_reserved.contains(&ckey) && !(is_exact && ckey == dkey);
+                            if !taken && !hits_other_exact {
+                                break cand;
+                            }
+                            attempt += 1;
+                        }
+                    };
+                    let chosen_key = crate::protocol::dir_collision_key(&chosen);
+                    self.by_source
+                        .entry(pkey.clone())
+                        .or_default()
+                        .insert(sid.clone(), chosen.clone());
+                    self.by_target
+                        .entry(pkey.clone())
+                        .or_default()
+                        .insert(chosen_key, sid.clone());
+                    chosen_for_source.insert(sid.clone(), chosen);
+                }
+
+                for idx in indices {
+                    let sid = &source_ids_per_item[idx][depth];
+                    let seg = chosen_for_source
+                        .get(sid)
+                        .expect("resolved segment for source");
+                    current_paths[idx].push(seg);
+                    if !current_paths[idx].starts_with(&items[idx].0) {
+                        return Err(err("INVALID_ARG", "下载子目录路径无效"));
+                    }
+                }
+            }
+        }
+
+        // Trim empty source_ids lists cleanly.
+        for sids in &mut source_ids_per_item {
+            sids.shrink_to_fit();
+        }
+        Ok(current_paths
+            .into_iter()
+            .zip(source_ids_per_item)
+            .collect())
+    }
+}
+
 pub(crate) struct Inner {
     pub core: Core,
     tasks: Mutex<Vec<Task>>,
@@ -243,6 +458,7 @@ pub(crate) struct Inner {
     persisted_seq: AtomicU64,
     pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
     fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
+    download_dir_map: Mutex<DownloadDirMap>,
     next_prep_id: AtomicU64,
     upload_prep: Mutex<UploadPrepState>,
     started: AtomicBool,
@@ -429,10 +645,206 @@ fn compute_transfer_summary(tasks: &[Task]) -> Value {
     })
 }
 
+fn resolve_profile_relative_path(profile_dir: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Some(profile_dir.join(p).to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn find_migrated_profile_download_subpath(profile_dir: &Path, old_path: &Path) -> Option<PathBuf> {
+    if old_path.starts_with(profile_dir) || old_path.exists() {
+        return None;
+    }
+    let comps: Vec<_> = old_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if let std::path::Component::Normal(name) = comp {
+            if name.to_string_lossy().eq_ignore_ascii_case("downloads") {
+                let mut candidate = profile_dir.to_path_buf();
+                for tail in &comps[idx..] {
+                    candidate.push(tail.as_os_str());
+                }
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// X06: Gracefully resolve profile-relative or migrated download/checkpoint/temp paths when
+/// opening `TransferManager` after a profile directory migration. Never modifies existing
+/// external user paths or upload source paths.
+fn reconcile_migrated_task_paths(
+    profile_dir: &Path,
+    t: &mut Task,
+    checkpoint_dir: &Path,
+    had_sidecar: bool,
+) -> bool {
+    if t.kind != "download" {
+        return false;
+    }
+    let mut changed = false;
+    let mut cp_changed = false;
+
+    // 1. Resolve any profile-relative paths against the active `profile_dir`.
+    if let Some(ld) = t.local_dir.as_deref() {
+        if let Some(resolved) = resolve_profile_relative_path(profile_dir, ld) {
+            t.local_dir = Some(resolved);
+            changed = true;
+        }
+    }
+    if let Some(lp) = t.local_path.as_deref() {
+        if let Some(resolved) = resolve_profile_relative_path(profile_dir, lp) {
+            t.local_path = Some(resolved);
+            changed = true;
+        }
+    }
+    if let Some(rb) = t.download_rel_base.as_deref() {
+        if let Some(resolved) = resolve_profile_relative_path(profile_dir, rb) {
+            t.download_rel_base = Some(resolved);
+            changed = true;
+        }
+    }
+    if let Some(obj) = t.checkpoint.as_object_mut() {
+        for key in ["target", "temp", "publish_target"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
+                if let Some(resolved) = resolve_profile_relative_path(profile_dir, &val) {
+                    obj.insert(key.into(), json!(resolved));
+                    changed = true;
+                    cp_changed = true;
+                }
+            }
+        }
+    }
+
+    // 2. Relocate missing download paths whose migrated copy exists under `profile_dir/downloads/...`.
+    if let Some(lp) = t.local_path.as_deref() {
+        let lp_path = Path::new(lp);
+        if let Some(migrated) = find_migrated_profile_download_subpath(profile_dir, lp_path) {
+            let valid = migrated
+                .metadata()
+                .map(|m| m.is_file() && (t.status != "done" || !t.size_known || m.len() == t.size))
+                .unwrap_or(false);
+            if valid {
+                if let Some(parent) = migrated.parent() {
+                    t.local_dir = Some(parent.to_string_lossy().into_owned());
+                }
+                t.local_path = Some(migrated.to_string_lossy().into_owned());
+                changed = true;
+            }
+        }
+    }
+    if let Some(ld) = t.local_dir.as_deref() {
+        if let Some(migrated) = find_migrated_profile_download_subpath(profile_dir, Path::new(ld)) {
+            if migrated.is_dir() {
+                t.local_dir = Some(migrated.to_string_lossy().into_owned());
+                changed = true;
+            }
+        }
+    }
+    if let Some(rb) = t.download_rel_base.as_deref() {
+        if let Some(migrated) = find_migrated_profile_download_subpath(profile_dir, Path::new(rb)) {
+            if migrated.is_dir() {
+                t.download_rel_base = Some(migrated.to_string_lossy().into_owned());
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Reconcile checkpoint `target` / `temp` / `publish_target` against migrated temp files
+    //    and `t.local_dir` so sidecar checkpoints remain owned (`validate_owned`) across migration.
+    let old_temp = t
+        .checkpoint
+        .get("temp")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref temp_str) = old_temp {
+        if let Some(migrated_temp) =
+            find_migrated_profile_download_subpath(profile_dir, Path::new(temp_str))
+        {
+            if migrated_temp.is_file() {
+                if let Some(parent) = migrated_temp.parent() {
+                    let parent_str = parent.to_string_lossy().into_owned();
+                    if t.local_dir.as_deref() != Some(parent_str.as_str()) {
+                        t.local_dir = Some(parent_str);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dir_str) = t.local_dir.clone() {
+        let dir_path = Path::new(&dir_str);
+        if let Some(obj) = t.checkpoint.as_object_mut() {
+            let old_target = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(old_target_str) = old_target {
+                let old_target_path = Path::new(&old_target_str);
+                if old_target_path.parent() != Some(dir_path) {
+                    if let Some(fname) = old_target_path.file_name() {
+                        let new_target = dir_path.join(fname);
+                        let new_temp = format!(
+                            "{}.{}.qkdownloading",
+                            new_target.to_string_lossy(),
+                            t.id
+                        );
+                        let old_missing = !old_target_path.exists()
+                            && old_temp
+                                .as_deref()
+                                .is_none_or(|p| !Path::new(p).exists());
+                        let new_exists =
+                            Path::new(&new_temp).exists() || new_target.exists();
+                        if old_missing || new_exists || dir_path.starts_with(profile_dir) {
+                            obj.insert(
+                                "target".into(),
+                                json!(new_target.to_string_lossy().into_owned()),
+                            );
+                            obj.insert("temp".into(), json!(new_temp));
+                            if let Some(pub_target) = obj
+                                .get("publish_target")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                            {
+                                if let Some(pfname) = Path::new(&pub_target).file_name() {
+                                    obj.insert(
+                                        "publish_target".into(),
+                                        json!(dir_path.join(pfname).to_string_lossy().into_owned()),
+                                    );
+                                }
+                            }
+                            changed = true;
+                            cp_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cp_changed && had_sidecar && safe_sidecar_id(&t.id) {
+        let sidecar = checkpoint_dir.join(format!("{}.json", t.id));
+        let _ = atomic_json(&sidecar, &t.checkpoint);
+    }
+    changed
+}
+
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
-        let path = core.profile_dir().join("transfer-tasks.json");
-        let checkpoint_dir = core.profile_dir().join("transfer-checkpoints");
+        let profile_dir = core.profile_dir().to_path_buf();
+        let path = profile_dir.join("transfer-tasks.json");
+        let checkpoint_dir = profile_dir.join("transfer-checkpoints");
         let (mut tasks, mut changed): (Vec<Task>, bool) = match std::fs::read(&path) {
             Ok(bytes) => (serde_json::from_slice(&bytes)
                 .map_err(|_| err("LOCAL_IO", "任务记录损坏，原文件已保留"))?, false),
@@ -466,16 +878,21 @@ impl TransferManager {
                     changed = true;
                 }
             }
+            let mut had_sidecar = false;
             if !matches!(t.status.as_str(), "done" | "canceled") && safe_sidecar_id(&t.id) {
                 let sidecar = checkpoint_dir.join(format!("{}.json", t.id));
                 if let Ok(bytes) = std::fs::read(&sidecar) {
                     if let Ok(cp) = serde_json::from_slice::<Value>(&bytes) {
                         if !cp.is_null() {
                             t.checkpoint = cp;
+                            had_sidecar = true;
                         }
                     }
                 }
                 resumable_ids.insert(t.id.clone());
+            }
+            if reconcile_migrated_task_paths(&profile_dir, t, &checkpoint_dir, had_sidecar) {
+                changed = true;
             }
             if t.status == "running" || t.status == "pending" {
                 t.status = "paused".into();
@@ -487,6 +904,8 @@ impl TransferManager {
             t.speed = 0;
             t.eta = -1;
         }
+        let mut download_dir_map = DownloadDirMap::default();
+        download_dir_map.seed_from_tasks(&tasks);
         if let Ok(entries) = std::fs::read_dir(&checkpoint_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -517,6 +936,7 @@ impl TransferManager {
                 persisted_seq: AtomicU64::new(0),
                 pending_sidecar_cleanups: Mutex::new(Vec::new()),
                 fresh_upload_dirs: Mutex::new(HashMap::new()),
+                download_dir_map: Mutex::new(download_dir_map),
                 next_prep_id: AtomicU64::new(0),
                 upload_prep: Mutex::new(UploadPrepState::default()),
                 started: AtomicBool::new(false),
@@ -1313,10 +1733,16 @@ impl TransferManager {
         self.write_checkpoint_sidecar(id, &checkpoint)?;
         self.checkpoint_in_memory(id, checkpoint)
     }
-    /// Update in-memory task checkpoint without writing a disk sidecar file.
-    /// Used for small single-part uploads (<4 MiB) to eliminate per-stage atomic FS writes
-    /// while keeping `t.checkpoint` (including `attributable_upload` file stamps) intact.
+    /// Update in-memory task checkpoint without creating a new disk sidecar file.
+    /// If a durable sidecar already exists on disk (e.g. written by a mutating phase),
+    /// update it too so crash recovery never reloads a stale earlier phase.
     pub(crate) fn checkpoint_in_memory(&self, id: &str, checkpoint: Value) -> Result<()> {
+        if self
+            .checkpoint_sidecar_path(id)
+            .is_some_and(|p| p.exists())
+        {
+            self.write_checkpoint_sidecar(id, &checkpoint)?;
+        }
         {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let t = tasks
@@ -1661,6 +2087,10 @@ impl TransferManager {
         }
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        Box::pin(self.call_inner(method, params)).await
+    }
+
+    async fn call_inner(&self, method: &str, params: Value) -> Result<Value> {
         self.start_scheduler();
         match method {
             "transfer.list" => Ok(self.snapshot()),
@@ -1763,11 +2193,13 @@ impl TransferManager {
                     let make_upload_task = |entry: UploadItem, target_fid: String, ids_out: &mut Vec<String>| {
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
-                        let name = Path::new(&entry.local_path)
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
+                        let name = entry.cloud_name.clone().unwrap_or_else(|| {
+                            Path::new(&entry.local_path)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        });
                         ids_out.push(id.clone());
                         Task {
                             id,
@@ -1798,6 +2230,9 @@ impl TransferManager {
                             self_delivery: None,
                             channel: None,
                             fallback_reason: None,
+                            cloud_name: entry.cloud_name,
+                            download_rel_base: None,
+                            download_rel_sources: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -1960,6 +2395,61 @@ impl TransferManager {
                     } else {
                         None
                     };
+                    let base_local_dir = params["localDir"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_dl_dir.as_str())
+                        .to_string();
+                    if !Path::new(&base_local_dir).is_absolute() {
+                        return Err(err("INVALID_ARG", "请选择下载目录"));
+                    }
+                    let base_local_path = PathBuf::from(&base_local_dir);
+                    let mut raw_rel_batch: Vec<DownloadRelBatchItem> =
+                        Vec::with_capacity(items.len());
+                    for index in 0..items.len() {
+                        let rel_entry = &params["relDirs"][index];
+                        let fid_entry = &params["relDirFids"][index];
+                        let dir_fids: Vec<Option<String>> = fid_entry
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|v| {
+                                        v.as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let raw_segments: Vec<String> = if let Some(arr) = rel_entry.as_array() {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_owned())
+                                .collect()
+                        } else if let Some(s) = rel_entry.as_str() {
+                            s.split(['/', '\\'])
+                                .filter(|part| !part.trim().is_empty())
+                                .map(|part| part.to_owned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let pairs = raw_segments
+                            .into_iter()
+                            .enumerate()
+                            .map(|(seg_idx, raw)| {
+                                let dfid = dir_fids.get(seg_idx).cloned().flatten();
+                                (raw, dfid)
+                            })
+                            .collect();
+                        raw_rel_batch.push((base_local_path.clone(), pairs));
+                    }
+                    let resolved_rel_dirs = {
+                        let mut dir_map = self.inner.download_dir_map.lock().unwrap();
+                        dir_map.resolve_batch(&raw_rel_batch)?
+                    };
                     for (index, item) in items.iter().enumerate() {
                         let value = item
                             .as_str()
@@ -1984,39 +2474,12 @@ impl TransferManager {
                         let was_share = share_context.is_some();
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
-                        let base_local_dir = params["localDir"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(default_dl_dir.as_str())
-                            .to_string();
-                        if !Path::new(&base_local_dir).is_absolute() {
-                            return Err(err("INVALID_ARG", "请选择下载目录"));
-                        }
-                        let local_dir = {
-                            let rel_entry = &params["relDirs"][index];
-                            let segments: Vec<String> = if let Some(arr) = rel_entry.as_array() {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .map(|s| s.to_owned())
-                                    .collect()
-                            } else if let Some(s) = rel_entry.as_str() {
-                                s.split(['/', '\\'])
-                                    .filter(|part| !part.trim().is_empty())
-                                    .map(|part| part.to_owned())
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            if segments.is_empty() {
-                                base_local_dir
-                            } else {
-                                crate::protocol::join_safe_rel_dir(
-                                    Path::new(&base_local_dir),
-                                    &segments,
-                                )?
-                                .to_string_lossy()
-                                .into_owned()
-                            }
+                        let (resolved_dir_path, resolved_sources) = &resolved_rel_dirs[index];
+                        let local_dir = resolved_dir_path.to_string_lossy().into_owned();
+                        let (download_rel_base, download_rel_sources) = if resolved_sources.is_empty() {
+                            (None, None)
+                        } else {
+                            (Some(base_local_dir.clone()), Some(resolved_sources.clone()))
                         };
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
@@ -2059,6 +2522,9 @@ impl TransferManager {
                                 .then(|| "new".to_owned()),
                             channel: None,
                             fallback_reason: None,
+                            cloud_name: None,
+                            download_rel_base,
+                            download_rel_sources,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,

@@ -73,11 +73,33 @@ struct Checkpoint {
     returned_fid: Option<String>,
     #[serde(default)]
     std_mode: bool,
+    #[serde(default)]
+    legacy_part_size: u64,
 }
 const SMALL_CHECKPOINT_DISK_SKIP_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Mutating or commit-sensitive phases must always be durably checkpointed to disk
+/// regardless of file size so crash recovery preserves `COMMIT_UNCERTAIN` safety (G13).
+fn is_durable_checkpoint_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "pre_started"
+            | "pre_prepared"
+            | "prepared"
+            | "hash_started"
+            | "parts"
+            | "complete_started"
+            | "completed"
+            | "finish_started"
+            | "result"
+    )
+}
+
 fn should_write_checkpoint_sidecar(cp: &Checkpoint) -> bool {
-    cp.size >= SMALL_CHECKPOINT_DISK_SKIP_BYTES || cp.parts.len() > 1
+    cp.size >= SMALL_CHECKPOINT_DISK_SKIP_BYTES
+        || cp.parts.len() > 1
+        || cp.pre.is_some()
+        || is_durable_checkpoint_phase(&cp.phase)
 }
 
 fn store_timed(
@@ -539,6 +561,42 @@ fn build_std_finish_body(task_id: &str, parts: &BTreeMap<u64, String>) -> Value 
     })
 }
 
+fn resumed_std_single_part(
+    cp: &Checkpoint,
+    pre: &Value,
+    size: u64,
+) -> Option<(StdSignedPart, Option<String>)> {
+    if !cp.std_mode || size > STD_SINGLE_PART_MAX_BYTES {
+        return None;
+    }
+    let signed = parse_std_single_signed_part(pre)?;
+    let upload_id = pre["upload_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((signed, upload_id))
+}
+
+fn reset_expired_std_single_checkpoint(cp: &mut Checkpoint) -> bool {
+    if !cp.parts.is_empty() {
+        return false;
+    }
+    cp.pre = None;
+    cp.std_mode = false;
+    cp.phase.clear();
+    true
+}
+
+fn resolve_legacy_fallback_part_size(cp: &Checkpoint, pre: &Value) -> u64 {
+    if cp.legacy_part_size > 0 && validate_part_size(cp.legacy_part_size).is_ok() {
+        return cp.legacy_part_size;
+    }
+    pre["part_size"]
+        .as_u64()
+        .filter(|&v| validate_part_size(v).is_ok())
+        .unwrap_or(OBSERVED_PART_BYTES)
+}
+
 fn choose_std_part_size(size: u64, server_part_size: u64) -> u64 {
     if server_part_size == OBSERVED_PART_BYTES && size >= 32 * 1024 * 1024 {
         let preferred = if size >= 256 * 1024 * 1024 {
@@ -960,6 +1018,13 @@ async fn run_std_single_part_upload(
                             signed = next_signed.clone();
                         }
                     } else {
+                        // G14: Without `upload_id`, the single-part presigned URL cannot be
+                        // refreshed in place. Since no part has been committed yet (`cp.parts`
+                        // is empty), reset `pre`/`phase` durably so retry re-registers cleanly
+                        // instead of deadlocking forever on the expired URL.
+                        if reset_expired_std_single_checkpoint(cp) {
+                            let _ = store_timed(m, id, cp, Some(tel));
+                        }
                         return Err(e);
                     }
                 }
@@ -1552,7 +1617,12 @@ pub(crate) async fn run(
         .transpose()?;
     let mut inspected_part_size = resumed_part_size
         .or_else(|| (cp.part_size > 0).then(|| validate_part_size(cp.part_size).ok()).flatten())
-        .or_else(|| (size > 0 && size.div_ceil(OBSERVED_PART_BYTES) <= 10_000).then_some(OBSERVED_PART_BYTES));
+        .or_else(|| {
+            // G21: Predict the upgraded std part size (e.g. 8 MiB for 32–64 MiB files)
+            // so fresh uploads avoid hashing the entire file from disk twice.
+            let predicted = choose_std_part_size(size, OBSERVED_PART_BYTES);
+            (size > 0 && size.div_ceil(predicted) <= 10_000).then_some(predicted)
+        });
     let defer_initial_inspect =
         size > DEFER_INSPECT_MIN_BYTES && cp.pre.is_none() && cp.md5.is_empty();
     let needs_baseline = cp.baseline.is_none();
@@ -1808,6 +1878,7 @@ pub(crate) async fn run(
                             .filter(|&v| v > 0)
                             .unwrap_or(OBSERVED_PART_BYTES);
                         cp.std_mode = !is_finish;
+                        cp.legacy_part_size = raw_part_size;
                         cp.part_size = if is_finish {
                             raw_part_size
                         } else {
@@ -2082,35 +2153,31 @@ pub(crate) async fn run(
         )
         .await;
     }
-    let part_size = validate_part_size(cp.part_size)?;
+    let mut part_size = validate_part_size(cp.part_size)?;
     if cp.phase == "parts" {
-        // Resumed `std` single_part upload without an `upload_id` reuses its pre-signed single URL.
-        if cp.std_mode
-            && size <= STD_SINGLE_PART_MAX_BYTES
-            && pre["upload_id"].as_str().is_none_or(str::is_empty)
-        {
-            if let Some(signed) = parse_std_single_signed_part(&pre) {
-                return run_std_single_part_upload(
-                    m,
-                    id,
-                    parent,
-                    name,
-                    &local,
-                    &stamp,
-                    &mut cp,
-                    signed,
-                    task_id,
-                    None,
-                    task.rate_limit_bps,
-                    allow_http,
-                    token,
-                    generation,
-                    tel,
-                )
-                .await;
-            }
+        // G14: Resumed `std` single_part uploads (with or without `upload_id`) must stay on
+        // the single-part path and forward `upload_id` when present so expired URLs can refresh.
+        if let Some((signed, upload_id_opt)) = resumed_std_single_part(&cp, &pre, size) {
+            return run_std_single_part_upload(
+                m,
+                id,
+                parent,
+                name,
+                &local,
+                &stamp,
+                &mut cp,
+                signed,
+                task_id,
+                upload_id_opt.as_deref(),
+                task.rate_limit_bps,
+                allow_http,
+                token,
+                generation,
+                tel,
+            )
+            .await;
         }
-        let count = size.div_ceil(part_size);
+        let mut count = size.div_ceil(part_size);
         if count > 10_000 {
             return Err(err("INVALID_ARG", "服务端分片参数会超过 10000 片上限"));
         }
@@ -2145,9 +2212,9 @@ pub(crate) async fn run(
         } else {
             Some(Arc::new(UploadRate::new(task.rate_limit_bps.max(16 * 1024))))
         };
-        let contexts = Arc::new(inspected.contexts);
+        let mut contexts = Arc::new(inspected.contexts);
         let std_contexts = Arc::new(inspected.std_contexts);
-        let part_hashes = Arc::new(inspected.part_md5);
+        let mut part_hashes = Arc::new(inspected.part_md5);
         let upload_id = required(&pre, "upload_id")?;
 
         let mut run_legacy_parts = !cp.std_mode;
@@ -2175,7 +2242,28 @@ pub(crate) async fn run(
             {
                 StdMultipartOutcome::Completed => {}
                 StdMultipartOutcome::FallbackToLegacy => {
+                    // G21: Restore server-specified legacy part_size instead of keeping the
+                    // client-upgraded std part size (8/16 MiB) when falling back to legacy OSS.
                     cp.std_mode = false;
+                    let legacy_ps = resolve_legacy_fallback_part_size(&cp, &pre);
+                    if legacy_ps != part_size {
+                        cp.part_size = legacy_ps;
+                        part_size = legacy_ps;
+                        count = size.div_ceil(part_size);
+                        if count > 10_000 {
+                            return Err(err("INVALID_ARG", "服务端分片参数会超过 10000 片上限"));
+                        }
+                        tel.set_chunk_size(part_size);
+                        tel.set_stage("inspect_parts");
+                        let hash_start = Instant::now();
+                        let reinspected = inspect(&local, &stamp, Some(part_size), token).await?;
+                        tel.add_hash_ms(hash_start.elapsed().as_millis() as u64);
+                        if reinspected.md5 != cp.md5 || reinspected.sha1 != cp.sha1 {
+                            return Err(err("CONFLICT", "上传源文件内容已变化，已停止分片提交"));
+                        }
+                        contexts = Arc::new(reinspected.contexts);
+                        part_hashes = Arc::new(reinspected.part_md5);
+                    }
                     store_timed(m, id, &cp, Some(tel))?;
                     run_legacy_parts = true;
                 }
@@ -3831,7 +3919,8 @@ async fn resolve_upload_baseline(
                 return Ok((entry.by_name.get(&normalized).cloned().unwrap_or_default(), 2));
             }
         } else {
-            let by_name = collect_destination_files(m, parent, None, token, generation).await?;
+            let by_name =
+                Box::pin(collect_destination_files(m, parent, None, token, generation)).await?;
             let result = by_name.get(&normalized).cloned().unwrap_or_default();
             let mut claimed = HashSet::new();
             claimed.insert(normalized);
@@ -3843,7 +3932,7 @@ async fn resolve_upload_baseline(
             return Ok((result, 0));
         }
     }
-    matching(m, parent, name, token, generation)
+    Box::pin(matching(m, parent, name, token, generation))
         .await
         .map(|items| (items, 0))
 }
@@ -4372,27 +4461,156 @@ mod tests {
     }
 
     #[test]
-    fn small_single_part_uploads_skip_disk_sidecar_writes() {
-        let small = Checkpoint {
+    fn small_single_part_uploads_persist_durable_mutating_phases_g13() {
+        // Pre-mutation empty phase on <4 MiB file can stay in memory.
+        let small_initial = Checkpoint {
             size: 512 * 1024,
             ..Default::default()
         };
-        assert!(!should_write_checkpoint_sidecar(&small));
+        assert!(!should_write_checkpoint_sidecar(&small_initial));
 
-        let mut multi_part = Checkpoint {
-            size: 2 * 1024 * 1024,
+        // G13: Every mutating/commit-sensitive phase MUST write durably to disk even for <4 MiB files.
+        for phase in [
+            "pre_started",
+            "pre_prepared",
+            "prepared",
+            "hash_started",
+            "parts",
+            "complete_started",
+            "completed",
+            "finish_started",
+            "result",
+        ] {
+            let cp = Checkpoint {
+                size: 512 * 1024,
+                phase: phase.into(),
+                ..Default::default()
+            };
+            assert!(
+                should_write_checkpoint_sidecar(&cp),
+                "small upload phase {phase} must write durable sidecar"
+            );
+        }
+
+        // Once pre-registration exists, sidecar persistence is also required.
+        let with_pre = Checkpoint {
+            size: 1024,
+            pre: Some(json!({"task_id": "t-1"})),
             ..Default::default()
         };
-        multi_part.parts.insert(1, "etag1".into());
-        assert!(!should_write_checkpoint_sidecar(&multi_part));
-        multi_part.parts.insert(2, "etag2".into());
-        assert!(should_write_checkpoint_sidecar(&multi_part));
+        assert!(should_write_checkpoint_sidecar(&with_pre));
 
         let large = Checkpoint {
             size: SMALL_CHECKPOINT_DISK_SKIP_BYTES,
             ..Default::default()
         };
         assert!(should_write_checkpoint_sidecar(&large));
+    }
+
+    #[test]
+    fn g21_predicted_std_part_size_and_legacy_fallback_restore() {
+        // 32–64 MiB fresh uploads predict 8 MiB matching choose_std_part_size (avoids double-hash).
+        let size_40m = 40 * 1024 * 1024;
+        assert_eq!(choose_std_part_size(size_40m, OBSERVED_PART_BYTES), 8 * 1024 * 1024);
+        assert_eq!(
+            choose_std_part_size(32 * 1024 * 1024, OBSERVED_PART_BYTES),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            choose_std_part_size(16 * 1024 * 1024, OBSERVED_PART_BYTES),
+            OBSERVED_PART_BYTES
+        );
+
+        // FallbackToLegacy restores original server part_size rather than keeping upgraded 8/16 MiB.
+        let cp_with_legacy = Checkpoint {
+            part_size: 8 * 1024 * 1024,
+            legacy_part_size: OBSERVED_PART_BYTES,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_legacy_fallback_part_size(&cp_with_legacy, &json!({})),
+            OBSERVED_PART_BYTES
+        );
+
+        let cp_from_pre = Checkpoint {
+            part_size: 16 * 1024 * 1024,
+            legacy_part_size: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_legacy_fallback_part_size(&cp_from_pre, &json!({"part_size": 4 * 1024 * 1024})),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_legacy_fallback_part_size(&cp_from_pre, &json!({})),
+            OBSERVED_PART_BYTES
+        );
+    }
+
+    #[test]
+    fn g14_std_single_part_resume_routing_and_expired_reset() {
+        let pre_with_uid = json!({
+            "task_id": "remote-t1",
+            "upload_id": "uid-123",
+            "upload_urls": [{
+                "part_number": 1,
+                "upload_url": "https://up-oss.quark.cn/part1",
+                "signature_info": { "signature": "OSS sig-1" }
+            }]
+        });
+        let pre_without_uid = json!({
+            "task_id": "remote-t2",
+            "upload_urls": [{
+                "part_number": 1,
+                "upload_url": "https://up-oss.quark.cn/part1-nouid",
+                "signature_info": { "signature": "OSS sig-2" }
+            }]
+        });
+
+        let cp_std = Checkpoint {
+            std_mode: true,
+            phase: "parts".into(),
+            size: 1024,
+            ..Default::default()
+        };
+
+        // Resumed std single_part WITH upload_id must stay on single_part path and forward upload_id
+        let (signed_with_uid, uid) =
+            resumed_std_single_part(&cp_std, &pre_with_uid, 1024).expect("must route single_part");
+        assert_eq!(signed_with_uid.raw_url, "https://up-oss.quark.cn/part1");
+        assert_eq!(uid.as_deref(), Some("uid-123"));
+
+        // Resumed std single_part WITHOUT upload_id also routes to single_part with upload_id=None
+        let (signed_no_uid, no_uid) =
+            resumed_std_single_part(&cp_std, &pre_without_uid, 1024).expect("must route single_part");
+        assert_eq!(signed_no_uid.raw_url, "https://up-oss.quark.cn/part1-nouid");
+        assert_eq!(no_uid, None);
+
+        // Files larger than STD_SINGLE_PART_MAX_BYTES must NOT route to single_part
+        assert!(resumed_std_single_part(&cp_std, &pre_with_uid, STD_SINGLE_PART_MAX_BYTES + 1).is_none());
+
+        // SIGNATURE_EXPIRED without upload_id resets pre/phase/std_mode when no parts committed
+        let mut expiring = Checkpoint {
+            std_mode: true,
+            phase: "parts".into(),
+            pre: Some(pre_without_uid.clone()),
+            ..Default::default()
+        };
+        assert!(reset_expired_std_single_checkpoint(&mut expiring));
+        assert!(expiring.pre.is_none());
+        assert!(expiring.phase.is_empty());
+        assert!(!expiring.std_mode);
+
+        // Never reset if a part was already committed
+        let mut committed = Checkpoint {
+            std_mode: true,
+            phase: "completed".into(),
+            pre: Some(pre_without_uid),
+            ..Default::default()
+        };
+        committed.parts.insert(1, "etag-1".into());
+        assert!(!reset_expired_std_single_checkpoint(&mut committed));
+        assert!(committed.pre.is_some());
     }
 
     #[test]

@@ -47,7 +47,10 @@ fun TransfersScreen(vm: MainViewModel) {
     val a1 = LocalA1.current.enabled
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
+    var shareSaveTask by remember { mutableStateOf<TransferTask?>(null) }
     val fastEnabled = settings.optString("downloadChannel") == "fast"
+    val doneCount = remember(tasks) { tasks.count { it.status == "done" } }
+    val inProgressCount = remember(tasks) { tasks.count { it.status != "done" } }
     val filtered = remember(tasks, filterTab, a1, query) {
         if (a1) return@remember tasks.filter { it.matchesQueue(filterTab, query) }
         when (filterTab) {
@@ -79,8 +82,8 @@ fun TransfersScreen(vm: MainViewModel) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "重试失败")
                         }
                     }
-                    if (summary.finished > 0) {
-                        IconButton(onClick = { vm.transferAction("transfer.clear") }) {
+                    if (doneCount > 0) {
+                        IconButton(onClick = { vm.clearCompletedTransfers() }) {
                             Icon(Icons.Rounded.CleaningServices, contentDescription = "清理已完成")
                         }
                     }
@@ -237,7 +240,7 @@ fun TransfersScreen(vm: MainViewModel) {
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                "进行中 ${summary.active} · 暂停 ${summary.paused} · 失败 ${summary.failed} · 已完成 ${summary.finished}",
+                                "进行中 ${summary.active} · 暂停 ${summary.paused} · 失败 ${summary.failed} · 已完成 $doneCount",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -263,9 +266,9 @@ fun TransfersScreen(vm: MainViewModel) {
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                     val labels = listOf(
-                        "进行中 (${summary.total - summary.finished})",
-                        "已完成 (${summary.finished})",
-                        "全部 (${summary.total})",
+                        "进行中 ($inProgressCount)",
+                        "已完成 ($doneCount)",
+                        "全部 (${tasks.size})",
                     )
                     labels.forEachIndexed { idx, label ->
                         SegmentedButton(
@@ -302,7 +305,7 @@ fun TransfersScreen(vm: MainViewModel) {
                             onPause = { vm.transferAction("transfer.pause", id = task.id) },
                             onResume = { vm.transferAction("transfer.resume", id = task.id) },
                             onRetry = { vm.transferAction("transfer.retry", id = task.id) },
-                            onRemove = { vm.transferAction("transfer.remove", ids = listOf(task.id)) },
+                            onRemove = { vm.cancelOrRemoveTask(task) },
                             onOpenLocal = {
                                 if (!vm.storage.openLocalFile(task.localPath)) {
                                     vm.toast("未找到可打开此文件的应用或本地文件不存在")
@@ -315,13 +318,29 @@ fun TransfersScreen(vm: MainViewModel) {
                             },
                             onExportDownloads = { vm.exportTaskToDownloads(task) },
                             onSaveRestricted41020 = {
-                                vm.openShareFromLink("https://pan.quark.cn/s/${task.sharePwdId}")
+                                if (task.canSaveShare) {
+                                    shareSaveTask = task
+                                } else {
+                                    vm.saveRestrictedShareTask(task)
+                                }
                             },
                         )
                     }
                 }
             }
         }
+    }
+
+    shareSaveTask?.let { task ->
+        FolderPickerDialog(
+            vm = vm,
+            title = "选择转存到网盘的目录",
+            onDismiss = { shareSaveTask = null },
+            onSelected = { destFid ->
+                shareSaveTask = null
+                vm.saveRestrictedShareTask(task, destFid)
+            },
+        )
     }
 }
 
@@ -363,11 +382,12 @@ private fun TransferTaskCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (task.channel.isNotBlank()) {
-                    val (badgeText, badgeColor) = when (task.channel) {
-                        "fast" -> "快传" to QuarkGreen
-                        "fallback" -> "已回退普通" to QuarkAmber
-                        else -> "普通" to MaterialTheme.colorScheme.secondary
+                val badgeText = task.channelBadgeLabel
+                if (badgeText.isNotBlank()) {
+                    val badgeColor = when {
+                        task.channel.equals("fast", ignoreCase = true) -> QuarkGreen
+                        task.isFastFallback -> QuarkAmber
+                        else -> MaterialTheme.colorScheme.secondary
                     }
                     Surface(
                         color = badgeColor.copy(alpha = 0.16f),
@@ -406,7 +426,11 @@ private fun TransferTaskCard(
                     else "已暂停 · ${Formatters.bytes(task.transferred)} / ${Formatters.bytes(task.size)}"
                 }
                 "done" -> "已完成 · ${Formatters.bytes(task.size)}"
-                "error" -> "失败：${task.error.ifBlank { task.errorCode.ifBlank { "传输异常" } }}"
+                "error" -> if (task.isShareRestricted41020) {
+                    "该分享不支持直接下载，请先转存到自己的网盘后再下载"
+                } else {
+                    "失败：${task.error.ifBlank { task.errorCode.ifBlank { "传输异常" } }}"
+                }
                 else -> task.status
             }
             Text(
@@ -416,6 +440,15 @@ private fun TransferTaskCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (task.fallbackReasonLabel.isNotBlank()) {
+                Text(
+                    task.fallbackReasonLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (task.isFastFallback) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -428,14 +461,14 @@ private fun TransferTaskCard(
                     }
                     "paused" -> {
                         if (task.isShareRestricted41020) {
-                            FilledTonalButton(onClick = onSaveRestricted41020) { Text("转存到网盘") }
+                            FilledTonalButton(onClick = onSaveRestricted41020) { Text(task.shareSaveGuidanceLabel) }
                             Spacer(Modifier.width(6.dp))
                         }
                         TextButton(onClick = onResume) { Text("继续") }
                     }
                     "error" -> {
                         if (task.isShareRestricted41020) {
-                            FilledTonalButton(onClick = onSaveRestricted41020) { Text("转存到网盘") }
+                            FilledTonalButton(onClick = onSaveRestricted41020) { Text(task.shareSaveGuidanceLabel) }
                             Spacer(Modifier.width(6.dp))
                         }
                         TextButton(onClick = onRetry) { Text("重试") }
@@ -449,7 +482,11 @@ private fun TransferTaskCard(
                     }
                 }
                 IconButton(onClick = onRemove) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除任务", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(
+                        if (task.isActive) Icons.Rounded.Cancel else Icons.Rounded.DeleteOutline,
+                        contentDescription = if (task.isActive) "取消任务" else "移除任务",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

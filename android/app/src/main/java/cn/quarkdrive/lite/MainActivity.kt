@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,17 +26,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import cn.quarkdrive.lite.data.optNonNullString
+import cn.quarkdrive.lite.storage.BackgroundKeepAliveHelper
 import cn.quarkdrive.lite.storage.ShareLinkDetector
 import cn.quarkdrive.lite.ui.MainTab
 import cn.quarkdrive.lite.ui.MainViewModel
+import cn.quarkdrive.lite.ui.PendingIntentAction
 import cn.quarkdrive.lite.ui.screens.*
 import cn.quarkdrive.lite.ui.theme.QuarkDriveTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private val inPipMode = mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -51,13 +57,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        inPipMode.value = isInPictureInPictureMode
         requestNotificationPermissionIfNeeded()
         requestLegacyStoragePermissionIfNeeded()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsState()
-            val themeMode = settings.optString("theme", "system")
+            val themeMode = settings.optNonNullString("theme", "system").ifBlank { "system" }
 
             LaunchedEffect(Unit) {
                 viewModel.requestLegacyStoragePermission.collect {
@@ -69,11 +78,20 @@ class MainActivity : ComponentActivity() {
                 LayoutProvider {
                     QuarkDriveAppRoot(
                         vm = viewModel,
+                        isInPip = inPipMode.value,
                         onEnterPip = { enterVideoPip() },
                     )
                 }
             }
         }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipMode.value = isInPictureInPictureMode
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -130,16 +148,18 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) return
         when (intent.getStringExtra(EXTRA_OPEN_TAB)) {
-            "transfers" -> viewModel.selectTab(MainTab.TRANSFERS)
-            "share" -> viewModel.selectTab(MainTab.SHARE)
+            "transfers" -> viewModel.enqueueIncomingIntent(PendingIntentAction.OpenTab(MainTab.TRANSFERS))
+            "share" -> viewModel.enqueueIncomingIntent(PendingIntentAction.OpenTab(MainTab.SHARE))
         }
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 val url = intent.dataString
                 if (!url.isNullOrBlank()) {
                     ShareLinkDetector.detect(url)?.let { detected ->
-                        viewModel.openShareFromLink(detected.url, detected.passcode)
+                        viewModel.enqueueIncomingIntent(PendingIntentAction.OpenShareLink(detected.url, detected.passcode))
+                        markIntentConsumed(intent)
                     }
                 }
             }
@@ -147,7 +167,8 @@ class MainActivity : ComponentActivity() {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 val detected = ShareLinkDetector.detect(text)
                 if (detected != null) {
-                    viewModel.openShareFromLink(detected.url, detected.passcode)
+                    viewModel.enqueueIncomingIntent(PendingIntentAction.OpenShareLink(detected.url, detected.passcode))
+                    markIntentConsumed(intent)
                     return
                 }
                 @Suppress("DEPRECATION")
@@ -157,8 +178,8 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (uri != null) {
-                    viewModel.uploadUris(listOf(uri))
-                    viewModel.selectTab(MainTab.TRANSFERS)
+                    viewModel.enqueueIncomingIntent(PendingIntentAction.UploadUris(listOf(uri)))
+                    markIntentConsumed(intent)
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -169,23 +190,34 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
                 if (!uris.isNullOrEmpty()) {
-                    viewModel.uploadUris(uris)
-                    viewModel.selectTab(MainTab.TRANSFERS)
+                    viewModel.enqueueIncomingIntent(PendingIntentAction.UploadUris(uris))
+                    markIntentConsumed(intent)
                 }
             }
         }
     }
 
+    private fun markIntentConsumed(intent: Intent) {
+        intent.putExtra(EXTRA_INTENT_CONSUMED, true)
+        intent.action = null
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.data = null
+    }
+
     companion object {
         const val EXTRA_OPEN_TAB = "extra_open_tab"
+        private const val EXTRA_INTENT_CONSUMED = "extra_qdl_intent_consumed"
     }
 }
 
 @Composable
 private fun QuarkDriveAppRoot(
     vm: MainViewModel,
+    isInPip: Boolean,
     onEnterPip: () -> Unit,
 ) {
+    val context = LocalContext.current
     val initialized by vm.initialized.collectAsState()
     val initError by vm.initError.collectAsState()
     val auth by vm.auth.collectAsState()
@@ -195,6 +227,7 @@ private fun QuarkDriveAppRoot(
     val previewSession by vm.previewSession.collectAsState()
     val cloudTools by vm.cloudTools.collectAsState()
     val featurePrompt by vm.featurePrompt.collectAsState()
+    val dirRecoveryPrompt by vm.downloadDirRecoveryPrompt.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -249,12 +282,6 @@ private fun QuarkDriveAppRoot(
                     }
                 }
             }
-            previewSession != null -> {
-                PreviewOverlay(session = previewSession!!, vm = vm, onEnterPip = onEnterPip)
-            }
-            cloudTools.activeModal != null -> {
-                CloudToolsOverlay(state = cloudTools, vm = vm)
-            }
             !auth.loggedIn -> {
                 Box(Modifier.fillMaxSize()) {
                     LoginScreen(vm = vm)
@@ -263,6 +290,12 @@ private fun QuarkDriveAppRoot(
                         modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
                     )
                 }
+            }
+            previewSession != null -> {
+                PreviewOverlay(session = previewSession!!, vm = vm, isInPip = isInPip, onEnterPip = onEnterPip)
+            }
+            cloudTools.activeModal != null -> {
+                CloudToolsOverlay(state = cloudTools, vm = vm)
             }
             else -> {
                 val isWide = LocalConfiguration.current.screenWidthDp >= 600
@@ -390,6 +423,44 @@ private fun QuarkDriveAppRoot(
             },
             dismissButton = {
                 TextButton(onClick = { vm.dismissFeaturePrompt() }) { Text("暂不开启") }
+            },
+        )
+    }
+
+    if (dirRecoveryPrompt != null) {
+        val prompt = dirRecoveryPrompt!!
+        AlertDialog(
+            onDismissRequest = { vm.dismissDownloadDirRecoveryPrompt() },
+            title = { Text("系统下载目录暂不可用") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(prompt.reason)
+                    Text(
+                        "目标路径：${prompt.dirPath}\n原文件仍安全保存在应用下载目录，可直接分享/打开、重置下载目录，或检查系统存储后重试。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.dismissDownloadDirRecoveryPrompt()
+                    vm.exportTaskToDownloads(prompt.task)
+                }) { Text("重试导出") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        vm.dismissDownloadDirRecoveryPrompt()
+                        vm.resetAppDownloadDirToDefault()
+                    }) { Text("重置下载目录") }
+                    TextButton(onClick = {
+                        vm.dismissDownloadDirRecoveryPrompt()
+                        if (!vm.storage.shareLocalFile(prompt.task.localPath)) {
+                            BackgroundKeepAliveHelper.openAppDetailsSettings(context)
+                        }
+                    }) { Text("直接分享") }
+                }
             },
         )
     }

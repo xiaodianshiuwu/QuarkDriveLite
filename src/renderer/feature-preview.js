@@ -205,7 +205,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           };
           document.addEventListener('keydown', arrows, true);
           cleanup.push(() => document.removeEventListener('keydown', arrows, true));
-        } else media.onended = () => { remember(true); step(1); };
+        } else if (media) media.onended = () => { remember(true); step(1); };
       }
 
       function subtitleTools(valid) {
@@ -393,7 +393,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           clear();
           stage.replaceChildren(h('span', 'viewer-wait', '暂时无法预览'));
           if (key === 'imagePreview' || key === 'mediaPlayback') {
-            navigation(() => alive && serial === postFailToken, key === 'imagePreview');
+            navigation(() => !signal.aborted && serial === postFailToken, key === 'imagePreview');
           }
         }
         try {

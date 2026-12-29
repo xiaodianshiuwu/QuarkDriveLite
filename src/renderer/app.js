@@ -1086,12 +1086,24 @@
     }
     if (s.expired || !s.loggedIn) stopAutoRefreshLoop(true);
     else if (!autoRefreshTimer && previous && (!previous.loggedIn || previous.expired)) startAutoRefreshLoop();
-    var switched = !!(previous && previous.loggedIn && (
-      !s.loggedIn || s.expired ||
-      (previous.userId !== s.userId) ||
-      (!s.userId && previous.nickname !== s.nickname) ||
-      (s.sessionGeneration != null && previous.sessionGeneration != null && s.sessionGeneration !== previous.sessionGeneration)
-    ));
+    var hasPrevGen = !!(previous && Number.isSafeInteger(previous.sessionGeneration));
+    var hasNextGen = Number.isSafeInteger(s.sessionGeneration);
+    var switched = false;
+    if (previous && previous.loggedIn) {
+      if (!s.loggedIn || s.expired) {
+        switched = true;
+      } else if (hasPrevGen && hasNextGen) {
+        switched = previous.sessionGeneration !== s.sessionGeneration;
+      } else {
+        var prevUid = previous.userId ? String(previous.userId) : '';
+        var nextUid = s.userId ? String(s.userId) : '';
+        if (prevUid && nextUid) {
+          switched = prevUid !== nextUid;
+        } else if (!prevUid && !nextUid && previous.nickname && s.nickname) {
+          switched = String(previous.nickname) !== String(s.nickname);
+        }
+      }
+    }
     if (switched) {
       // Invalidate cache, history and in-flight pages on account changes.
       invalidateDirCache();
@@ -1137,10 +1149,15 @@
   function sameAccountSession(snapshot) {
     var cur = state.account;
     if (!cur || !cur.loggedIn || cur.expired) return false;
-    if (!snapshot || !snapshot.loggedIn) return false;
-    if (snapshot.sessionGeneration != null && cur.sessionGeneration != null &&
-        snapshot.sessionGeneration !== cur.sessionGeneration) return false;
+    if (!snapshot || !snapshot.loggedIn || snapshot.expired) return false;
+    var hasSnapGen = Number.isSafeInteger(snapshot.sessionGeneration);
+    var hasCurGen = Number.isSafeInteger(cur.sessionGeneration);
+    if (hasSnapGen && hasCurGen) {
+      return snapshot.sessionGeneration === cur.sessionGeneration;
+    }
     if (snapshot.userId && cur.userId && String(snapshot.userId) !== String(cur.userId)) return false;
+    if (!snapshot.userId && !cur.userId && snapshot.nickname && cur.nickname &&
+        String(snapshot.nickname) !== String(cur.nickname)) return false;
     return true;
   }
 

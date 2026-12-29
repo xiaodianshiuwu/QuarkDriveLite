@@ -60,12 +60,13 @@ import org.json.JSONObject
 fun PreviewOverlay(
     session: PreviewSession,
     vm: MainViewModel,
+    isInPip: Boolean = false,
     onEnterPip: () -> Unit,
 ) {
     BackHandler { vm.closePreview() }
 
     when (session.kind) {
-        "video", "audio" -> Media3PlayerScreen(session = session, vm = vm, onEnterPip = onEnterPip)
+        "video", "audio" -> Media3PlayerScreen(session = session, vm = vm, isInPip = isInPip, onEnterPip = onEnterPip)
         "image" -> ImageViewerScreen(session = session, vm = vm)
         "document" -> DocumentPagesScreen(session = session, vm = vm)
         else -> TextViewerScreen(session = session, vm = vm)
@@ -77,6 +78,7 @@ fun PreviewOverlay(
 private fun Media3PlayerScreen(
     session: PreviewSession,
     vm: MainViewModel,
+    isInPip: Boolean,
     onEnterPip: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -205,7 +207,7 @@ private fun Media3PlayerScreen(
         color = Color.Black,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            if (!fullscreen) {
+            if (!fullscreen && !isInPip) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -308,9 +310,13 @@ private fun Media3PlayerScreen(
                     },
                     update = { view ->
                         if (view.player !== exoPlayer) view.player = exoPlayer
+                        view.useController = !isInPip
+                        if (isInPip) {
+                            view.hideController()
+                        }
                     },
                 )
-                if (playbackError != null) {
+                if (playbackError != null && !isInPip) {
                     Surface(
                         color = Color.Black.copy(alpha = 0.78f),
                         shape = MaterialTheme.shapes.medium,
@@ -339,14 +345,29 @@ private fun Media3PlayerScreen(
                         }
                     }
                 }
-                if (fullscreen) {
-                    IconButton(
-                        onClick = { fullscreen = false },
+                if (fullscreen && !isInPip) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Rounded.FullscreenExit, contentDescription = "退出全屏", tint = Color.White.copy(alpha = 0.85f))
+                        if (session.kind == "video") {
+                            IconButton(onClick = onEnterPip) {
+                                Icon(
+                                    Icons.Rounded.PictureInPictureAlt,
+                                    contentDescription = "画中画",
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                        IconButton(onClick = { fullscreen = false }) {
+                            Icon(
+                                Icons.Rounded.FullscreenExit,
+                                contentDescription = "退出全屏",
+                                tint = Color.White.copy(alpha = 0.85f),
+                            )
+                        }
                     }
                 }
             }

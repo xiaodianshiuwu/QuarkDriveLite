@@ -34,15 +34,15 @@ internal fun CompactTask(
 ) {
     val colors = MaterialTheme.colorScheme
     val tone = if (task.status == "error") colors.error else colors.primary
-    val channel = when (task.channel) {
-        "fast" -> "快传"
-        "fallback" -> "已回退"
+    val channel = when {
+        task.channel.equals("fast", ignoreCase = true) -> "快传"
+        task.isFastFallback -> "已回退"
         else -> if (task.isUpload) "上传" else "下载"
     }
     val subtitle = when (task.status) {
         "running" -> "${(task.progress * 100).toInt()}% · ${Formatters.speed(task.speed)} · 剩余 ${Formatters.eta((task.size - task.transferred).coerceAtLeast(0L), task.speed)}"
         "pending" -> "等待中 · ${Formatters.bytes(task.size)}"
-        "paused" -> "暂停 · ${Formatters.bytes(task.transferred)} / ${Formatters.bytes(task.size)}"
+        "paused" -> if (task.isShareRestricted41020) "分享直下受限 · 展开后转存" else "暂停 · ${Formatters.bytes(task.transferred)} / ${Formatters.bytes(task.size)}"
         "done" -> "已完成 · ${Formatters.bytes(task.size)}"
         "canceled" -> "已取消"
         "error" -> if (task.isShareRestricted41020) "受限 · 展开后转存" else "失败 · " + task.error.ifBlank { task.errorCode }

@@ -140,7 +140,14 @@ impl ProfileLocation {
 
     fn copy_and_apply(&self, requested: &Path) -> Result<File> {
         let target = self.validate_target(requested)?;
-        let target_lock = self.copy_profile(&target)?;
+        let mut old_roots = vec![normalize_path_for_storage(self.active.clone())];
+        if let Ok(canon) = self.active.canonicalize() {
+            let norm = normalize_path_for_storage(canon);
+            if !old_roots.contains(&norm) {
+                old_roots.push(norm);
+            }
+        }
+        let target_lock = self.copy_profile(&target, &old_roots)?;
         if let Err(e) = self.save(&target, None) {
             drop(target_lock);
             #[cfg(windows)]
@@ -157,7 +164,7 @@ impl ProfileLocation {
     }
 
     #[cfg(not(windows))]
-    fn copy_profile(&self, target: &Path) -> Result<File> {
+    fn copy_profile(&self, target: &Path, old_roots: &[PathBuf]) -> Result<File> {
         use std::os::unix::fs::PermissionsExt;
         let parent = target.parent().ok_or_else(|| error("请选择普通资料目录"))?;
         let mut builder = tempfile::Builder::new();
@@ -167,6 +174,7 @@ impl ProfileLocation {
         let stage = builder.tempdir_in(parent).map_err(io_error)?;
         fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700)).map_err(io_error)?;
         copy_tree(&self.active, stage.path(), true)?;
+        rewrite_migrated_profile_paths(stage.path(), old_roots, target)?;
         // remove_dir succeeds only if the selected destination remains empty.
         fs::remove_dir(target).map_err(io_error)?;
         if let Err(e) = fs::rename(stage.path(), target) {
@@ -179,7 +187,7 @@ impl ProfileLocation {
     }
 
     #[cfg(windows)]
-    fn copy_profile(&self, target: &Path) -> Result<File> {
+    fn copy_profile(&self, target: &Path, old_roots: &[PathBuf]) -> Result<File> {
         // Stage inside target so Windows ACL inheritance applies, while leaving target top-level retryable on failure (X03).
         let sentinel = target.join(WINDOWS_MIGRATION_SENTINEL);
         fs::write(&sentinel, b"migrating").map_err(io_error)?;
@@ -202,6 +210,7 @@ impl ProfileLocation {
             }
         };
         if let Err(e) = copy_tree(&self.active, stage.path(), true)
+            .and_then(|_| rewrite_migrated_profile_paths(stage.path(), old_roots, target))
             .and_then(|_| move_stage_entries_into(stage.path(), target))
         {
             drop(stage);
@@ -414,6 +423,168 @@ fn cleanup_unix_target_after_abort(target: &Path) {
     }
 }
 
+fn remap_path_inside_roots(raw: &str, old_roots: &[PathBuf], new_root: &Path) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = normalize_path_for_storage(PathBuf::from(trimmed));
+    for old_root in old_roots {
+        if let Ok(rel) = normalized.strip_prefix(old_root) {
+            let mapped = if rel.as_os_str().is_empty() {
+                new_root.to_path_buf()
+            } else {
+                new_root.join(rel)
+            };
+            return Some(normalize_path_for_storage(mapped).to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        {
+            let norm_comps: Vec<_> = normalized.components().collect();
+            let old_comps: Vec<_> = old_root.components().collect();
+            if !old_comps.is_empty() && norm_comps.len() >= old_comps.len() {
+                let prefix_matches = old_comps.iter().zip(norm_comps.iter()).all(|(a, b)| {
+                    a.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+                });
+                if prefix_matches {
+                    let mut mapped = new_root.to_path_buf();
+                    for comp in &norm_comps[old_comps.len()..] {
+                        mapped.push(comp.as_os_str());
+                    }
+                    return Some(normalize_path_for_storage(mapped).to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_json_path_field(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    old_roots: &[PathBuf],
+    new_root: &Path,
+) -> bool {
+    let Some(raw) = obj.get(key).and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(mapped) = remap_path_inside_roots(raw, old_roots, new_root) else {
+        return false;
+    };
+    if mapped == raw {
+        return false;
+    }
+    obj.insert(key.to_string(), Value::String(mapped));
+    true
+}
+
+fn rewrite_checkpoint_object(
+    obj: &mut serde_json::Map<String, Value>,
+    old_roots: &[PathBuf],
+    new_root: &Path,
+) -> bool {
+    let mut changed = false;
+    for field in ["target", "publish_target", "temp"] {
+        if rewrite_json_path_field(obj, field, old_roots, new_root) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn write_json_atomically(path: &Path, value: &Value) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| error("无效的资料文件路径"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+    serde_json::to_writer_pretty(&mut tmp, value).map_err(|_| error("资料配置序列化失败"))?;
+    tmp.flush().map_err(io_error)?;
+    tmp.as_file().sync_all().map_err(io_error)?;
+    tmp.persist(path).map_err(|e| io_error(e.error))?;
+    Ok(())
+}
+
+/// Rewrite path references inside the copied profile (`settings.json`, `transfer-tasks.json`,
+/// and `transfer-checkpoints/*.json`) that pointed inside `old_roots` so migrated internal
+/// downloads and checkpoints stay valid even when the old drive/directory goes offline (X06).
+/// External directories outside `old_roots` are left untouched.
+fn rewrite_migrated_profile_paths(
+    staged_profile: &Path,
+    old_roots: &[PathBuf],
+    new_root: &Path,
+) -> Result<()> {
+    // Encrypted Core profile store (`session.bin` + `session.key`) holds `settings.downloadDir`.
+    if staged_profile.join("session.bin").exists() && staged_profile.join("session.key").exists() {
+        let core = quark_core::Core::open_no_proxy(staged_profile)?;
+        if let Some(raw) = core.settings()["downloadDir"].as_str() {
+            if let Some(mapped) = remap_path_inside_roots(raw, old_roots, new_root) {
+                if mapped != raw {
+                    core.set_settings(json!({ "downloadDir": mapped }))?;
+                }
+            }
+        }
+    }
+
+    // Legacy or plaintext `settings.json` fallback, if present.
+    let settings_path = staged_profile.join("settings.json");
+    if let Ok(bytes) = fs::read(&settings_path) {
+        if let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(obj) = val.as_object_mut() {
+                if rewrite_json_path_field(obj, "downloadDir", old_roots, new_root) {
+                    write_json_atomically(&settings_path, &val)?;
+                }
+            }
+        }
+    }
+
+    let tasks_path = staged_profile.join("transfer-tasks.json");
+    if let Ok(bytes) = fs::read(&tasks_path) {
+        if let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) {
+            let mut changed = false;
+            if let Some(tasks) = val.as_array_mut() {
+                for task in tasks {
+                    if let Some(obj) = task.as_object_mut() {
+                        if rewrite_json_path_field(obj, "localDir", old_roots, new_root) {
+                            changed = true;
+                        }
+                        if rewrite_json_path_field(obj, "localPath", old_roots, new_root) {
+                            changed = true;
+                        }
+                        if let Some(cp) = obj.get_mut("checkpoint").and_then(Value::as_object_mut) {
+                            if rewrite_checkpoint_object(cp, old_roots, new_root) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                write_json_atomically(&tasks_path, &val)?;
+            }
+        }
+    }
+
+    let checkpoints_dir = staged_profile.join("transfer-checkpoints");
+    if let Ok(entries) = fs::read_dir(&checkpoints_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(obj) = val.as_object_mut() {
+                        if rewrite_checkpoint_object(obj, old_roots, new_root) {
+                            write_json_atomically(&path, &val)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize_path_for_storage(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -541,5 +712,159 @@ mod tests {
         assert!(location.info()["warning"].is_string());
         assert!(fs::read_dir(&target).unwrap().next().is_none());
         assert_eq!(fs::read(external).unwrap(), b"external data");
+    }
+
+    #[tokio::test]
+    async fn migration_rewrites_internal_profile_paths_and_survives_old_path_offline_x06() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("old_profile");
+        let config = dir.path().join("config");
+        let target = dir.path().join("new_profile");
+        let external_dir = dir.path().join("external_downloads");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let core = quark_core::Core::open(&original).unwrap();
+        let internal_dl = original.join("downloads");
+        fs::create_dir_all(&internal_dl).unwrap();
+        let internal_file = internal_dl.join("explicit.txt");
+        fs::write(&internal_file, b"migrated-payload").unwrap();
+        let external_file = external_dir.join("external.txt");
+        fs::write(&external_file, b"external-payload").unwrap();
+
+        core.call("settings.set", json!({ "downloadDir": internal_dl }))
+            .await
+            .unwrap();
+
+        let checkpoints_dir = original.join("transfer-checkpoints");
+        fs::create_dir_all(&checkpoints_dir).unwrap();
+        let paused_id = "11111111-1111-4111-8111-111111111111";
+        let done_id = "22222222-2222-4222-8222-222222222222";
+        let ext_id = "33333333-3333-4333-8333-333333333333";
+
+        fs::write(
+            checkpoints_dir.join(format!("{paused_id}.json")),
+            serde_json::to_vec_pretty(&json!({
+                "version": 1,
+                "target": internal_dl.join("partial.bin"),
+                "publish_target": internal_dl.join("partial.bin"),
+                "temp": internal_dl.join("partial.bin.part"),
+                "total": 100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            original.join("transfer-tasks.json"),
+            serde_json::to_vec_pretty(&json!([
+                {
+                    "id": done_id,
+                    "kind": "download",
+                    "name": "explicit.txt",
+                    "size": 16,
+                    "sizeKnown": true,
+                    "transferred": 16,
+                    "status": "done",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "localDir": internal_dl,
+                    "localPath": internal_file,
+                    "checkpoint": {}
+                },
+                {
+                    "id": paused_id,
+                    "kind": "download",
+                    "name": "partial.bin",
+                    "size": 100,
+                    "sizeKnown": true,
+                    "transferred": 40,
+                    "status": "paused",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "localDir": internal_dl,
+                    "localPath": internal_dl.join("partial.bin"),
+                    "checkpoint": {
+                        "target": internal_dl.join("partial.bin"),
+                        "temp": internal_dl.join("partial.bin.part")
+                    }
+                },
+                {
+                    "id": ext_id,
+                    "kind": "download",
+                    "name": "external.txt",
+                    "size": 16,
+                    "sizeKnown": true,
+                    "transferred": 16,
+                    "status": "done",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "localDir": external_dir,
+                    "localPath": external_file,
+                    "checkpoint": {}
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let lockfile = lock(&original.join(APP_LOCK)).unwrap();
+        let location = ProfileLocation::open(original.clone(), config.clone(), None).unwrap();
+        location.schedule(Some(&target)).unwrap();
+        drop(location);
+        drop(core);
+
+        let mut location = ProfileLocation::open(original.clone(), config.clone(), None).unwrap();
+        let _target_lock = location.apply_pending(lockfile);
+        let new_root = normalize_path_for_storage(target.canonicalize().unwrap());
+        assert_eq!(location.path(), new_root);
+
+        // Simulate old drive/directory going completely offline!
+        let offline = dir.path().join("old_profile_offline");
+        fs::rename(&original, &offline).unwrap();
+
+        let moved_core = quark_core::Core::open(&new_root).unwrap();
+        let new_dl = new_root.join("downloads");
+        assert_eq!(
+            moved_core.settings()["downloadDir"].as_str(),
+            Some(new_dl.to_string_lossy().as_ref())
+        );
+
+        let transfers = quark_transfer::TransferManager::open(moved_core.clone()).unwrap();
+        let done_task = transfers.task_status(done_id).unwrap();
+        let expected_done_path = new_dl.join("explicit.txt");
+        assert_eq!(
+            done_task["localPath"].as_str(),
+            Some(expected_done_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(fs::read(&expected_done_path).unwrap(), b"migrated-payload");
+
+        let paused_task = transfers.task_status(paused_id).unwrap();
+        assert_eq!(
+            paused_task["localDir"].as_str(),
+            Some(new_dl.to_string_lossy().as_ref())
+        );
+        let cp_json: Value = serde_json::from_slice(
+            &fs::read(new_root.join("transfer-checkpoints").join(format!("{paused_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cp_json["target"].as_str(),
+            Some(new_dl.join("partial.bin").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cp_json["temp"].as_str(),
+            Some(new_dl.join("partial.bin.part").to_string_lossy().as_ref())
+        );
+
+        // External paths outside the old profile MUST NOT be rewritten.
+        let ext_task = transfers.task_status(ext_id).unwrap();
+        assert_eq!(
+            ext_task["localPath"].as_str(),
+            Some(external_file.to_string_lossy().as_ref())
+        );
     }
 }

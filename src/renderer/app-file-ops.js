@@ -84,6 +84,10 @@ window.QDLCoreModules.fileOps = function (ctx) {
       if (preview && sessionId === getSessionViewId() && previewKey(item)) preview.open(item, key);
       return;
     }
+    if (item.secret) {
+      toast('info', '隐私空间文件暂不支持直接下载，请先在线预览或移出隐私空间后再下载');
+      return;
+    }
     downloadItems([item]);
   }
 
@@ -415,7 +419,7 @@ window.QDLCoreModules.fileOps = function (ctx) {
         try { dir = await API.dialog.saveDir(dir || undefined); }
         catch (err) { reportError(err, '选择下载目录失败'); return; }
         if (!dir) { toast('warn', '未选择下载目录，已取消下载'); return; }
-        if (!hadDefault) await saveSettings({ downloadDir: dir });
+        if (!hadDefault && !(await saveSettings({ downloadDir: dir }))) return;
       }
       if (!sameAccountSession(account)) return;
 

@@ -7,6 +7,7 @@ $kind = $env:QDL_UPDATE_KIND
 $portable = $kind -eq 'portable'
 $isMsi = $kind -eq 'msi'
 $cleanupSource = $env:QDL_UPDATE_CLEANUP_SOURCE
+$targetVersion = $env:QDL_UPDATE_TARGET_VERSION
 if ((Split-Path $installer) -ne $stage -or (Split-Path $stage -Leaf) -notlike 'qdl-update-*') {
     exit 1
 }
@@ -41,9 +42,47 @@ function Move-WithRetry([string]$src, [string]$dst) {
     return $false
 }
 
-function Resolve-LaunchExe([string]$preferred, [string]$dirPath) {
+function Snapshot-ExeTimes([string]$preferred, [string]$dirPath) {
+    $map = @{}
+    $candidates = @($preferred)
+    foreach ($name in @('quark-drive-lite-tauri.exe', 'QuarkDriveLite.exe', 'quark-mini.exe')) {
+        $candidates += (Join-Path $dirPath $name)
+    }
+    foreach ($p in $candidates) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            try {
+                $item = Get-Item -LiteralPath $p -Force
+                $map[$p.ToLowerInvariant()] = $item.LastWriteTimeUtc.Ticks
+            } catch { }
+        }
+    }
+    return $map
+}
+
+function Resolve-LaunchExe([string]$preferred, [string]$dirPath, [hashtable]$beforeTimes, [bool]$preferUpdated) {
+    if ($preferUpdated) {
+        $canonical = @('quark-drive-lite-tauri.exe', 'QuarkDriveLite.exe', 'quark-mini.exe')
+        $updatedCandidates = @()
+        foreach ($name in $canonical) {
+            $p = Join-Path $dirPath $name
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                try {
+                    $ticks = (Get-Item -LiteralPath $p -Force).LastWriteTimeUtc.Ticks
+                    $key = $p.ToLowerInvariant()
+                    $prevTicks = if ($beforeTimes -and $beforeTimes.ContainsKey($key)) { $beforeTimes[$key] } else { -1 }
+                    if ($prevTicks -lt 0 -or $ticks -gt $prevTicks) {
+                        $updatedCandidates += [PSCustomObject]@{ Path = $p; Ticks = $ticks }
+                    }
+                } catch { }
+            }
+        }
+        if ($updatedCandidates.Count -gt 0) {
+            $best = $updatedCandidates | Sort-Object -Property Ticks -Descending | Select-Object -First 1
+            return $best.Path
+        }
+    }
     if (Test-Path -LiteralPath $preferred -PathType Leaf) { return $preferred }
-    foreach ($candidate in @('QuarkDriveLite.exe', 'quark-drive-lite-tauri.exe', 'quark-mini.exe')) {
+    foreach ($candidate in @('quark-drive-lite-tauri.exe', 'QuarkDriveLite.exe', 'quark-mini.exe')) {
         $p = Join-Path $dirPath $candidate
         if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
     }
@@ -58,6 +97,7 @@ try {
     Start-Sleep -Milliseconds 400
     $closed = $true
     $installDirectory = Split-Path $app
+    $beforeExeTimes = Snapshot-ExeTimes $app $installDirectory
 
     if ($portable) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -100,7 +140,7 @@ try {
         if ($setup.ExitCode -ne 0) { throw "The installer exited with $($setup.ExitCode)." }
     }
 
-    $launchExe = Resolve-LaunchExe $app $installDirectory
+    $launchExe = Resolve-LaunchExe $app $installDirectory $beforeExeTimes (-not $portable)
     $env:QDL_REPLACEMENT_STAGE = $stage
     try {
         $started = Start-Process -FilePath $launchExe -WorkingDirectory (Split-Path $launchExe) -PassThru
@@ -108,12 +148,20 @@ try {
         Remove-Item Env:QDL_REPLACEMENT_STAGE -ErrorAction SilentlyContinue
     }
     $ready = Join-Path $stage 'ready'
+    $readyVersionFile = Join-Path $stage 'ready.version'
     for ($attempt = 0; $attempt -lt 45; $attempt++) {
         if ($started.HasExited) { break }
         if (Test-Path -LiteralPath $ready -PathType Leaf) {
             $readyPid = ''
             try { $readyPid = [IO.File]::ReadAllText($ready).Trim() } catch { $readyPid = '' }
             if ($readyPid -eq [string]$started.Id) {
+                if ($targetVersion -and (Test-Path -LiteralPath $readyVersionFile -PathType Leaf)) {
+                    $reportedVer = ''
+                    try { $reportedVer = [IO.File]::ReadAllText($readyVersionFile).Trim() } catch { $reportedVer = '' }
+                    if ($reportedVer -and $reportedVer -ne $targetVersion) {
+                        throw "Launched executable version ($reportedVer) does not match target ($targetVersion)."
+                    }
+                }
                 Start-Sleep -Seconds 1
                 if (!$started.HasExited) {
                     if ($cleanupSource -and (Test-Path -LiteralPath $cleanupSource -PathType Leaf)) {
@@ -156,7 +204,7 @@ try {
             [IO.File]::WriteAllText($result, $status)
             Move-Item -LiteralPath $result -Destination $env:QDL_UPDATE_STATUS -Force
         } catch { }
-        $relaunchExe = Resolve-LaunchExe $app (Split-Path $app)
+        $relaunchExe = Resolve-LaunchExe $app (Split-Path $app) $null $false
         if ((!$started -or $started.HasExited) -and (Test-Path -LiteralPath $relaunchExe -PathType Leaf)) {
             Start-Process -FilePath $relaunchExe -WorkingDirectory (Split-Path $relaunchExe)
         }

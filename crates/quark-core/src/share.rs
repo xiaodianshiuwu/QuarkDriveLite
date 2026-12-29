@@ -334,20 +334,25 @@ impl Core {
                         ],
                     )
                     .await?;
-                let raw_list = files::list(&env).cloned().unwrap_or_default();
-                let items: Vec<Value> = raw_list
-                    .iter()
-                    .map(|raw| {
-                        let mut item = files::file_item(raw);
-                        let token = files::text(
-                            raw.get("share_fid_token")
-                                .or_else(|| raw.get("shareFidToken"))
-                                .unwrap_or(&Value::Null),
-                        );
-                        item["shareFidToken"] = json!(token);
-                        item
-                    })
-                    .collect();
+                let raw_list = files::list(&env).ok_or_else(|| {
+                    Error::new("SERVER", "分享响应缺少文件列表，请刷新重试")
+                })?;
+                let mut seen_fids = HashSet::with_capacity(raw_list.len());
+                let mut items: Vec<Value> = Vec::with_capacity(raw_list.len());
+                for raw in raw_list {
+                    let mut item = files::file_item(raw);
+                    let fid = files::text(&item["fid"]);
+                    if !fid.is_empty() && !seen_fids.insert(fid) {
+                        continue;
+                    }
+                    let token = files::text(
+                        raw.get("share_fid_token")
+                            .or_else(|| raw.get("shareFidToken"))
+                            .unwrap_or(&Value::Null),
+                    );
+                    item["shareFidToken"] = json!(token);
+                    items.push(item);
+                }
                 let meta_total = files::number(
                     env["metadata"]
                         .get("_total")
@@ -360,16 +365,11 @@ impl Core {
                 } else {
                     items.len() as i64
                 };
-                let count = files::number(&env["metadata"]["_count"], items.len() as i64);
-                let has_more = if meta_total >= 0 {
-                    page.saturating_sub(1)
-                        .saturating_mul(size)
-                        .saturating_add(count)
-                        < meta_total
-                        && !items.is_empty()
-                } else {
-                    items.len() as i64 >= size
-                };
+                let (effective_size, has_more) =
+                    files::page_metrics(&env, page, size, raw_list.len(), meta_total);
+                let incomplete = raw_list.is_empty()
+                    && meta_total > 0
+                    && page.saturating_sub(1).saturating_mul(effective_size) < meta_total;
                 let is_owner = files::number(&env["data"]["is_owner"], 0) == 1
                     || files::truth(&env["data"]["is_owner"]);
                 let share_meta = &env["data"]["share"];
@@ -392,8 +392,9 @@ impl Core {
                     "items": items,
                     "total": total,
                     "page": page,
-                    "size": size,
+                    "size": effective_size,
                     "hasMore": has_more,
+                    "incomplete": incomplete,
                     "pdirFid": pdir_fid,
                     "isOwner": is_owner,
                     "share": share,
@@ -416,7 +417,7 @@ impl Core {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("0");
                 let save_all = files::truth(&params["saveAll"]);
-                let body = if save_all {
+                if save_all {
                     let pdir_fid_token = params["pdirFidToken"]
                         .as_str()
                         .map(str::trim)
@@ -433,7 +434,7 @@ impl Core {
                                 .map(str::to_owned)
                         })
                         .collect();
-                    json!({
+                    let body = json!({
                         "pwd_id": pwd_id,
                         "stoken": stoken,
                         "pdir_fid": pdir_fid,
@@ -444,41 +445,78 @@ impl Core {
                         "fid_token_list": [],
                         "to_pdir_fid": to_pdir_fid,
                         "scene": "link",
-                    })
-                } else {
-                    let fid_list = files::ids(&params["fidList"])?;
-                    let fid_token_list: Vec<String> = params["fidTokenList"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|v| v.as_str().unwrap_or("").trim().to_owned())
-                        .collect();
-                    if fid_token_list.len() != fid_list.len()
-                        || fid_token_list.iter().any(|t| t.is_empty())
-                    {
-                        return Err(Error::new("INVALID_ARG", "分享文件凭证不完整，请刷新列表后重试"));
+                    });
+                    let env = self
+                        .post_in_session(generation, "/1/clouddrive/share/sharepage/save", body)
+                        .await?;
+                    let mut out = files::accepted_checked(&env)?;
+                    let gap = files::number(&env["metadata"]["tq_gap"], 500).clamp(200, 3000);
+                    out["tqGap"] = json!(gap);
+                    return Ok(out);
+                }
+                let fid_list = files::ids(&params["fidList"])?;
+                let fid_token_list: Vec<String> = params["fidTokenList"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.as_str().unwrap_or("").trim().to_owned())
+                    .collect();
+                if fid_token_list.len() != fid_list.len()
+                    || fid_token_list.iter().any(|t| t.is_empty())
+                {
+                    return Err(Error::new("INVALID_ARG", "分享文件凭证不完整，请刷新列表后重试"));
+                }
+                let mut uniq = HashSet::with_capacity(fid_list.len());
+                for f in &fid_list {
+                    if !uniq.insert(f.as_str()) {
+                        return Err(Error::new("INVALID_ARG", "分享文件选择列表包含重复项"));
                     }
-                    let mut uniq = HashSet::with_capacity(fid_list.len());
-                    for f in &fid_list {
-                        if !uniq.insert(f.as_str()) {
-                            return Err(Error::new("INVALID_ARG", "分享文件选择列表包含重复项"));
-                        }
-                    }
-                    json!({
+                }
+                let mut succeeded: Vec<(Vec<String>, Value)> = Vec::new();
+                let mut gap = 500_i64;
+                let total_chunks = fid_list.len().div_ceil(files::BATCH_CHUNK_SIZE);
+                for chunk_idx in 0..total_chunks {
+                    self.ensure_session(generation)?;
+                    let start = chunk_idx * files::BATCH_CHUNK_SIZE;
+                    let end = (start + files::BATCH_CHUNK_SIZE).min(fid_list.len());
+                    let fid_chunk = &fid_list[start..end];
+                    let tok_chunk = &fid_token_list[start..end];
+                    let body = json!({
                         "pwd_id": pwd_id,
                         "stoken": stoken,
-                        "fid_list": fid_list,
-                        "fid_token_list": fid_token_list,
+                        "fid_list": fid_chunk,
+                        "fid_token_list": tok_chunk,
                         "pdir_fid": pdir_fid,
                         "to_pdir_fid": to_pdir_fid,
                         "scene": "link",
-                    })
-                };
-                let env = self
-                    .post_in_session(generation, "/1/clouddrive/share/sharepage/save", body)
-                    .await?;
-                let mut out = files::accepted_checked(&env)?;
-                let gap = files::number(&env["metadata"]["tq_gap"], 500).clamp(200, 3000);
+                    });
+                    let res = match self
+                        .post_in_session(generation, "/1/clouddrive/share/sharepage/save", body)
+                        .await
+                    {
+                        Ok(env) => {
+                            gap = files::number(&env["metadata"]["tq_gap"], gap).clamp(200, 3000);
+                            files::accepted_checked(&env)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok(acc) => succeeded.push((fid_chunk.to_vec(), acc)),
+                        Err(e) => {
+                            if succeeded.is_empty() {
+                                return Err(e);
+                            }
+                            let unprocessed = fid_list[end..].to_vec();
+                            let mut out = files::merge_accepted_batches(
+                                &succeeded,
+                                Some((fid_chunk.to_vec(), unprocessed, &e)),
+                            );
+                            out["tqGap"] = json!(gap);
+                            return Ok(out);
+                        }
+                    }
+                }
+                let mut out = files::merge_accepted_batches(&succeeded, None);
                 out["tqGap"] = json!(gap);
                 Ok(out)
             }

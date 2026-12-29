@@ -117,6 +117,7 @@ impl AgentModule {
         params: Value,
         events: Option<EventCallback>,
     ) -> Result<Value> {
+        self.core.request_generation(&params)?;
         let service = {
             let mut active = self.active.lock().await;
             if self.exiting.load(Ordering::Acquire) || !self.core.feature_enabled(Feature::Ai) {

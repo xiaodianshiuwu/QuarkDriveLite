@@ -19,7 +19,7 @@ use quark_core::{
 use quark_transfer::TransferManager;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     io,
     path::{Path, PathBuf},
@@ -49,8 +49,91 @@ pub(crate) struct State {
     pub(crate) uploads: PathBuf,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
     pub(crate) account: tokio::sync::RwLock<()>,
+    pub(crate) active_upload_batches: Mutex<HashMap<String, usize>>,
+    pub(crate) aborted_upload_batches: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
     _lock: std::fs::File,
+}
+
+pub(crate) fn looks_like_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
+pub(crate) fn is_valid_host_download_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if looks_like_windows_drive_path(trimmed) {
+            return false;
+        }
+        trimmed.starts_with('/') && Path::new(trimmed).is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        Path::new(trimmed).is_absolute()
+    }
+}
+
+fn has_explicit_persisted_download_dir(profile: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(profile.join("settings.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    val.get("downloadDir")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_host_download_dir)
+}
+
+fn is_system_temp_dir_path(raw: &str) -> bool {
+    let p = Path::new(raw.trim());
+    let tmp = std::env::temp_dir();
+    if p == tmp {
+        return true;
+    }
+    if let (Ok(pc), Ok(tc)) = (p.canonicalize(), tmp.canonicalize()) {
+        if pc == tc {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn ensure_web_default_download_dir(profile: &Path, core: &Core) -> quark_core::Result<()> {
+    let explicit = has_explicit_persisted_download_dir(profile);
+    let current_dl = core
+        .settings()
+        .get("downloadDir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let needs_default = !is_valid_host_download_dir(&current_dl)
+        || (!explicit && is_system_temp_dir_path(&current_dl));
+    if needs_default {
+        let preferred = non_empty_env_os("XDG_DOWNLOAD_DIR")
+            .map(PathBuf::from)
+            .or_else(|| non_empty_env_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+            .filter(|dir| {
+                dir.is_absolute()
+                    && dir.is_dir()
+                    && dir.to_str().is_some_and(|s| !is_system_temp_dir_path(s))
+            });
+        let fallback_dl = match preferred {
+            Some(dir) => dir,
+            None => ensure_private_dir_all(profile, &[String::from("downloads")])?,
+        };
+        let _ = core.set_settings(json!({ "downloadDir": fallback_dl }));
+    }
+    Ok(())
 }
 
 fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
@@ -168,19 +251,9 @@ async fn main() -> HostResult<()> {
     let key = read_or_create_key(&key_path)?;
     let core = Core::open(&profile)?;
     // On headless Linux servers/containers without ~/Downloads, settings.downloadDir may
-    // start empty and cause `transfer.download` to fail with INVALID_ARG; seed a private
-    // `<profile>/downloads` folder automatically so first-run downloads work out of the box.
-    let current_dl = core
-        .settings()
-        .get("downloadDir")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if current_dl.is_empty() || !Path::new(&current_dl).is_absolute() {
-        let fallback_dl = ensure_private_dir_all(&profile, &[String::from("downloads")])?;
-        let _ = core.set_settings(json!({ "downloadDir": fallback_dl }));
-    }
+    // start empty or fall back to /tmp; seed a persistent `<profile>/downloads` folder
+    // (or existing real Downloads dir) unless the user explicitly persisted a valid path.
+    ensure_web_default_download_dir(&profile, &core)?;
     let transfers = TransferManager::open(core.clone())?;
     let hub = HubClient::new_for_surface(
         core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
@@ -191,31 +264,15 @@ async fn main() -> HostResult<()> {
     }));
     tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
     transfers.call("transfer.list", Value::Null).await?;
+    let active_upload_batches: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
     {
         let uploads_gc = uploads.clone();
         let referenced = transfers.referenced_upload_paths();
+        let active_snapshot = HashSet::new();
         let _ = tokio::task::spawn_blocking(move || {
-            cleanup_orphan_web_uploads_sync(&uploads_gc, &referenced, Duration::from_secs(0));
+            cleanup_orphan_web_uploads_sync(&uploads_gc, &referenced, &active_snapshot, Duration::from_secs(0));
         })
         .await;
-    }
-    {
-        let uploads_gc = uploads.clone();
-        let transfers_gc = transfers.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30 * 60));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let dir = uploads_gc.clone();
-                let referenced = transfers_gc.referenced_upload_paths();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_orphan_web_uploads_sync(&dir, &referenced, Duration::from_secs(6 * 3600));
-                })
-                .await;
-            }
-        });
     }
     let agent = AgentModule::new(core.clone(), transfers.clone());
     let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
@@ -231,9 +288,29 @@ async fn main() -> HostResult<()> {
         uploads,
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
+        active_upload_batches,
+        aborted_upload_batches: Mutex::new(VecDeque::new()),
         shutting_down: AtomicBool::new(false),
         _lock: lock,
     });
+    {
+        let state_gc = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30 * 60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let dir = state_gc.uploads.clone();
+                let referenced = state_gc.transfers.referenced_upload_paths();
+                let active_snapshot = state_gc.active_batch_snapshot();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_orphan_web_uploads_sync(&dir, &referenced, &active_snapshot, Duration::from_secs(6 * 3600));
+                })
+                .await;
+            }
+        });
+    }
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = socket.local_addr()?;
     let init_ms = begun.elapsed().as_millis() as u64;
@@ -583,16 +660,18 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             else {
                 return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "上传批次标识无效");
             };
-            let _guard = state.account.write().await;
-            let batch_dir = state.uploads.join(batch_id);
+            state.mark_batch_aborted(batch_id);
             let mut removed = false;
-            if tokio::fs::symlink_metadata(&batch_dir)
-                .await
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-            {
-                let referenced = state.transfers.referenced_upload_paths();
-                if !referenced.iter().any(|p| p.starts_with(&batch_dir)) {
-                    removed = tokio::fs::remove_dir_all(&batch_dir).await.is_ok();
+            if !state.is_batch_active(batch_id) {
+                let batch_dir = state.uploads.join(batch_id);
+                if tokio::fs::symlink_metadata(&batch_dir)
+                    .await
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                {
+                    let referenced = state.transfers.referenced_upload_paths();
+                    if !referenced.iter().any(|p| p.starts_with(&batch_dir)) {
+                        removed = tokio::fs::remove_dir_all(&batch_dir).await.is_ok();
+                    }
                 }
             }
             reply(StatusCode::OK, json!({ "ok": true, "removed": removed }))
@@ -639,6 +718,66 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
 }
 
 impl State {
+    pub(crate) fn register_active_batch(&self, batch_id: &str) {
+        let mut active = self
+            .active_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active.entry(batch_id.to_owned()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn unregister_active_batch(&self, batch_id: &str) -> usize {
+        let mut active = self
+            .active_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = active.get_mut(batch_id) {
+            if *count > 1 {
+                *count -= 1;
+                return *count;
+            }
+            active.remove(batch_id);
+        }
+        0
+    }
+
+    pub(crate) fn is_batch_active(&self, batch_id: &str) -> bool {
+        let active = self
+            .active_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.get(batch_id).is_some_and(|&c| c > 0)
+    }
+
+    pub(crate) fn active_batch_snapshot(&self) -> HashSet<String> {
+        let active = self
+            .active_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.keys().cloned().collect()
+    }
+
+    pub(crate) fn mark_batch_aborted(&self, batch_id: &str) {
+        let mut aborted = self
+            .aborted_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !aborted.iter().any(|b| b == batch_id) {
+            aborted.push_back(batch_id.to_owned());
+            if aborted.len() > 1024 {
+                aborted.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn is_batch_aborted(&self, batch_id: &str) -> bool {
+        let aborted = self
+            .aborted_upload_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        aborted.iter().any(|b| b == batch_id)
+    }
+
     fn clear_chat_events(&self) {
         let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         events.1.clear();
@@ -683,7 +822,7 @@ impl State {
                         let _guard = self.account.write().await;
                         let generation = self.core.session_generation();
                         let paused_ids = self.transfers.pause_all_returning_ids().await?;
-                        let committed = match self.core.commit_qr_login(verified) {
+                        let mut committed = match self.core.commit_qr_login(verified) {
                             Ok(val) => val,
                             Err(e) => {
                                 if self.core.ensure_session(generation).is_ok() {
@@ -701,6 +840,11 @@ impl State {
                             return Ok(committed);
                         }
                         self.agent.reset_for_account_change().await;
+                        let _ = self.core.call("auth.getUserInfo", Value::Null).await;
+                        if let Ok(auth) = self.core.call("auth.status", Value::Null).await {
+                            committed["fastCredReady"] = auth["fastCredReady"].clone();
+                            committed["account"] = auth;
+                        }
                         self.clear_chat_events();
                         self.transfers.notify_change();
                         Ok(committed)
@@ -711,7 +855,10 @@ impl State {
                 if method == "auth.logout" {
                     let _guard = self.account.write().await;
                     self.transfers.pause_all().await?;
-                    let result = self.core.call(method, params).await?;
+                    let mut result = self.core.call(method, params).await?;
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert("sessionGeneration".into(), json!(self.core.session_generation()));
+                    }
                     self.agent.reset_for_account_change().await;
                     self.clear_chat_events();
                     self.transfers.notify_change();
@@ -762,6 +909,17 @@ impl State {
                 self.core.call("auth.status", Value::Null).await
             }
             "settings.set" | "features.applyPreset" => {
+                if method == "settings.set" {
+                    if let Some(dl_val) = params.get("downloadDir").filter(|v| !v.is_null()) {
+                        let valid = dl_val.as_str().is_some_and(is_valid_host_download_dir);
+                        if !valid {
+                            return Err(Error::new(
+                                "INVALID_ARG",
+                                "下载目录必须是当前服务器系统的有效绝对路径",
+                            ));
+                        }
+                    }
+                }
                 let saved = self.features.apply(method, params).await?;
                 self.transfers.notify_scheduler();
                 if saved["aiBetaEnabled"] != true { self.clear_chat_events(); }
@@ -781,7 +939,7 @@ impl State {
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
             "transfer.clear" | "transfer.remove" => {
-                let _guard = self.account.write().await;
+                let _guard = self.account.read().await;
                 let mut result = self.transfers.remove_records(&params, method == "transfer.remove").await?;
                 for source in std::mem::take(&mut result.unreferenced_uploads) {
                     let path = Path::new(&source);
@@ -796,6 +954,9 @@ impl State {
                         continue;
                     };
                     if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none() {
+                        continue;
+                    }
+                    if self.is_batch_active(batch_name) {
                         continue;
                     }
                     if !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
@@ -962,6 +1123,8 @@ mod tests {
             uploads: dir.join("uploads"),
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
+            active_upload_batches: Mutex::new(HashMap::new()),
+            aborted_upload_batches: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
             _lock: lock,
         })
@@ -1033,8 +1196,193 @@ mod tests {
         cleanup_orphan_web_uploads_sync(
             &state.uploads,
             &state.transfers.referenced_upload_paths(),
+            &HashSet::new(),
             Duration::from_secs(0),
         );
         assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn web_host_download_dir_validation_and_default_fallback_l01_l02() {
+        let dir = TempDir::new();
+        let profile = dir.path().join("资料 空格");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(!is_valid_host_download_dir("C:\\Downloads"));
+            assert!(!is_valid_host_download_dir("D:/Downloads"));
+            assert!(!is_valid_host_download_dir("relative/downloads"));
+            assert!(!is_valid_host_download_dir(""));
+            assert!(is_valid_host_download_dir("/home/user/中文 目录"));
+        }
+
+        // Simulate headless startup where core initially falls back to /tmp without an explicit settings.json downloadDir
+        let core = Core::open_no_proxy(&profile).unwrap();
+        let tmp_str = std::env::temp_dir().to_string_lossy().into_owned();
+        // Force settings.json to NOT exist (fresh profile) while testing ensure_web_default_download_dir
+        let _ = std::fs::remove_file(profile.join("settings.json"));
+        ensure_web_default_download_dir(&profile, &core).unwrap();
+        let chosen = core.settings()["downloadDir"].as_str().unwrap().to_string();
+        assert!(is_valid_host_download_dir(&chosen));
+        assert_ne!(
+            Path::new(&chosen),
+            Path::new(&tmp_str),
+            "L01: fresh headless web profile must not fall back to system temp dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_settings_set_rejects_windows_drive_on_unix_l02() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let valid_dir = dir.path().join("下载 目录");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let saved = state
+            .clone()
+            .call("settings.set", json!({ "downloadDir": valid_dir }))
+            .await
+            .unwrap();
+        assert_eq!(saved["downloadDir"].as_str(), Some(valid_dir.to_string_lossy().as_ref()));
+
+        #[cfg(unix)]
+        {
+            let err = state
+                .clone()
+                .call("settings.set", json!({ "downloadDir": "C:\\Downloads" }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_ARG");
+            let rel_err = state
+                .clone()
+                .call("settings.set", json!({ "downloadDir": "downloads/sub" }))
+                .await
+                .unwrap_err();
+            assert_eq!(rel_err.code, "INVALID_ARG");
+            // Previously saved valid downloadDir must remain intact
+            let current = state.clone().call("settings.get", Value::Null).await.unwrap();
+            assert_eq!(current["downloadDir"].as_str(), Some(valid_dir.to_string_lossy().as_ref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn web_download_rejects_truncated_and_modified_completed_file_w02() {
+        let dir = TempDir::new();
+        let dl_file = dir.path().join("intact.bin");
+        std::fs::write(&dl_file, b"intact").unwrap();
+        let zero_file = dir.path().join("empty.bin");
+        std::fs::write(&zero_file, b"").unwrap();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let zero_id = uuid::Uuid::new_v4().to_string();
+        let seed_core = Core::open_no_proxy(dir.path()).unwrap();
+        seed_core
+            .replace_cookies(json!([{"name": "__pus", "value": "tok-w02", "domain": "quark.cn", "path": "/"}]))
+            .unwrap();
+        let account = seed_core.account_key().unwrap();
+        drop(seed_core);
+        std::fs::write(
+            dir.path().join("transfer-tasks.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "id": task_id,
+                    "kind": "download",
+                    "name": "intact.bin",
+                    "size": 6,
+                    "sizeKnown": true,
+                    "transferred": 6,
+                    "status": "done",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "accountKey": account,
+                    "localDir": dir.path(),
+                    "localPath": dl_file,
+                    "checkpoint": {}
+                },
+                {
+                    "id": zero_id,
+                    "kind": "download",
+                    "name": "empty.bin",
+                    "size": 0,
+                    "sizeKnown": true,
+                    "transferred": 0,
+                    "status": "done",
+                    "attempts": 1,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "accountKey": account,
+                    "localDir": dir.path(),
+                    "localPath": zero_file,
+                    "checkpoint": {}
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = test_state(dir.path());
+        let query = format!("task={task_id}");
+
+        // Intact 6-byte file -> 200 OK
+        let ok_head = download(&state, &query, true).await;
+        assert_eq!(ok_head.status(), StatusCode::OK);
+        let ok_get = download(&state, &query, false).await;
+        assert_eq!(ok_get.status(), StatusCode::OK);
+        assert_eq!(ok_get.into_body().collect().await.unwrap().to_bytes().as_ref(), b"intact");
+
+        // Valid 0-byte completed file -> 200 OK
+        let zero_resp = download(&state, &format!("task={zero_id}"), false).await;
+        assert_eq!(zero_resp.status(), StatusCode::OK);
+        assert!(zero_resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Truncated 6 -> 2 bytes -> 409 CONFLICT on both HEAD and GET
+        std::fs::write(&dl_file, b"in").unwrap();
+        assert_eq!(download(&state, &query, true).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+
+        // Truncated 6 -> 0 bytes -> 409 CONFLICT
+        std::fs::write(&dl_file, b"").unwrap();
+        assert_eq!(download(&state, &query, true).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+
+        // Grown 6 -> 10 bytes -> 409 CONFLICT
+        std::fs::write(&dl_file, b"0123456789").unwrap();
+        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+
+        // Deleted file -> 404 NOT_FOUND
+        std::fs::remove_file(&dl_file).unwrap();
+        assert_eq!(download(&state, &query, false).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn web_active_upload_batch_tracking_protects_from_gc_and_tracks_abort_g02_w01() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_dir = state.uploads.join(&batch_id);
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let existing = batch_dir.join("列表.txt");
+        std::fs::write(&existing, b"original-content").unwrap();
+
+        // Active batch is protected from orphan GC even with min_age = 0
+        state.register_active_batch(&batch_id);
+        cleanup_orphan_web_uploads_sync(
+            &state.uploads,
+            &HashSet::new(),
+            &state.active_batch_snapshot(),
+            Duration::from_secs(0),
+        );
+        assert!(existing.is_file(), "active batch must survive GC");
+
+        // W01: create_new(true) fails with AlreadyExists and never removes existing staged file
+        let dup = private_options().write(true).create_new(true).open(&existing);
+        assert!(dup.is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-content");
+
+        // Marking aborted while active doesn't panic; unregistering drops count to 0
+        state.mark_batch_aborted(&batch_id);
+        assert!(state.is_batch_aborted(&batch_id));
+        assert_eq!(state.unregister_active_batch(&batch_id), 0);
+        assert!(!state.is_batch_active(&batch_id));
     }
 }

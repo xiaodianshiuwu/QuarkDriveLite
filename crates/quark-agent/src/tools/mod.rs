@@ -349,19 +349,39 @@ fn open_private_new_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
     opts.open(path)
 }
 
-fn is_transfer_task_in_local_scope(task: &Value, local_roots: &[LocalRoot]) -> bool {
-    let lp = task
-        .get("localPath")
-        .or_else(|| task.get("local_path"))
-        .or_else(|| task.get("localDir"))
-        .or_else(|| task.get("local_dir"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(path) = lp else {
-        return false;
-    };
-    crate::policy::assert_local_path(path, local_roots, false, "localPath").is_ok()
+fn extract_local_refs(task: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["localPath", "local_path", "localDir", "local_dir"] {
+        if let Some(path) = task
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn check_transfer_task_local_scope(
+    task: &Value,
+    local_roots: &[LocalRoot],
+    require_write: bool,
+) -> Result<(), AgentToolError> {
+    let refs = extract_local_refs(task);
+    if refs.is_empty() {
+        return Err(AgentToolError::new(
+            AgentError::OutOfScope,
+            "该传输任务不在授权目录范围内",
+        ));
+    }
+    for path in refs {
+        crate::policy::assert_local_path(path, local_roots, require_write, "localPath")?;
+    }
+    Ok(())
 }
 
 fn extract_remote_ref(task: &Value) -> Option<&str> {
@@ -574,7 +594,7 @@ impl ToolEnv {
         // recent 兜底：只信本进程成功写入产生的记录
         if let Some(rec) = self.shared.recall(fid) {
             return Ok(json!({
-                "fid": fid, "name": rec.name, "dir": rec.dir, "size": 0,
+                "fid": fid, "name": rec.name, "dir": rec.dir, "size": 0, "sizeKnown": false,
                 "updatedAt": 0, "createdAt": 0, "category": 0, "ext": "",
                 "pdirFid": rec.parent_fid, "_approximate": true,
             }));

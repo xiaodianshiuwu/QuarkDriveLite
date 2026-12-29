@@ -125,7 +125,7 @@ window.QDLCoreModules.hub = function (ctx) {
   async function useAuthor(action) {
     if (!state.settings.serverOptIn) return null;
     var extra = Array.prototype.slice.call(arguments, 1);
-    var author = await getOptional('author', { API, trimMapLimit, isHubRollback, HUB_POLL_MS, applyRuntimeTuning, banner,
+    var author = await getOptional('author', { API, trimMapLimit, isHubRollback, isHubChannelSwitch, HUB_POLL_MS, applyRuntimeTuning, banner,
       canInstallHubUpdate, clearBanner, el, finishHubPollAttempt, fmtBytes, fmtTime, h, hubBridgeReady,
       hubFeedbackPoll, hubUpdatePoll, hasActiveOverlay, icon, openAnnouncementLink, openCurrentRelease, openOverlay,
       openUpdateSettings, renderFeedbackView, renderHubSettings, renderHubUpdateResult, reportError,
@@ -233,17 +233,30 @@ window.QDLCoreModules.hub = function (ctx) {
     );
   }
 
+  function isHubChannelSwitch(info) {
+    if (!info || info.hasUpdate || isHubRollback(info)) return false;
+    return !!(
+      info.versionAheadOfLatest &&
+      info.latestVersion &&
+      info.latestVersion !== info.currentVersion &&
+      (info.channel === 'stable' || state.settings.updateChannel === 'stable')
+    );
+  }
+
   function renderHubUpdateResult(info) {
     if (!el.hubUpdatePanel) return;
     if (!info) { el.hubUpdatePanel.hidden = true; return; }
     el.hubUpdatePanel.hidden = false;
     var rollback = isHubRollback(info);
-    var actionable = !!(info.hasUpdate || rollback);
+    var channelSwitch = isHubChannelSwitch(info);
+    var actionable = !!(info.hasUpdate || rollback || channelSwitch);
     if (el.hubUpdateTitle) {
       if (info.hasUpdate) {
         el.hubUpdateTitle.textContent = '发现新版本 v' + info.latestVersion + '（当前 v' + info.currentVersion + '）';
       } else if (rollback) {
         el.hubUpdateTitle.textContent = '当前版本 v' + info.currentVersion + ' 已撤回，请回退至稳定版 v' + info.latestVersion;
+      } else if (channelSwitch) {
+        el.hubUpdateTitle.textContent = '当前测试版 v' + info.currentVersion + ' 高于稳定版 v' + info.latestVersion;
       } else {
         el.hubUpdateTitle.textContent = '已是最新版本 v' + info.currentVersion;
       }
@@ -281,7 +294,9 @@ window.QDLCoreModules.hub = function (ctx) {
           ? '正在下载并校验…'
           : rollback
             ? ('一键回退至 v' + info.latestVersion)
-            : ('一键更新到 v' + info.latestVersion);
+            : channelSwitch
+              ? ('切换回稳定版 v' + info.latestVersion)
+              : ('一键更新到 v' + info.latestVersion);
     }
     if (el.btnHubDownload) {
       el.btnHubDownload.hidden = !rec;
@@ -332,7 +347,7 @@ window.QDLCoreModules.hub = function (ctx) {
   }
 
   function canInstallHubUpdate(info) {
-    if (!info || (!info.hasUpdate && !isHubRollback(info)) || !info.recommendedAsset || !API.has('hub', 'installUpdate')) return false;
+    if (!info || (!info.hasUpdate && !isHubRollback(info) && !isHubChannelSwitch(info)) || !info.recommendedAsset || !API.has('hub', 'installUpdate')) return false;
     var key = info.recommendedAssetKey || '';
     var filename = info.recommendedAsset.filename || '';
     return /^macos-/.test(key) && /[.](?:zip|dmg)$/i.test(filename) ||
@@ -649,7 +664,7 @@ window.QDLCoreModules.hub = function (ctx) {
   }
 
   function openAnnouncementLink(url, action) {
-    var releases = /^https:\/\/github\.com\/xiaodianshiuwu\/quark-drive-lite\/releases(?:[/?#]|$)/i;
+    var releases = /^https:\/\/github\.com\/xiaodianshiuwu\/(?:quark-drive-lite|QuarkDriveLite)\/releases(?:[/?#]|$)/i;
     if (action === 'update' || !url || releases.test(url) || !API.has('hub', 'openExternalUrl')) {
       recordDiag('info', 'hub', 'UPDATE_FLOW', '', { meta: { phase: 'notice_click' } });
       return openUpdateSettings();

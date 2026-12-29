@@ -1,7 +1,7 @@
 'use strict';
 
 window.QDLFeatureFactories.author = function (context, signal) {
-  var { API, trimMapLimit, isHubRollback, HUB_POLL_MS, applyRuntimeTuning, banner, canInstallHubUpdate, clearBanner,
+  var { API, trimMapLimit, isHubRollback, isHubChannelSwitch, HUB_POLL_MS, applyRuntimeTuning, banner, canInstallHubUpdate, clearBanner,
     el, finishHubPollAttempt, fmtBytes, fmtTime, h, hasActiveOverlay, hubBridgeReady, hubFeedbackPoll, hubUpdatePoll,
     icon, openAnnouncementLink, openCurrentRelease, openUpdateSettings, renderFeedbackView,
     renderHubSettings, renderHubUpdateResult, reportError, state, toast } = context;
@@ -346,9 +346,10 @@ window.QDLFeatureFactories.author = function (context, signal) {
         state.hub.downloadedManaged = false;
       }
       var rollback = isHubRollback(res);
+      var channelSwitch = typeof isHubChannelSwitch === 'function' && isHubChannelSwitch(res);
       var hasRec = !!(res && res.recommendedAsset && res.recommendedAsset.filename);
       var autoInstall = canInstallHubUpdate(res);
-      var isAppImagePkg = !!(res && (res.installType === 'appimage' || res.recommendedAssetKey === 'linux-x64-appimage'));
+      var isAppImagePkg = !!(res && (res.installType === 'appimage' || /^linux-.*-appimage$/i.test(res.recommendedAssetKey || '')));
       if (el.hubUpdateSummary) {
         el.hubUpdateSummary.textContent = res.hasUpdate
           ? (hasRec
@@ -358,7 +359,9 @@ window.QDLFeatureFactories.author = function (context, signal) {
               : ('发现新版本 v' + res.latestVersion + '（已验签），请前往 GitHub Releases 下载对应系统安装包。')))
           : (rollback
             ? ('当前测试版 v' + res.currentVersion + ' 已紧急撤回，建议立即切换回稳定版 v' + res.latestVersion + '。')
-            : ('当前 v' + res.currentVersion + ' 已是最新版本（已通过 Ed25519 签名验证' + (res.tuningApplied ? ' · 已热更新引擎参数' : '') + '）。'));
+            : (channelSwitch
+              ? ('当前测试版 v' + res.currentVersion + ' 高于稳定版 v' + res.latestVersion + '（已通过 Ed25519 签名验证），如需切回稳定版可在下方操作。')
+              : ('当前 v' + res.currentVersion + ' 已是最新版本（已通过 Ed25519 签名验证' + (res.tuningApplied ? ' · 已热更新引擎参数' : '') + '）。')));
       }
       renderHubUpdateResult(res);
       // L2: 自动后台拉取并校验兼容的轻量前端热更新包（~100KB），就绪后提示一键秒切
@@ -569,10 +572,13 @@ window.QDLFeatureFactories.author = function (context, signal) {
       if (el.hubDlLabel) el.hubDlLabel.textContent = prepMsg;
       if (silent) banner('hub-update', 'info', prepMsg, []);
       if (API.has('hub', 'installUpdate')) {
+        var info = state.hub.latest;
+        var allowDowngrade = !!(info && (isHubRollback(info) || (typeof isHubChannelSwitch === 'function' && isHubChannelSwitch(info))));
         var result = await API.hub.installUpdate({
           path: state.hub.downloadedPath,
           silent: silent === true,
-          cleanupSource: cleanupSource === true
+          cleanupSource: cleanupSource === true,
+          allowRollback: allowDowngrade
         });
         if (signal.aborted) return;
         if (result && result.message) {

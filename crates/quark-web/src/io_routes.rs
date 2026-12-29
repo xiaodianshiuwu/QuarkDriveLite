@@ -5,10 +5,12 @@ use hyper::header::HeaderValue;
 use hyper::{body::{Frame, Incoming}, header, Request, StatusCode};
 use quark_core::Error;
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     time::Duration,
 };
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
@@ -143,6 +145,7 @@ fn dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
 pub(crate) fn cleanup_orphan_web_uploads_sync(
     uploads: &Path,
     referenced: &std::collections::HashSet<PathBuf>,
+    active_batches: &HashSet<String>,
     min_age: Duration,
 ) {
     let Ok(entries) = std::fs::read_dir(uploads) else {
@@ -160,6 +163,9 @@ pub(crate) fn cleanup_orphan_web_uploads_sync(
             continue;
         };
         if uuid::Uuid::parse_str(&name).is_err() {
+            continue;
+        }
+        if active_batches.contains(&name) {
             continue;
         }
         if referenced.iter().any(|p| p.starts_with(&batch_dir)) {
@@ -186,11 +192,46 @@ fn valid_upload_segment(segment: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\'))
 }
 
+struct ActiveBatchGuard<'a> {
+    state: &'a State,
+    batch_id: String,
+}
+
+impl<'a> ActiveBatchGuard<'a> {
+    fn acquire(state: &'a State, batch_id: String) -> quark_core::Result<Self> {
+        if state.is_batch_aborted(&batch_id) {
+            return Err(Error::new("ABORTED", "上传批次已取消"));
+        }
+        state.register_active_batch(&batch_id);
+        // Re-check after registering so a concurrent abort cannot slip in unseen.
+        if state.is_batch_aborted(&batch_id) {
+            state.unregister_active_batch(&batch_id);
+            return Err(Error::new("ABORTED", "上传批次已取消"));
+        }
+        Ok(Self { state, batch_id })
+    }
+}
+
+impl Drop for ActiveBatchGuard<'_> {
+    fn drop(&mut self) {
+        let remaining = self.state.unregister_active_batch(&self.batch_id);
+        if remaining == 0 && self.state.is_batch_aborted(&self.batch_id) {
+            let batch_dir = self.state.uploads.join(&self.batch_id);
+            let referenced = self.state.transfers.referenced_upload_paths();
+            if std::fs::symlink_metadata(&batch_dir)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                && !referenced.iter().any(|p| p.starts_with(&batch_dir))
+            {
+                let _ = std::fs::remove_dir_all(&batch_dir);
+            }
+        }
+    }
+}
+
 pub(crate) async fn upload(
     state: &State,
     request: Request<Incoming>,
 ) -> quark_core::Result<(PathBuf, Option<PathBuf>)> {
-    let _account_guard = state.account.read().await;
     let error = |e: io::Error| Error::new("LOCAL_IO", e.to_string());
     let batch_id = match request.headers().get("x-qdl-batch") {
         Some(raw) => {
@@ -235,9 +276,16 @@ pub(crate) async fn upload(
     if rel_segments.is_none() && fallback_name.is_none() {
         return Err(Error::new("INVALID_ARG", "文件名无效"));
     }
-    if state.core.account_key().is_none() {
-        return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
-    }
+    // Never hold `state.account.read().await` across HTTP body streaming (G02):
+    // capture the session generation and register the active upload batch under a brief lock.
+    let session_gen = {
+        let _account_guard = state.account.read().await;
+        if state.core.account_key().is_none() {
+            return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
+        }
+        state.core.session_generation()
+    };
+    let _batch_guard = ActiveBatchGuard::acquire(state, batch_id.clone())?;
     let dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
     let (path, root_dir) = if let Some(parts) = rel_segments {
         let root_dir = dir.join(&parts[0]);
@@ -250,7 +298,7 @@ pub(crate) async fn upload(
         )
     };
     // Open with `create_new(true)` BEFORE entering the cleanup-on-error block so
-    // `AlreadyExists` never deletes an existing staged or actively uploading file.
+    // `AlreadyExists` never deletes an existing staged or actively uploading file (W01).
     let output = private_options()
         .write(true)
         .create_new(true)
@@ -260,15 +308,29 @@ pub(crate) async fn upload(
     let result = async {
         let mut upload = request.into_body();
         while let Some(frame) = upload.frame().await {
+            if state.is_batch_aborted(&batch_id) {
+                return Err(Error::new("ABORTED", "上传批次已取消"));
+            }
+            if state.core.ensure_session(session_gen).is_err() {
+                return Err(Error::new("ABORTED", "账号会话已变更，上传已中止"));
+            }
             let frame = frame.map_err(|_| Error::new("NETWORK", "浏览器上传已中断"))?;
             if let Ok(data) = frame.into_data() {
                 output.write_all(&data).await.map_err(error)?;
             }
         }
-        output.flush().await.map_err(error)
+        output.flush().await.map_err(error)?;
+        if state.is_batch_aborted(&batch_id) {
+            return Err(Error::new("ABORTED", "上传批次已取消"));
+        }
+        if state.core.ensure_session(session_gen).is_err() {
+            return Err(Error::new("ABORTED", "账号会话已变更，上传已中止"));
+        }
+        Ok(())
     }
     .await;
     if let Err(e) = result {
+        drop(output);
         let _ = tokio::fs::remove_file(&path).await;
         let mut cur = path.parent();
         while let Some(parent) = cur {
@@ -286,7 +348,6 @@ pub(crate) async fn upload(
 }
 
 pub(crate) async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::Result<(PathBuf, PathBuf)> {
-    let _account_guard = state.account.read().await;
     let batch_id = match request.headers().get("x-qdl-batch") {
         Some(raw) => raw
             .to_str()
@@ -311,13 +372,36 @@ pub(crate) async fn upload_mkdir(state: &State, request: Request<Incoming>) -> q
     if parts.is_empty() || parts.len() > 64 || parts.iter().any(|p| !valid_upload_segment(p)) {
         return Err(Error::new("INVALID_ARG", "目录相对路径无效"));
     }
-    if state.core.account_key().is_none() {
-        return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
-    }
+    let session_gen = {
+        let _account_guard = state.account.read().await;
+        if state.core.account_key().is_none() {
+            return Err(Error::new("NEED_LOGIN", "请先登录夸克"));
+        }
+        state.core.session_generation()
+    };
+    let _batch_guard = ActiveBatchGuard::acquire(state, batch_id.clone())?;
     let batch_dir = ensure_private_dir_all(&state.uploads, std::slice::from_ref(&batch_id))?;
     let root_dir = batch_dir.join(&parts[0]);
     let target = ensure_private_dir_all(&batch_dir, &parts)?;
+    if state.is_batch_aborted(&batch_id) || state.core.ensure_session(session_gen).is_err() {
+        return Err(Error::new("ABORTED", "上传批次已取消"));
+    }
     Ok((target, root_dir))
+}
+
+fn expected_completed_download_size(task: &Value) -> Option<u64> {
+    let size = task["size"].as_u64().unwrap_or(0);
+    let transferred = task["transferred"].as_u64().unwrap_or(0);
+    let size_known = task.get("sizeKnown").and_then(Value::as_bool);
+    if size > 0 {
+        Some(size)
+    } else if transferred > 0 {
+        Some(transferred)
+    } else if size_known == Some(true) || (size_known.is_none() && size == 0 && transferred == 0) {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Reply {
@@ -343,6 +427,11 @@ pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Rep
             return not_found();
         }
     };
+    let expected_size = state
+        .transfers
+        .task_status(id)
+        .ok()
+        .and_then(|task| expected_completed_download_size(&task));
     let mut open = tokio::fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -355,6 +444,15 @@ pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Rep
     };
     if !meta.is_file() {
         return not_found();
+    }
+    if let Some(expected) = expected_size {
+        if meta.len() != expected {
+            return failure(
+                StatusCode::CONFLICT,
+                "FILE_MODIFIED",
+                "本地下载文件不完整或已被修改，请重新下载",
+            );
+        }
     }
     let name = path
         .file_name()

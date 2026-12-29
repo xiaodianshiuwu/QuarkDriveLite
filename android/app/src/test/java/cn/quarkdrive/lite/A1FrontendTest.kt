@@ -47,8 +47,9 @@ class A1FrontendTest {
 
     @Test fun newToolsAreGatedAndHaveNoDuplicateKeys() {
         val keys = FeatureCatalog.a1.map { it.key }
-        assertEquals(28, keys.size)
+        assertEquals(29, keys.size)
         assertEquals(keys.size, keys.distinct().size)
+        assertTrue(keys.contains("aiBetaEnabled"))
         val links = a1Tools.map { it.key }
         assertTrue(keys.containsAll(links))
         assertTrue(links.containsAll(listOf("privacySpace", "offlineDownload", "deepRecycle",

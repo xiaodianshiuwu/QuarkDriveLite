@@ -1,7 +1,10 @@
 //! Optional, read-only drive tools. Only allowlisted fields cross the IPC boundary.
 use crate::{
     features::Feature,
-    files::{file_item, number, text, truth},
+    files::{
+        accepted_checked, file_item, merge_accepted_batches, number, page_metrics, text, truth,
+        BATCH_CHUNK_SIZE,
+    },
     Core, Error, Result,
 };
 use reqwest::{Method, Url};
@@ -82,11 +85,7 @@ fn normalize(action: &str, env: &Value, page: i64, size: i64) -> Result<Value> {
         .or_else(|| data["list"].as_array())
         .ok_or_else(|| Error::new("SERVER", "云端未返回可用列表"))?;
     let total = number(&env["metadata"]["_total"], -1);
-    let mut more = if total >= 0 {
-        page * size < total
-    } else {
-        raw.len() >= size as usize
-    };
+    let (effective_size, mut more) = page_metrics(env, page, size, raw.len(), total);
     let mut rows = vec![];
     let mut seen = HashSet::new();
     let mut cursor = Value::Null;
@@ -141,14 +140,34 @@ fn normalize(action: &str, env: &Value, page: i64, size: i64) -> Result<Value> {
     if !raw.is_empty() && rows.is_empty() {
         return Err(Error::new("SERVER", "此版本暂不支持云端返回的记录格式"));
     }
-    Ok(json!({"list":rows,"hasMore":more,"total":total,"cursor":cursor}))
+    Ok(json!({"list":rows,"hasMore":more,"total":total,"size":effective_size,"cursor":cursor}))
+}
+
+fn collect_unique_ids(arr: Option<&Vec<Value>>, max_len: usize) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let out: Vec<String> = arr
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= max_len && !s.contains('\0'))
+                .map(str::to_owned)
+        })
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    if out.is_empty() {
+        Err(invalid())
+    } else {
+        Ok(out)
+    }
 }
 
 impl Core {
     pub(crate) async fn library(&self, p: Value) -> Result<Value> {
+        let gen = self.request_generation(&p)?;
         let action = arg(&p, "action", 32)?;
         let f = feature(action)?;
-        let gen = self.session_generation();
         self.run_feature(f,async{
             let binding=self.account_key().ok_or_else(||Error::new("NEED_LOGIN","请先登录夸克网盘"))?;
             self.ensure_session(gen)?;
@@ -177,31 +196,67 @@ impl Core {
                 "scan"=>return self.file_page(gen,&json!({"pdirFid":arg(&p,"fid",256)?,"page":page,"size":200,"sort":"file_type:asc,size:desc"}),false).await,
                 "digest"=>return self.small_digest(gen,arg(&p,"fid",256)?).await,
                 "star" | "unstar" => {
-                    let fids: Vec<String> = p["fids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
-                        .take(500)
-                        .collect();
-                    if fids.is_empty() { return Err(invalid()); }
-                    let path = if action == "star" { "/1/clouddrive/file/label/add" } else { "/1/clouddrive/file/label/del" };
-                    self.post_in_session(gen, path, json!({"fids": fids, "label": "LIKE"})).await?;
-                    return Ok(json!({"ok": true, "starred": action == "star", "count": fids.len()}));
+                    let fids = collect_unique_ids(p["fids"].as_array(), 256)?;
+                    let path = if action == "star" {
+                        "/1/clouddrive/file/label/add"
+                    } else {
+                        "/1/clouddrive/file/label/del"
+                    };
+                    let mut succeeded_fids: Vec<String> = Vec::new();
+                    let chunks: Vec<&[String]> = fids.chunks(BATCH_CHUNK_SIZE).collect();
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        self.ensure_session(gen)?;
+                        match self
+                            .post_in_session(gen, path, json!({"fids": chunk, "label": "LIKE"}))
+                            .await
+                        {
+                            Ok(_) => succeeded_fids.extend(chunk.iter().cloned()),
+                            Err(e) => {
+                                if succeeded_fids.is_empty() {
+                                    return Err(e);
+                                }
+                                let unprocessed_fids: Vec<String> = chunks[idx + 1..]
+                                    .iter()
+                                    .flat_map(|c| c.iter().cloned())
+                                    .collect();
+                                return Ok(json!({
+                                    "ok": false,
+                                    "partial": true,
+                                    "starred": action == "star",
+                                    "count": succeeded_fids.len(),
+                                    "succeededFids": succeeded_fids,
+                                    "failedFids": chunk,
+                                    "unprocessedFids": unprocessed_fids,
+                                    "error": {"code": e.code, "message": e.message},
+                                }));
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "starred": action == "star",
+                        "count": succeeded_fids.len(),
+                        "succeededFids": succeeded_fids,
+                        "failedFids": [],
+                        "unprocessedFids": [],
+                    }));
                 }
                 "starred" => {
                     self.request(gen, Method::POST, "/2/clouddrive/file/advanced_sort", &[("kkkk", "1".into())],
                         Some(json!({"_page": page, "_size": size, "label": "LIKE", "fetch_pdir_name": 1, "fetch_like": 1}))).await?
                 }
                 "shareCreate" => {
-                    let fids: Vec<String> = p["fids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
-                        .take(500)
-                        .collect();
-                    if fids.is_empty() { return Err(invalid()); }
+                    let fids = collect_unique_ids(p["fids"].as_array(), 256)?;
+                    if fids.len() > BATCH_CHUNK_SIZE {
+                        return Err(Error::new(
+                            "INVALID_ARG",
+                            format!(
+                                "单条分享最多支持 {} 个项目，当前选择了 {} 个，请分批创建分享",
+                                BATCH_CHUNK_SIZE,
+                                fids.len()
+                            ),
+                        ));
+                    }
                     let title = p["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("分享文件")
                         .chars().take(128).collect::<String>();
                     let passcode = p["passcode"].as_str().map(str::trim).unwrap_or("");
@@ -254,16 +309,44 @@ impl Core {
                     return Ok(json!({"ok": true, "share": item}));
                 }
                 "shareDelete" => {
-                    let ids: Vec<String> = p["shareIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned))
-                        .take(200)
-                        .collect();
-                    if ids.is_empty() { return Err(invalid()); }
-                    self.post_in_session(gen, "/1/clouddrive/share/delete", json!({"share_ids": ids})).await?;
-                    return Ok(json!({"ok": true, "deleted": ids.len()}));
+                    let ids = collect_unique_ids(p["shareIds"].as_array(), 128)?;
+                    const SHARE_DELETE_CHUNK_SIZE: usize = 200;
+                    let mut succeeded_ids: Vec<String> = Vec::new();
+                    let chunks: Vec<&[String]> = ids.chunks(SHARE_DELETE_CHUNK_SIZE).collect();
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        self.ensure_session(gen)?;
+                        match self
+                            .post_in_session(gen, "/1/clouddrive/share/delete", json!({"share_ids": chunk}))
+                            .await
+                        {
+                            Ok(_) => succeeded_ids.extend(chunk.iter().cloned()),
+                            Err(e) => {
+                                if succeeded_ids.is_empty() {
+                                    return Err(e);
+                                }
+                                let unprocessed_ids: Vec<String> = chunks[idx + 1..]
+                                    .iter()
+                                    .flat_map(|c| c.iter().cloned())
+                                    .collect();
+                                return Ok(json!({
+                                    "ok": false,
+                                    "partial": true,
+                                    "deleted": succeeded_ids.len(),
+                                    "succeededIds": succeeded_ids,
+                                    "failedIds": chunk,
+                                    "unprocessedIds": unprocessed_ids,
+                                    "error": {"code": e.code, "message": e.message},
+                                }));
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "deleted": succeeded_ids.len(),
+                        "succeededIds": succeeded_ids,
+                        "failedIds": [],
+                        "unprocessedIds": [],
+                    }));
                 }
                 "shareUpdates" => {
                     self.post_in_session(gen, "/1/clouddrive/share/update_list", json!({
@@ -281,8 +364,9 @@ impl Core {
                     let list_q = [
                         ("_page", page.to_string()),
                         ("_size", size.to_string()),
+                        ("_fetch_total", "1".into()),
                         ("fetch_pdir_file_name", "1".into()),
-                        ("sort", "move_recycle_at:desc".into()),
+                        ("_sort", "move_deep_recycle_at:desc".into()),
                     ];
                     let cfg_q = [("_fetch_module", "recycle".into())];
                     let (list_env, cfg_res) = tokio::join!(
@@ -290,8 +374,15 @@ impl Core {
                         self.get_in_session(gen, "/1/clouddrive/customize_setting", &cfg_q),
                     );
                     let env = list_env?;
+                    if let Err(e) = &cfg_res {
+                        if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
+                            return Err(e.clone());
+                        }
+                    }
                     let data = &env["data"];
-                    let raw = data["list"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    let raw = data["list"]
+                        .as_array()
+                        .ok_or_else(|| Error::new("SERVER", "深度回收站响应缺少列表，请刷新重试"))?;
                     let list: Vec<Value> = raw.iter().map(|it| {
                         let mut row = file_item(it);
                         row["recordId"] = json!(text(&it["record_id"]));
@@ -300,7 +391,17 @@ impl Core {
                         row["invisibleRemain"] = json!(number(&it["invisible_remain"], 0));
                         row
                     }).collect();
-                    let total = number(&data["deep_recycle_stat"]["deep_recycle_count"], number(&data["total"], list.len() as i64));
+                    let total = [
+                        &data["deep_recycle_stat"]["deep_recycle_count"],
+                        &env["metadata"]["_total"],
+                        &data["total"],
+                    ]
+                    .iter()
+                    .filter(|v| !v.is_null())
+                    .map(|v| number(v, -1))
+                    .find(|&n| n >= 0)
+                    .unwrap_or(-1);
+                    let (effective_size, has_more) = page_metrics(&env, page, size, raw.len(), total);
                     let disabled = cfg_res.ok().and_then(|c| {
                         c["data"]["recycle"]["config_entries"].as_array().and_then(|arr| {
                             arr.iter().find(|e| e["config_entry"] == "deep_recycle_disable")
@@ -309,32 +410,68 @@ impl Core {
                     }).unwrap_or(false);
                     return Ok(json!({
                         "list": list,
-                        "total": total,
-                        "hasMore": page * size < total,
+                        "total": if total >= 0 { total } else { list.len() as i64 },
+                        "size": effective_size,
+                        "hasMore": has_more,
                         "serviceDisabled": disabled,
                     }));
                 }
+                // Note: Quark has no direct deep-recycle permanent-delete endpoint;
+                // `deepRecycleRemove` calls `/1/clouddrive/file/deep_recycle/recover` with
+                // `only_recycle: true`, moving records back to the standard recycle bin
+                // (`movedToRecycle: true`) where they can be purged via `recycle.remove`.
                 "deepRecycleRecover" | "deepRecycleRemove" => {
-                    let records: Vec<String> = p["recordIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned))
-                        .take(500)
-                        .collect();
-                    if records.is_empty() { return Err(invalid()); }
-                    let body = if action == "deepRecycleRemove" {
-                        json!({"record_list": records, "only_recycle": true})
-                    } else {
-                        json!({"record_list": records, "lock_concurr_op": 1})
-                    };
-                    let env = self.post_in_session(gen, "/1/clouddrive/file/deep_recycle/recover", body).await?;
-                    let task_id = text(&env["data"]["task_id"]);
-                    return Ok(json!({
-                        "ok": true,
-                        "done": truth(&env["data"]["finish"]) || task_id.is_empty(),
-                        "taskId": if task_id.is_empty() { Value::Null } else { json!(task_id) },
-                    }));
+                    let records = collect_unique_ids(p["recordIds"].as_array(), 256)?;
+                    let is_remove = action == "deepRecycleRemove";
+                    let mut succeeded: Vec<(Vec<String>, Value)> = Vec::new();
+                    let chunks: Vec<&[String]> = records.chunks(BATCH_CHUNK_SIZE).collect();
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        self.ensure_session(gen)?;
+                        let body = if is_remove {
+                            json!({"record_list": chunk, "only_recycle": true})
+                        } else {
+                            json!({"record_list": chunk, "lock_concurr_op": 1})
+                        };
+                        let res = match self
+                            .post_in_session(gen, "/1/clouddrive/file/deep_recycle/recover", body)
+                            .await
+                        {
+                            Ok(env) => accepted_checked(&env),
+                            Err(e) => Err(e),
+                        };
+                        match res {
+                            Ok(acc) => succeeded.push((chunk.to_vec(), acc)),
+                            Err(e) => {
+                                if succeeded.is_empty() {
+                                    return Err(e);
+                                }
+                                let unprocessed: Vec<String> = chunks[idx + 1..]
+                                    .iter()
+                                    .flat_map(|c| c.iter().cloned())
+                                    .collect();
+                                let mut out = merge_accepted_batches(
+                                    &succeeded,
+                                    Some((chunk.to_vec(), unprocessed, &e)),
+                                );
+                                if out.get("taskId").is_none() {
+                                    out["taskId"] = Value::Null;
+                                }
+                                if is_remove {
+                                    out["movedToRecycle"] = json!(true);
+                                }
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    let mut out = merge_accepted_batches(&succeeded, None);
+                    out["ok"] = json!(true);
+                    if out.get("taskId").is_none() {
+                        out["taskId"] = Value::Null;
+                    }
+                    if is_remove {
+                        out["movedToRecycle"] = json!(true);
+                    }
+                    return Ok(out);
                 }
                 "series" => {
                     let env = self.get_in_session(gen, "/1/clouddrive/series/list", &[
@@ -364,10 +501,13 @@ impl Core {
                             "files": files,
                         })
                     }).collect();
+                    let total = number(&env["metadata"]["_total"], -1);
+                    let (effective_size, has_more) = page_metrics(&env, page, size, raw.len(), total);
                     return Ok(json!({
                         "list": list,
-                        "total": list.len(),
-                        "hasMore": raw.len() >= size as usize,
+                        "total": if total >= 0 { total } else { list.len() as i64 },
+                        "size": effective_size,
+                        "hasMore": has_more,
                     }));
                 }
                 "devices" => {
@@ -377,14 +517,39 @@ impl Core {
                         self.get_in_session(gen, "/1/clouddrive/backup/setting/list", &[]),
                         self.get_in_session(gen, "/1/clouddrive/user/insight", &[]),
                     );
-                    let devices: Vec<Value> = dev_res.ok()
+                    let mut any_ok = false;
+                    let mut last_error: Option<Error> = None;
+                    let mut inspect = |res: Result<Value>| -> Result<Option<Value>> {
+                        match res {
+                            Ok(v) => {
+                                any_ok = true;
+                                Ok(Some(v))
+                            }
+                            Err(e) if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") => Err(e),
+                            Err(e) => {
+                                last_error = Some(e);
+                                Ok(None)
+                            }
+                        }
+                    };
+                    let dev_val = inspect(dev_res)?;
+                    let storage_val = inspect(storage_res)?;
+                    let backup_val = inspect(backup_res)?;
+                    let insight_val = inspect(insight_res)?;
+                    self.ensure_session(gen)?;
+                    if !any_ok {
+                        return Err(last_error.unwrap_or_else(|| {
+                            Error::new("SERVER", "无法读取设备与云端备份信息")
+                        }));
+                    }
+                    let devices: Vec<Value> = dev_val
                         .and_then(|v| v["data"]["list"].as_array().cloned())
                         .unwrap_or_default()
                         .into_iter()
                         .take(50)
                         .map(|d| json!({"name": text(&d["name"]), "uploadDm": text(&d["upload_dm"])}))
                         .collect();
-                    let storage_by_device: Vec<Value> = storage_res.ok()
+                    let storage_by_device: Vec<Value> = storage_val
                         .and_then(|v| v["data"]["storage_data"].as_array().cloned())
                         .unwrap_or_default()
                         .into_iter()
@@ -396,7 +561,7 @@ impl Core {
                             "deviceCount": number(&s["device_count"], 0),
                         }))
                         .collect();
-                    let backups: Vec<Value> = backup_res.ok()
+                    let backups: Vec<Value> = backup_val
                         .and_then(|v| v["data"]["backup_list"].as_array().cloned())
                         .unwrap_or_default()
                         .into_iter()
@@ -412,7 +577,7 @@ impl Core {
                             "startedAt": number(&b["start_backup_at"], 0),
                         }))
                         .collect();
-                    let insight = insight_res.ok().map(|v| {
+                    let insight = insight_val.map(|v| {
                         let d = &v["data"];
                         json!({
                             "backupStatus": text(&d["backup_status"]),

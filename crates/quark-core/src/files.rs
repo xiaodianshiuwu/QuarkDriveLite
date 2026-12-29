@@ -103,6 +103,58 @@ fn first_non_null<'a>(obj: &'a Value, keys: &[&str]) -> &'a Value {
     }
     &Value::Null
 }
+pub(crate) const BATCH_CHUNK_SIZE: usize = 500;
+
+fn collect_task_ids_from(
+    value: &Value,
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let mut push = |raw: &Value| {
+        let s = text(raw);
+        let s = s.trim();
+        if !s.is_empty() && seen.insert(s.to_owned()) {
+            out.push(s.to_owned());
+        }
+    };
+    for key in ["task_id", "taskId"] {
+        if let Some(v) = value.get(key) {
+            push(v);
+        }
+    }
+    for key in ["task_ids", "taskIds"] {
+        if let Some(arr) = value.get(key).and_then(Value::as_array) {
+            for item in arr {
+                push(item);
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_task_ids(env: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(arr) = env["data"].as_array() {
+        for item in arr {
+            collect_task_ids_from(item, &mut out, &mut seen);
+        }
+    } else if let Some(arr) = env["data"]["list"].as_array() {
+        collect_task_ids_from(&env["data"], &mut out, &mut seen);
+        for item in arr {
+            collect_task_ids_from(item, &mut out, &mut seen);
+        }
+    } else if env["data"].is_object() {
+        collect_task_ids_from(&env["data"], &mut out, &mut seen);
+    }
+    if let Some(arr) = env["metadata"]["list"].as_array() {
+        for item in arr {
+            collect_task_ids_from(item, &mut out, &mut seen);
+        }
+    }
+    collect_task_ids_from(env, &mut out, &mut seen);
+    out
+}
+
 fn task_id(value: &Value) -> String {
     let direct = text(first_non_null(value, &["task_id", "taskId"]));
     if !direct.is_empty() {
@@ -111,70 +163,177 @@ fn task_id(value: &Value) -> String {
         text(&value["task_ids"][0])
     }
 }
+
+fn records(env: &Value) -> Vec<&Value> {
+    let data = &env["data"];
+    if let Some(a) = data.as_array() {
+        a.iter().collect()
+    } else if let Some(a) = data["list"].as_array() {
+        a.iter().collect()
+    } else if data.as_object().is_some_and(|o| !o.is_empty()) {
+        vec![data]
+    } else if let Some(a) = env["metadata"]["list"].as_array() {
+        a.iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn record_explicit_failure(r: &Value) -> bool {
+    let st_num = r["status"]
+        .as_i64()
+        .or_else(|| r["status"].as_u64().and_then(|u| i64::try_from(u).ok()));
+    let st_str = r["status"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let finished = truth(&r["finish"])
+        || truth(&r["done"])
+        || st_num == Some(2)
+        || st_str == "finish";
+    truth(&r["failed"])
+        || st_num == Some(3)
+        || matches!(
+            st_str.as_str(),
+            "fail" | "failed" | "failure" | "error" | "cancelled" | "canceled"
+        )
+        || (finished && r["success"] == false)
+}
+
+fn record_explicit_not_done(r: &Value) -> bool {
+    let st_num = r["status"]
+        .as_i64()
+        .or_else(|| r["status"].as_u64().and_then(|u| i64::try_from(u).ok()));
+    let st_str = r["status"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    r.get("finish").is_some_and(|v| !v.is_null() && !truth(v))
+        || r.get("done").is_some_and(|v| !v.is_null() && !truth(v))
+        || r.get("success").is_some_and(|v| !v.is_null() && !truth(v))
+        || st_num.is_some_and(|n| n != 2)
+        || (!st_str.is_empty() && st_str != "finish")
+}
+
+fn record_already_done(r: &Value) -> bool {
+    let st_num = r["status"]
+        .as_i64()
+        .or_else(|| r["status"].as_u64().and_then(|u| i64::try_from(u).ok()));
+    let st_str = r["status"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    !record_explicit_failure(r)
+        && !record_explicit_not_done(r)
+        && (truth(&r["finish"])
+            || truth(&r["done"])
+            || st_num == Some(2)
+            || st_str == "finish")
+}
+
 fn accepted(env: &Value) -> Value {
-    let rec = record(env);
-    let id = rec
-        .map(task_id)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| task_id(env));
-    let created_fid = rec
+    let recs = records(env);
+    let task_ids = extract_task_ids(env);
+    let created_fid = recs
+        .first()
         .map(|r| text(first_non_null(r, &["fid", "file_id"])))
         .filter(|s| !s.is_empty());
-    let already_done = rec.is_some_and(|r| {
-        let st_num = r["status"]
-            .as_i64()
-            .or_else(|| r["status"].as_u64().and_then(|u| i64::try_from(u).ok()));
-        let st_str = r["status"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        !truth(&r["failed"])
-            && st_num != Some(3)
-            && r["success"] != false
-            && (truth(&r["finish"])
-                || truth(&r["done"])
-                || st_num == Some(2)
-                || st_str == "finish")
-    });
-    let mut out = if id.is_empty() {
-        json!({"done":true})
+    let any_not_done = recs.iter().any(|r| record_explicit_not_done(r))
+        || (recs.is_empty()
+            && (env.get("finish").is_some_and(|v| !v.is_null() && !truth(v))
+                || env.get("done").is_some_and(|v| !v.is_null() && !truth(v))
+                || env.get("success").is_some_and(|v| !v.is_null() && !truth(v))));
+    let already_done = !recs.is_empty() && !any_not_done && recs.iter().all(|r| record_already_done(r));
+    let mut out = if task_ids.is_empty() {
+        if any_not_done {
+            json!({"done": false, "unconfirmed": true})
+        } else {
+            json!({"done": true})
+        }
     } else if already_done {
-        json!({"done":true,"taskId":id})
+        json!({"done": true, "taskId": task_ids[0], "taskIds": task_ids})
     } else {
-        json!({"done":false,"taskId":id})
+        json!({"done": false, "taskId": task_ids[0], "taskIds": task_ids})
     };
     if let Some(fid) = created_fid {
         out["fid"] = json!(fid);
     }
     out
 }
+
 pub(crate) fn accepted_checked(env: &Value) -> Result<Value> {
-    if let Some(r) = record(env) {
-        let st_num = r["status"]
-            .as_i64()
-            .or_else(|| r["status"].as_u64().and_then(|u| i64::try_from(u).ok()));
-        let st_str = r["status"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let finished = truth(&r["finish"])
-            || truth(&r["done"])
-            || st_num == Some(2)
-            || st_str == "finish";
-        if truth(&r["failed"])
-            || st_num == Some(3)
-            || matches!(
-                st_str.as_str(),
-                "fail" | "failed" | "failure" | "error" | "cancelled" | "canceled"
-            )
-            || (finished && r["success"] == false)
-        {
-            return Err(Error::new("TASK_FAILED", "云端文件操作失败，请刷新后重试"));
-        }
+    let recs = records(env);
+    if recs.iter().any(|r| record_explicit_failure(r))
+        || (recs.is_empty()
+            && (truth(&env["failed"])
+                || ((truth(&env["finish"]) || truth(&env["done"])) && env["success"] == false)))
+    {
+        return Err(Error::new("TASK_FAILED", "云端文件操作失败，请刷新后重试"));
     }
     Ok(accepted(env))
+}
+
+pub(crate) fn merge_accepted_batches(
+    succeeded: &[(Vec<String>, Value)],
+    failed_chunk: Option<(Vec<String>, Vec<String>, &Error)>,
+) -> Value {
+    if succeeded.len() == 1 && failed_chunk.is_none() {
+        return succeeded[0].1.clone();
+    }
+    let mut task_ids = Vec::new();
+    let mut seen_tasks = std::collections::HashSet::new();
+    let mut succeeded_ids = Vec::new();
+    let mut all_done = failed_chunk.is_none() && !succeeded.is_empty();
+    let mut unconfirmed = false;
+    for (ids, res) in succeeded {
+        succeeded_ids.extend(ids.iter().cloned());
+        if res["done"] != true {
+            all_done = false;
+        }
+        if res["unconfirmed"] == true {
+            unconfirmed = true;
+        }
+        if let Some(arr) = res["taskIds"].as_array() {
+            for t in arr {
+                if let Some(s) = t.as_str().filter(|s| !s.is_empty()) {
+                    if seen_tasks.insert(s.to_owned()) {
+                        task_ids.push(s.to_owned());
+                    }
+                }
+            }
+        } else if let Some(s) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
+            if seen_tasks.insert(s.to_owned()) {
+                task_ids.push(s.to_owned());
+            }
+        }
+    }
+    let mut out = json!({
+        "done": all_done,
+        "succeededIds": succeeded_ids,
+        "batches": succeeded.len(),
+    });
+    if !task_ids.is_empty() {
+        out["taskId"] = json!(task_ids[0]);
+        out["taskIds"] = json!(task_ids);
+    }
+    if unconfirmed && !all_done {
+        out["unconfirmed"] = json!(true);
+    }
+    if let Some((failed_ids, unprocessed_ids, err)) = failed_chunk {
+        out["ok"] = json!(false);
+        out["partial"] = json!(true);
+        out["done"] = json!(false);
+        out["failedIds"] = json!(failed_ids);
+        out["unprocessedIds"] = json!(unprocessed_ids);
+        out["error"] = json!({"code": err.code, "message": err.message});
+    } else {
+        out["failedIds"] = json!([]);
+        out["unprocessedIds"] = json!([]);
+    }
+    out
 }
 fn task_entry(value: &Value) -> Result<Value> {
     let status_num = value["status"]
@@ -233,8 +392,15 @@ pub(crate) fn file_item(raw: &Value) -> Value {
     };
     let raw_size = if dir {
         Some(0)
+    } else if raw.get("sizeKnown") == Some(&Value::Bool(false)) {
+        None
     } else {
-        let parsed = number(&raw["size"], -1);
+        let size_val = raw
+            .get("size")
+            .filter(|v| !v.is_null())
+            .or_else(|| raw.get("file_size"))
+            .unwrap_or(&Value::Null);
+        let parsed = number(size_val, -1);
         (parsed >= 0).then_some(parsed)
     };
     let mut item = json!({"fid":text(&raw["fid"]),"name":name,"dir":dir,"size":raw_size.unwrap_or(0),"sizeKnown":raw_size.is_some(),"updatedAt":number(raw.get("updated_at").unwrap_or(&raw["updatedAt"]),0),"createdAt":number(raw.get("created_at").unwrap_or(&raw["createdAt"]),0),"category":number(&raw["category"],0),"ext":ext,"pdirFid":text(raw.get("pdir_fid").unwrap_or(&raw["pdirFid"]))});
@@ -361,21 +527,35 @@ fn storage_source_label(key: &str) -> &'static str {
 
 fn parse_dir_detail(fid: &str, env: &Value) -> Value {
     let data = &env["data"];
-    let size = ["include_items_size", "total_size", "size"].into_iter()
+    let mut size = ["include_items_size", "total_size", "size"]
+        .into_iter()
         .filter_map(|key| data.get(key))
         .map(|value| number(value, -1))
         .find(|&value| value >= 0);
-    let items = number(
-        data.get("include_items")
-            .or_else(|| data.get("file_count"))
-            .unwrap_or(&Value::Null),
-        0,
-    )
-    .max(0);
+    let include_items = data
+        .get("include_items")
+        .or_else(|| data.get("file_count"))
+        .filter(|v| !v.is_null())
+        .map(|v| number(v, -1))
+        .filter(|&n| n >= 0);
+    let items = include_items.unwrap_or(0);
     let finished = if data["dir_scan_finish"].is_null() {
-        true
+        if size.is_none() {
+            if include_items == Some(0) {
+                size = Some(0);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
     } else {
-        truth(&data["dir_scan_finish"])
+        let fin = truth(&data["dir_scan_finish"]);
+        if fin && size.is_none() && include_items == Some(0) {
+            size = Some(0);
+        }
+        fin
     };
     json!({
         "fid": fid,
@@ -466,20 +646,20 @@ fn parse_archive_preview(env: &Value, page: i64, size: i64) -> Value {
     .map(|v| number(v, -1))
     .find(|n| *n >= 0)
     .unwrap_or(-1);
-    let has_more = if dir_total >= 0 {
-        page.saturating_mul(size) < dir_total
+    let (effective_size, has_more) = if dir_total >= 0 {
+        page_metrics(env, page, size, entries.len(), dir_total)
     } else if count_meta >= 0 {
-        count_meta >= size_meta
+        (size_meta, count_meta >= size_meta && !entries.is_empty())
     } else {
-        entries.len() as i64 >= size
+        (size_meta, entries.len() as i64 >= size_meta)
     };
     let count = if dir_total >= 0 {
         dir_total
     } else if has_more {
-        page.saturating_mul(size).saturating_add(1)
+        page.saturating_mul(effective_size).saturating_add(1)
     } else {
         page.saturating_sub(1)
-            .saturating_mul(size)
+            .saturating_mul(effective_size)
             .saturating_add(entries.len() as i64)
     };
     json!({
@@ -489,7 +669,7 @@ fn parse_archive_preview(env: &Value, page: i64, size: i64) -> Value {
         "count": count,
         "tqGap": tq_gap,
         "page": page,
-        "size": size,
+        "size": effective_size,
         "hasMore": has_more,
         "list": entries,
     })
@@ -569,16 +749,12 @@ fn parse_recycle_page(env: &Value, page: i64, size: i64) -> Value {
     .map(|v| number(v, -1))
     .find(|n| *n >= 0)
     .unwrap_or(-1);
-    let has_more = if total >= 0 {
-        page.saturating_mul(size) < total
-    } else {
-        entries.len() as i64 >= size
-    };
+    let (effective_size, has_more) = page_metrics(env, page, size, entries.len(), total);
     json!({
         "list": entries,
         "total": total,
         "page": page,
-        "size": size,
+        "size": effective_size,
         "hasMore": has_more,
     })
 }
@@ -605,6 +781,44 @@ fn parse_revisions(env: &Value) -> Value {
     json!({"list": entries})
 }
 
+pub(crate) fn page_metrics(
+    env: &Value,
+    page: i64,
+    requested_size: i64,
+    returned_len: usize,
+    total: i64,
+) -> (i64, bool) {
+    let returned = returned_len as i64;
+    let meta_size = [
+        &env["metadata"]["_size"],
+        &env["metadata"]["size"],
+        &env["data"]["_size"],
+    ]
+    .iter()
+    .filter(|v| !v.is_null())
+    .map(|v| number(v, -1))
+    .find(|&n| n > 0);
+    let effective_size = meta_size.unwrap_or(requested_size).max(1);
+    let count = [&env["metadata"]["_count"], &env["metadata"]["count"]]
+        .iter()
+        .filter(|v| !v.is_null())
+        .map(|v| number(v, -1))
+        .find(|&n| n >= 0)
+        .unwrap_or(returned);
+    let has_more = if returned == 0 {
+        false
+    } else if total >= 0 {
+        let progressed = page
+            .saturating_sub(1)
+            .saturating_mul(effective_size)
+            .saturating_add(returned.max(count));
+        progressed < total
+    } else {
+        returned >= effective_size
+    };
+    (effective_size, has_more)
+}
+
 pub(crate) fn page_result(env: &Value, page: i64, size: i64) -> Value {
     let entries = list(env)
         .into_iter()
@@ -622,14 +836,46 @@ pub(crate) fn page_result(env: &Value, page: i64, size: i64) -> Value {
     .map(|v| number(v, -1))
     .find(|n| *n >= 0)
     .unwrap_or(-1);
-    let has_more = if total >= 0 {
-        page.saturating_mul(size) < total
-    } else {
-        entries.len() == size as usize
-    };
-    json!({"list":entries,"total":total,"page":page,"size":size,"hasMore":has_more})
+    let (effective_size, has_more) = page_metrics(env, page, size, entries.len(), total);
+    json!({"list":entries,"total":total,"page":page,"size":effective_size,"hasMore":has_more})
 }
 impl Core {
+    async fn post_chunked_accepted(
+        &self,
+        generation: u64,
+        path: &str,
+        ids: &[String],
+        mut make_body: impl FnMut(&[String]) -> Value,
+    ) -> Result<Value> {
+        let mut succeeded: Vec<(Vec<String>, Value)> = Vec::new();
+        let chunks: Vec<&[String]> = ids.chunks(BATCH_CHUNK_SIZE).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            self.ensure_session(generation)?;
+            let body = make_body(chunk);
+            let res = match self.post_in_session(generation, path, body).await {
+                Ok(env) => accepted_checked(&env),
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(acc) => succeeded.push((chunk.to_vec(), acc)),
+                Err(e) => {
+                    if succeeded.is_empty() {
+                        return Err(e);
+                    }
+                    let unprocessed: Vec<String> = chunks[idx + 1..]
+                        .iter()
+                        .flat_map(|c| c.iter().cloned())
+                        .collect();
+                    return Ok(merge_accepted_batches(
+                        &succeeded,
+                        Some((chunk.to_vec(), unprocessed, &e)),
+                    ));
+                }
+            }
+        }
+        Ok(merge_accepted_batches(&succeeded, None))
+    }
+
     pub(crate) async fn file_page(&self, generation: u64, params: &Value, search: bool) -> Result<Value> {
         let page = number(&params["page"], 1).max(1);
         let size = number(&params["size"], 50).clamp(1, 1000);
@@ -757,25 +1003,23 @@ impl Core {
             return Ok(json!([task_entry(v)?]));
         }
         // 若批量接口返回空列表，再兜底逐个查询 GET /1/clouddrive/task
-        if task_ids.len() <= 5 {
-            let mut out = Vec::new();
-            for id in &task_ids {
-                match self.query_single_task(generation, id, retry_index).await {
-                    Ok(Some(entry)) => out.push(entry),
-                    Ok(None) => {}
-                    Err(e)
-                        if e.code == "NEED_LOGIN"
-                            || e.code == "ABORTED"
-                            || e.code == "TASK_FAILED" =>
-                    {
-                        return Err(e);
-                    }
-                    Err(_) => {}
+        let mut out = Vec::new();
+        for id in &task_ids {
+            match self.query_single_task(generation, id, retry_index).await {
+                Ok(Some(entry)) => out.push(entry),
+                Ok(None) => {}
+                Err(e)
+                    if e.code == "NEED_LOGIN"
+                        || e.code == "ABORTED"
+                        || e.code == "TASK_FAILED" =>
+                {
+                    return Err(e);
                 }
+                Err(_) => {}
             }
-            if !out.is_empty() {
-                return Ok(Value::Array(out));
-            }
+        }
+        if !out.is_empty() {
+            return Ok(Value::Array(out));
         }
         Ok(json!([]))
     }
@@ -827,9 +1071,29 @@ impl Core {
             }
             "fs.mkdir"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file",json!({"pdir_fid":params["pdirFid"].as_str().filter(|s|!s.is_empty()).unwrap_or("0"),"file_name":required(&params["name"],"文件夹名称")?,"dir_path":"","dir_init_lock":false})).await?),
             "fs.rename"=>{let name=required(&params["name"],"新名称")?;if name.contains('/')||name.contains('\\')||name.contains('\0'){return Err(Error::new("INVALID_ARG","名称不能包含路径分隔符或空字符"));}let mut out=accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/rename",json!({"fid":required(&params["fid"],"文件 fid")?,"file_name":name})).await?)?;out["name"]=json!(name);Ok(out)},
-            "fs.move"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/move",json!({"action_type":1,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":unique_ids(&params["fids"])? ,"exclude_fids":[]})).await?),
-            "fs.copy"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/copy",json!({"action_type":2,"to_pdir_fid":required(&params["toFid"],"目标目录 fid")?,"filelist":unique_ids(&params["fids"])? ,"copy_source":1})).await?),
-            "fs.remove"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file/delete",json!({"action_type":2,"filelist":unique_ids(&params["fids"])? ,"exclude_fids":[]})).await?),
+            "fs.move" => {
+                let to_fid = required(&params["toFid"], "目标目录 fid")?;
+                let fids = unique_ids(&params["fids"])?;
+                self.post_chunked_accepted(generation, "/1/clouddrive/file/move", &fids, |chunk| {
+                    json!({"action_type": 1, "to_pdir_fid": to_fid, "filelist": chunk, "exclude_fids": []})
+                })
+                .await
+            }
+            "fs.copy" => {
+                let to_fid = required(&params["toFid"], "目标目录 fid")?;
+                let fids = unique_ids(&params["fids"])?;
+                self.post_chunked_accepted(generation, "/1/clouddrive/file/copy", &fids, |chunk| {
+                    json!({"action_type": 2, "to_pdir_fid": to_fid, "filelist": chunk, "copy_source": 1})
+                })
+                .await
+            }
+            "fs.remove" => {
+                let fids = unique_ids(&params["fids"])?;
+                self.post_chunked_accepted(generation, "/1/clouddrive/file/delete", &fids, |chunk| {
+                    json!({"action_type": 2, "filelist": chunk, "exclude_fids": []})
+                })
+                .await
+            }
             "fs.taskStatus"=>self.task_status(generation,&params).await,
             "fs.queryTask"=>{
                 let id=required(if params.is_string(){&params}else{&params["taskId"]},"任务 id")?;
@@ -837,7 +1101,14 @@ impl Core {
                 task_entry(record(&env).ok_or_else(||Error::new("NOT_FOUND","未找到该任务，可能已结束或被清理"))?)
             }
             "fs.waitTask"=>{
-                let mut pending=unique_ids(&params["taskIds"])?;let start=std::time::Instant::now();
+                let mut pending = if params.get("taskIds").is_some_and(Value::is_array) {
+                    unique_ids(&params["taskIds"])?
+                } else if let Some(single) = params["taskId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    vec![single.to_owned()]
+                } else {
+                    unique_ids(&params["taskIds"])?
+                };
+                let start=std::time::Instant::now();
                 let timeout=number(&params["timeout"],180000).max(0) as u64;let interval=number(&params["interval"],1000).clamp(1,10000) as u64;
                 let explicit_op_type = !params["opType"].is_null();
                 let op_type = number(&params["opType"], 1);
@@ -909,8 +1180,10 @@ impl Core {
                 let rows = list(&env).ok_or_else(|| Error::new("SERVER", "云端未返回版本列表"))?;
                 let mut out = parse_revisions(&env);
                 let total = number(&env["metadata"]["_total"], -1);
+                let (effective_size, has_more) = page_metrics(&env, page, size, rows.len(), total);
                 out["page"] = json!(page);
-                out["hasMore"] = json!(if total >= 0 { page * size < total } else { rows.len() >= size as usize });
+                out["size"] = json!(effective_size);
+                out["hasMore"] = json!(has_more);
                 Ok(out)
             }
             "fs.revertRevision" => {
@@ -1082,42 +1355,93 @@ impl Core {
             }
             "recycle.recover" => {
                 let record_list = unique_ids(&params["recordIds"])?;
-                let env = self
-                    .post_in_session(
-                        generation,
-                        "/1/clouddrive/file/recycle/recover",
-                        json!({
-                            "select_mode": 2,
-                            "record_list": record_list,
-                        }),
-                    )
-                    .await?;
-                accepted_checked(&env)
+                self.post_chunked_accepted(
+                    generation,
+                    "/1/clouddrive/file/recycle/recover",
+                    &record_list,
+                    |chunk| json!({"select_mode": 2, "record_list": chunk}),
+                )
+                .await
             }
             "recycle.remove" => {
                 let clear_all = params["clearAll"] == true;
-                let body = if clear_all {
-                    json!({"select_mode": 1})
+                if clear_all {
+                    let env = self
+                        .post_in_session(
+                            generation,
+                            "/1/clouddrive/file/recycle/remove",
+                            json!({"select_mode": 1}),
+                        )
+                        .await?;
+                    accepted_checked(&env)
                 } else {
-                    json!({
-                        "select_mode": 2,
-                        "record_list": unique_ids(&params["recordIds"])?,
-                    })
-                };
-                let env = self
-                    .post_in_session(generation, "/1/clouddrive/file/recycle/remove", body)
-                    .await?;
-                accepted_checked(&env)
+                    let record_list = unique_ids(&params["recordIds"])?;
+                    self.post_chunked_accepted(
+                        generation,
+                        "/1/clouddrive/file/recycle/remove",
+                        &record_list,
+                        |chunk| json!({"select_mode": 2, "record_list": chunk}),
+                    )
+                    .await
+                }
             }
-            "fs.listAll"=>{
-                let size=number(&params["pageSize"],100).clamp(1,1000);let max_pages=number(&params["maxPages"],500).clamp(1,10000);
-                let mut out=Vec::new();let mut page_params=if params.is_object(){params.clone()}else{json!({})};let mut total=-1;let mut truncated=false;
-                for page in 1..=max_pages {page_params["page"]=json!(page);page_params["size"]=json!(size);let p=self.file_page(generation,&page_params,false).await?;let list=match p["list"].as_array(){
-                    Some(v)=>v,
-                    // 服务端返回非数组（限流页、错误页）时按空页处理，避免 panic
-                    None=>{break;}
-                };total=number(&p["total"],-1);out.extend(list.iter().cloned());if list.is_empty()||p["hasMore"]!=true{break;}else if page==max_pages{truncated=true;}}
-                Ok(json!({"list":out,"total":if total>=0{total}else{out.len() as i64},"page":1,"size":size,"hasMore":truncated,"truncated":truncated}))
+            "fs.listAll" => {
+                let size = number(&params["pageSize"], 100).clamp(1, 1000);
+                let max_pages = number(&params["maxPages"], 500).clamp(1, 10000);
+                let mut out = Vec::new();
+                let mut seen_fids = std::collections::HashSet::new();
+                let mut page_params = if params.is_object() {
+                    params.clone()
+                } else {
+                    json!({})
+                };
+                let mut total = -1;
+                let mut truncated = false;
+                let mut effective_size = size;
+                for page in 1..=max_pages {
+                    page_params["page"] = json!(page);
+                    page_params["size"] = json!(size);
+                    let p = self.file_page(generation, &page_params, false).await?;
+                    let Some(list) = p["list"].as_array() else {
+                        truncated = true;
+                        break;
+                    };
+                    effective_size = number(&p["size"], effective_size).max(1);
+                    total = number(&p["total"], -1);
+                    if list.is_empty() {
+                        if total > out.len() as i64 {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                    let before_len = out.len();
+                    for item in list {
+                        let fid = text(&item["fid"]);
+                        if fid.is_empty() || seen_fids.insert(fid) {
+                            out.push(item.clone());
+                        }
+                    }
+                    if out.len() == before_len {
+                        // Repeated page made zero progress; stop without duplicating entries.
+                        if p["hasMore"] == true || (total >= 0 && (out.len() as i64) < total) {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                    if p["hasMore"] != true {
+                        break;
+                    } else if page == max_pages {
+                        truncated = true;
+                    }
+                }
+                Ok(json!({
+                    "list": out,
+                    "total": if total >= 0 { total } else { out.len() as i64 },
+                    "page": 1,
+                    "size": effective_size,
+                    "hasMore": truncated,
+                    "truncated": truncated
+                }))
             }
             _=>Err(Error::new("INVALID_ARG","未知文件操作"))
         }
@@ -1180,11 +1504,11 @@ mod tests {
         );
         assert_eq!(
             accepted(&json!({"data":{"task_id":"t"}})),
-            json!({"taskId":"t","done":false})
+            json!({"taskId":"t","taskIds":["t"],"done":false})
         );
         assert_eq!(
             accepted(&json!({"data":{"task_id":"t","finish":true}})),
-            json!({"taskId":"t","done":true})
+            json!({"taskId":"t","taskIds":["t"],"done":true})
         );
     }
     #[test]
@@ -1418,5 +1742,37 @@ mod tests {
             unique_ids(&json!(["a", "b", "a", " ", "c"])).unwrap(),
             vec!["a", "b", "c"]
         );
+    }
+
+    #[test]
+    fn d10_d11_d13_g17_files_edge_cases() {
+        // D10: unfinished/unsuccessful without task_id must never become done:true
+        let pending_no_id = accepted_checked(&json!({"code": 0, "data": {"status": 1, "finish": false}})).unwrap();
+        assert_eq!(pending_no_id["done"], false);
+        assert_eq!(pending_no_id["unconfirmed"], true);
+        let unsucc_no_id = accepted_checked(&json!({"code": 0, "data": {"success": false, "done": false}})).unwrap();
+        assert_eq!(unsucc_no_id["done"], false);
+        assert_eq!(unsucc_no_id["unconfirmed"], true);
+
+        // D11: multiple task_ids preserved and deduped
+        let multi = accepted_checked(&json!({"code": 0, "data": {"task_ids": ["t1", "t2", "t1"]}})).unwrap();
+        assert_eq!(multi["done"], false);
+        assert_eq!(multi["taskId"], "t1");
+        assert_eq!(multi["taskIds"], json!(["t1", "t2"]));
+
+        // D13: explicit sizeKnown:false is never upgraded to true; file_size:0 is preserved as sizeKnown:true
+        let explicit_unknown = file_item(&json!({"fid": "f2", "file_name": "u.bin", "dir": false, "size": 0, "sizeKnown": false}));
+        assert_eq!(explicit_unknown["sizeKnown"], false);
+        let alt_zero = file_item(&json!({"fid": "f3", "file_name": "z.txt", "dir": false, "file_size": 0}));
+        assert_eq!(alt_zero["size"], 0);
+        assert_eq!(alt_zero["sizeKnown"], true);
+
+        // G17: parse_dir_detail handles null dir_scan_finish + missing size cleanly
+        let empty_dir = parse_dir_detail("d0", &json!({"data": {"include_items": 0}}));
+        assert_eq!(empty_dir["size"], 0);
+        assert_eq!(empty_dir["finished"], true);
+        let scanning_dir = parse_dir_detail("d1", &json!({"data": {"include_items": 5}}));
+        assert!(scanning_dir["size"].is_null());
+        assert_eq!(scanning_dir["finished"], false);
     }
 }

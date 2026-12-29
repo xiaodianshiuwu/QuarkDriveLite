@@ -27,8 +27,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import cn.quarkdrive.lite.data.QrSession
+import cn.quarkdrive.lite.data.QrLoginUiState
 import cn.quarkdrive.lite.ui.MainViewModel
+import cn.quarkdrive.lite.ui.theme.QuarkRed
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,13 +41,13 @@ private const val DESKTOP_CHROME_UA =
 @Composable
 fun LoginScreen(vm: MainViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val qrSession by vm.qrSession.collectAsState()
+    val qrState by vm.qrState.collectAsState()
     val appInfo by vm.appInfo.collectAsState()
 
     LaunchedEffect(selectedTab) {
-        if (selectedTab == 1 && qrSession == null) {
+        if (selectedTab == 1 && qrState.session == null && !qrState.loading && qrState.error == null) {
             vm.startQrLogin()
-        } else if (selectedTab != 1 && qrSession != null) {
+        } else if (selectedTab != 1 && (qrState.session != null || qrState.loading)) {
             vm.cancelQrLogin()
         }
     }
@@ -99,7 +100,7 @@ fun LoginScreen(vm: MainViewModel) {
 
             when (selectedTab) {
                 0 -> DesktopUaWebLoginTab(vm)
-                1 -> QrLoginTab(qrSession = qrSession, onRefresh = { vm.startQrLogin() })
+                1 -> QrLoginTab(qrState = qrState, onRefresh = { vm.startQrLogin() })
                 2 -> ManualCookieTab(vm)
             }
         }
@@ -112,9 +113,17 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(true) }
     var syncing by remember { mutableStateOf(false) }
+    var lastFailedFingerprint by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf("已启用桌面站点模式：支持手机号短信验证码、微信或扫码直接在本机完成登录") }
 
-    fun extractQuarkCookies(): JSONArray? {
+    fun clearAllWebViewCookies() {
+        runCatching {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+        }
+    }
+
+    fun extractQuarkCookies(): Pair<JSONArray, String>? {
         val cm = CookieManager.getInstance()
         cm.flush()
         val urls = listOf(
@@ -142,26 +151,29 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
             }
         }
         if (!hasCritical) return null
-        return JSONArray(seen.values.toList())
+        val fp = seen.entries.sortedBy { it.key }
+            .joinToString(";") { "${it.key}=${it.value.optString("value")}" }
+        return JSONArray(seen.values.toList()) to fp
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             delay(1500L)
             if (syncing) continue
-            val cookies = extractQuarkCookies()
-            if (cookies != null && cookies.length() >= 2) {
+            val extracted = extractQuarkCookies() ?: continue
+            val (cookies, fingerprint) = extracted
+            if (fingerprint == lastFailedFingerprint) continue
+            if (cookies.length() >= 2) {
                 syncing = true
                 statusBanner = "检测到有效登录 Cookie，正在校验并加密保存…"
                 vm.loginWithWebViewCookies(cookies) { ok ->
                     if (!ok) {
+                        lastFailedFingerprint = fingerprint
                         syncing = false
-                        statusBanner = "Cookie 校验未通过，请完成页面登录验证后点击右上角「同步登录态」"
+                        statusBanner = "Cookie 校验未通过，请完成页面登录验证后点击右上角「同步」"
                     } else {
-                        runCatching {
-                            CookieManager.getInstance().removeAllCookies(null)
-                            CookieManager.getInstance().flush()
-                        }
+                        lastFailedFingerprint = null
+                        clearAllWebViewCookies()
                     }
                 }
             }
@@ -191,13 +203,20 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
                 )
                 FilledTonalButton(
                     onClick = {
-                        val cookies = extractQuarkCookies()
-                        if (cookies == null) {
+                        val extracted = extractQuarkCookies()
+                        if (extracted == null) {
                             vm.toast("尚未检测到登录态，请先在下方网页完成登录")
                         } else {
+                            val (cookies, fingerprint) = extracted
+                            lastFailedFingerprint = null
                             syncing = true
                             vm.loginWithWebViewCookies(cookies) { ok ->
-                                if (!ok) syncing = false
+                                if (!ok) {
+                                    lastFailedFingerprint = fingerprint
+                                    syncing = false
+                                } else {
+                                    clearAllWebViewCookies()
+                                }
                             }
                         }
                     },
@@ -260,7 +279,8 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
 }
 
 @Composable
-private fun QrLoginTab(qrSession: QrSession?, onRefresh: () -> Unit) {
+private fun QrLoginTab(qrState: QrLoginUiState, onRefresh: () -> Unit) {
+    val qrSession = qrState.session
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -286,26 +306,49 @@ private fun QrLoginTab(qrSession: QrSession?, onRefresh: () -> Unit) {
                     .padding(16.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (qrSession == null) {
-                    CircularProgressIndicator()
-                } else {
-                    SvgQrCanvas(
+                when {
+                    qrState.loading -> CircularProgressIndicator()
+                    qrSession != null -> SvgQrCanvas(
                         svg = qrSession.qrSvg,
                         modifier = Modifier.fillMaxSize(),
                     )
+                    qrState.error != null -> Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = QuarkRed,
+                            modifier = Modifier.size(44.dp),
+                        )
+                        Text(
+                            "二维码生成失败",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = QuarkRed,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    else -> CircularProgressIndicator()
                 }
             }
         }
+        val statusMessage = when {
+            qrState.loading -> "正在生成安全登录二维码…"
+            qrState.error != null && qrSession == null -> qrState.error
+            qrSession != null -> qrSession.statusText
+            else -> "点击下方按钮生成安全登录二维码"
+        }
         Text(
-            qrSession?.statusText ?: "正在生成安全登录二维码…",
+            statusMessage,
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (qrState.error != null && qrSession == null) QuarkRed else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        FilledTonalButton(onClick = onRefresh) {
+        FilledTonalButton(onClick = onRefresh, enabled = !qrState.loading) {
             Icon(Icons.Rounded.Refresh, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("刷新二维码")
+            Text(if (qrState.error != null) "重试生成二维码" else "刷新二维码")
         }
         Text(
             "提示：如果正在单台手机上直接登录，切换到左侧「网页/手机登录」即可使用手机号验证码一键登录，无需另一台设备扫码。",

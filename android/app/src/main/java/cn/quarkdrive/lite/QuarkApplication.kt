@@ -5,14 +5,23 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Environment
+import cn.quarkdrive.lite.data.AppInfo
 import cn.quarkdrive.lite.data.QuarkRepository
 import cn.quarkdrive.lite.storage.AndroidStorageHelper
 import cn.quarkdrive.lite.storage.ApkUpdater
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 class QuarkApplication : Application() {
     val repository: QuarkRepository by lazy { QuarkRepository() }
     val storageHelper: AndroidStorageHelper by lazy { AndroidStorageHelper(this) }
+
+    private val coreInitMutex = Mutex()
+
+    @Volatile
+    var isCoreInitialized: Boolean = false
+        private set
 
     val profileDir: File
         get() = File(filesDir, "profile")
@@ -22,6 +31,24 @@ class QuarkApplication : Application() {
 
     val cacheRootDir: File
         get() = cacheDir
+
+    /**
+     * Idempotent, mutex-guarded Rust core bootstrap safe to call from both UI (`MainViewModel`)
+     * and background entrypoints (`TransferForegroundService`) after process death.
+     */
+    suspend fun ensureCoreInitialized(): AppInfo {
+        if (isCoreInitialized) return repository.appInfo.value
+        return coreInitMutex.withLock {
+            if (isCoreInitialized) return@withLock repository.appInfo.value
+            val info = repository.initialize(
+                profileDir = profileDir.absolutePath,
+                downloadDir = downloadDir.absolutePath,
+                cacheDir = cacheRootDir.absolutePath,
+            )
+            isCoreInitialized = true
+            info
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()

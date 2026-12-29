@@ -4,6 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
+fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
+
 data class AppInfo(
     val version: String = "1.5.1",
     val runtime: String = "Android + Kotlin Compose + Rust",
@@ -20,16 +23,16 @@ data class AppInfo(
 
     companion object {
         fun fromJson(o: JSONObject) = AppInfo(
-            version = o.optString("version", "1.5.1"),
-            runtime = o.optString("runtime", "Android + Kotlin Compose + Rust"),
-            platform = o.optString("platform", "android"),
-            arch = o.optString("arch", "aarch64"),
-            engineKind = o.optString("engineKind", "public-stub"),
+            version = o.optNonNullString("version", "1.5.1"),
+            runtime = o.optNonNullString("runtime", "Android + Kotlin Compose + Rust"),
+            platform = o.optNonNullString("platform", "android"),
+            arch = o.optNonNullString("arch", "aarch64"),
+            engineKind = o.optNonNullString("engineKind", "public-stub"),
             mediaProxyPort = o.optInt("mediaProxyPort", 0),
-            mediaProxyBaseUrl = o.optString("mediaProxyBaseUrl", ""),
-            profileDir = o.optString("profileDir", ""),
-            downloadDir = o.optString("downloadDir", ""),
-            stagingDir = o.optString("stagingDir", ""),
+            mediaProxyBaseUrl = o.optNonNullString("mediaProxyBaseUrl", ""),
+            profileDir = o.optNonNullString("profileDir", ""),
+            downloadDir = o.optNonNullString("downloadDir", ""),
+            stagingDir = o.optNonNullString("stagingDir", ""),
         )
     }
 }
@@ -51,8 +54,8 @@ data class AuthStatus(
         fun fromJson(o: JSONObject): AuthStatus {
             val user = o.optJSONObject("user") ?: o.optJSONObject("profile") ?: JSONObject()
             val quota = o.optJSONObject("quota") ?: JSONObject()
-            val tier = o.optString("memberTier").ifBlank { user.optString("memberTier", "NORMAL") }
-            val label = o.optString("memberLabel").ifBlank {
+            val tier = o.optNonNullString("memberTier").ifBlank { user.optNonNullString("memberTier", "NORMAL") }
+            val label = o.optNonNullString("memberLabel").ifBlank {
                 when (tier.uppercase(Locale.ROOT)) {
                     "88VIP" -> "88VIP"
                     "EXP_SVIP" -> "体验 SVIP"
@@ -63,8 +66,8 @@ data class AuthStatus(
             }
             return AuthStatus(
                 loggedIn = o.optBoolean("loggedIn", false),
-                nickname = o.optString("nickname").ifBlank { user.optString("nickname", "") },
-                avatar = o.optString("avatar").ifBlank { user.optString("avatarUri", "") },
+                nickname = o.optNonNullString("nickname").ifBlank { user.optNonNullString("nickname", "") },
+                avatar = o.optNonNullString("avatar").ifBlank { user.optNonNullString("avatarUri", "") },
                 memberTier = tier,
                 memberLabel = label,
                 totalCapacity = quota.optLong("total", o.optLong("totalCapacity", 0L)),
@@ -87,6 +90,7 @@ data class DriveFile(
     val mimeType: String,
     val thumbnail: String,
     val shareFidToken: String = "",
+    val sizeKnown: Boolean = true,
 ) {
     val ext: String
         get() = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -100,26 +104,36 @@ data class DriveFile(
     val isPreviewable: Boolean get() = isVideo || isAudio || isImage || isDocument || isText
 
     companion object {
-        val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "ts", "flv")
+        // Aligned with crates/quark-core/src/preview.rs:52-71
+        val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "webm", "mkv")
         val AUDIO_EXTS = setOf("mp3", "m4a", "wav", "flac", "aac", "ogg", "oga")
-        val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "avif", "bmp")
+        val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "avif")
         val DOC_EXTS = setOf("pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx")
-        val TEXT_EXTS = setOf("txt", "log", "md", "json", "csv", "srt", "vtt", "lrc", "xml", "yaml", "yml")
+        val TEXT_EXTS = setOf("txt", "log", "md", "json", "csv", "srt", "vtt", "lrc")
         val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "tgz")
 
-        fun fromJson(o: JSONObject): DriveFile = DriveFile(
-            fid = o.optString("fid"),
-            pdirFid = o.optString("pdirFid").ifBlank { o.optString("pdir_fid", "0") },
-            name = o.optString("name").ifBlank { o.optString("file_name", "(未命名)") },
-            isDir = o.optBoolean("dir", o.optBoolean("isDir", o.optInt("file_type", 1) == 0)),
-            size = o.optLong("size", 0L),
-            updatedAt = o.optLong("updatedAt", o.optLong("updated_at", o.optLong("l_updated_at", 0L))),
-            createdAt = o.optLong("createdAt", o.optLong("created_at", 0L)),
-            category = o.optInt("category", 0),
-            mimeType = o.optString("mime", o.optString("format_type", "")),
-            thumbnail = o.optString("thumbnail", o.optString("preview_url", "")),
-            shareFidToken = o.optString("shareFidToken", o.optString("share_fid_token", "")),
-        )
+        fun fromJson(o: JSONObject): DriveFile {
+            val sizeVal = o.optLong("size", 0L)
+            val known = if (o.has("sizeKnown") && !o.isNull("sizeKnown")) {
+                o.optBoolean("sizeKnown", false)
+            } else {
+                sizeVal > 0L
+            }
+            return DriveFile(
+                fid = o.optNonNullString("fid"),
+                pdirFid = o.optNonNullString("pdirFid").ifBlank { o.optNonNullString("pdir_fid", "0") },
+                name = o.optNonNullString("name").ifBlank { o.optNonNullString("file_name", "(未命名)") },
+                isDir = o.optBoolean("dir", o.optBoolean("isDir", o.optInt("file_type", 1) == 0)),
+                size = sizeVal,
+                updatedAt = o.optLong("updatedAt", o.optLong("updated_at", o.optLong("l_updated_at", 0L))),
+                createdAt = o.optLong("createdAt", o.optLong("created_at", 0L)),
+                category = o.optInt("category", 0),
+                mimeType = o.optNonNullString("mime").ifBlank { o.optNonNullString("format_type") },
+                thumbnail = o.optNonNullString("thumbnail").ifBlank { o.optNonNullString("preview_url") },
+                shareFidToken = o.optNonNullString("shareFidToken").ifBlank { o.optNonNullString("share_fid_token") },
+                sizeKnown = known,
+            )
+        }
 
         fun listFromJson(arr: JSONArray?): List<DriveFile> {
             if (arr == null) return emptyList()
@@ -166,11 +180,16 @@ data class TransferTask(
     val fid: String,
     val error: String,
     val errorCode: String,
-    val channel: String, // "fast" | "normal" | "fallback" | ""
+    val channel: String, // "fast" | "standard" | "normal" | "fallback" | ""
     val pauseReason: String,
     val sharePwdId: String,
     val shareStoken: String,
     val updatedAt: Long,
+    val fallbackReason: String = "",
+    val bizCode: Long? = null,
+    val isShare: Boolean = false,
+    val canSaveShare: Boolean = false,
+    val sizeKnown: Boolean = size > 0L,
 ) {
     val progress: Float
         get() = when {
@@ -181,28 +200,100 @@ data class TransferTask(
 
     val isActive: Boolean get() = status == "running" || status == "pending"
     val isUpload: Boolean get() = kind == "upload"
+
     val isShareRestricted41020: Boolean
-        get() = status == "error" && (errorCode.contains("41020") || errorCode.contains("41060") || error.contains("41020") || error.contains("41060")) && sharePwdId.isNotBlank()
+        get() {
+            if (status != "error" && status != "paused") return false
+            if (sharePwdId.isBlank()) return false
+            if (bizCode == 41020L || bizCode == 41060L) return true
+            if (errorCode.equals("SHARE_DIRECT_FORBIDDEN", ignoreCase = true)) return true
+            if (errorCode.contains("41020") || errorCode.contains("41060") ||
+                error.contains("41020") || error.contains("41060")
+            ) {
+                return true
+            }
+            if (errorCode.equals("SHARE_FORBIDDEN", ignoreCase = true) &&
+                (canSaveShare || error.contains("转存") || error.contains("直接下载") || pauseReason.contains("转存"))
+            ) {
+                return true
+            }
+            return false
+        }
+
+    val shareSaveGuidanceLabel: String
+        get() = if (canSaveShare) "转存到网盘" else "打开分享转存"
+
+    val isFastFallback: Boolean
+        get() = channel.equals("fallback", ignoreCase = true) ||
+            (!channel.equals("fast", ignoreCase = true) &&
+                fallbackReason.isNotBlank() &&
+                fallbackReason !in NON_FALLBACK_REASONS)
+
+    val channelBadgeLabel: String
+        get() = when {
+            channel.equals("fast", ignoreCase = true) -> "快传"
+            isFastFallback -> "已回退普通"
+            channel.equals("standard", ignoreCase = true) || channel.equals("normal", ignoreCase = true) -> "普通"
+            channel.isNotBlank() -> channel
+            else -> ""
+        }
+
+    val fallbackReasonLabel: String
+        get() = when (fallbackReason.lowercase(Locale.ROOT)) {
+            "" -> ""
+            "user_standard" -> "普通通道下载"
+            "share_direct" -> "分享直下（普通通道）"
+            "small_file_direct" -> "≤2 MiB 小文件直连（普通通道）"
+            "ft_disabled" -> "快传服务暂未开启（普通通道）"
+            "fast_delivery_other" -> "快传调度未命中，已回退普通通道"
+            "fast_link_failed", "get_link_failed" -> "快传取链失败，已回退普通通道"
+            "fast_probe_failed", "probe_failed" -> "快传探测失败，已回退普通通道"
+            "fast_timeout", "timeout" -> "快传连接超时，已回退普通通道"
+            "fast_rate_limit", "rate_limit" -> "快传触发限流，已回退普通通道"
+            "fast_midstream_error", "midstream_error" -> "快传传输中断，已回退普通通道"
+            else -> "快传回退普通通道（$fallbackReason）"
+        }
 
     companion object {
-        fun fromJson(o: JSONObject): TransferTask = TransferTask(
-            id = o.optString("id"),
-            kind = o.optString("kind", "download"),
-            name = o.optString("name", ""),
-            status = o.optString("status", "pending"),
-            size = o.optLong("size", 0L),
-            transferred = o.optLong("transferred", 0L),
-            speed = o.optLong("speed", 0L),
-            localPath = o.optString("localPath", ""),
-            fid = o.optString("fid", ""),
-            error = o.optString("error", ""),
-            errorCode = o.optString("errorCode", ""),
-            channel = o.optString("channel", o.optString("downloadChannel", "")),
-            pauseReason = o.optString("pauseReason", ""),
-            sharePwdId = o.optString("sharePwdId", ""),
-            shareStoken = o.optString("shareStoken", ""),
-            updatedAt = o.optLong("updatedAt", 0L),
+        private val NON_FALLBACK_REASONS = setOf(
+            "user_standard",
+            "share_direct",
+            "small_file_direct",
+            "ft_disabled",
         )
+
+        fun fromJson(o: JSONObject): TransferTask {
+            val sizeVal = o.optLong("size", 0L)
+            val known = if (o.has("sizeKnown") && !o.isNull("sizeKnown")) {
+                o.optBoolean("sizeKnown", false)
+            } else {
+                sizeVal > 0L || (o.optNonNullString("status") == "done" && o.has("size") && !o.isNull("size"))
+            }
+            val biz = if (o.has("bizCode") && !o.isNull("bizCode")) o.optLong("bizCode") else null
+            return TransferTask(
+                id = o.optNonNullString("id"),
+                kind = o.optNonNullString("kind", "download"),
+                name = o.optNonNullString("name"),
+                status = o.optNonNullString("status", "pending"),
+                size = sizeVal,
+                transferred = o.optLong("transferred", 0L),
+                speed = o.optLong("speed", 0L),
+                localPath = o.optNonNullString("localPath"),
+                fid = o.optNonNullString("fid"),
+                error = o.optNonNullString("error"),
+                errorCode = o.optNonNullString("errorCode"),
+                channel = o.optNonNullString("channel").ifBlank { o.optNonNullString("downloadChannel") },
+                pauseReason = o.optNonNullString("pauseReason"),
+                sharePwdId = o.optNonNullString("sharePwdId"),
+                shareStoken = o.optNonNullString("shareStoken"),
+                updatedAt = o.optLong("updatedAt", 0L),
+                fallbackReason = o.optNonNullString("fallbackReason"),
+                bizCode = biz,
+                isShare = o.optBoolean("isShare", false),
+                canSaveShare = o.optBoolean("canSaveShare", false),
+                sizeKnown = known,
+            )
+        }
 
         fun listFromJson(arr: JSONArray?): List<TransferTask> {
             if (arr == null) return emptyList()
@@ -251,6 +342,22 @@ data class ShareInspectResult(
     val pdirFid: String,
     val files: List<DriveFile>,
     val total: Int,
+    val page: Int = 1,
+    val hasMore: Boolean = false,
+)
+
+data class MySharesPage(
+    val items: List<MyShareRecord>,
+    val page: Int,
+    val total: Int,
+    val hasMore: Boolean,
+)
+
+data class RecyclePage(
+    val items: List<RecycleItem>,
+    val page: Int,
+    val total: Int,
+    val hasMore: Boolean,
 )
 
 data class MyShareRecord(
@@ -295,6 +402,12 @@ data class QrSession(
     val qrSvg: String,
     val qrUrl: String,
     val statusText: String = "请使用夸克 App / 夸克网盘 App 扫码",
+)
+
+data class QrLoginUiState(
+    val loading: Boolean = false,
+    val session: QrSession? = null,
+    val error: String? = null,
 )
 
 data class DiagLogEntry(
@@ -352,6 +465,7 @@ object FeatureCatalog {
         FeatureSwitchDef("fileHistoryEnabled", "文件历史版本", "查看和恢复云端文件的历史修改版本", "云端工具"),
         FeatureSwitchDef("globalCategories", "分类媒体库视图", "按视频、图片、音频、文档和压缩包浏览网盘", "云端工具"),
         FeatureSwitchDef("recycleBinEnabled", "回收站管理", "查看、批量还原或清空已删除的网盘文件", "云端工具"),
+        FeatureSwitchDef("aiBetaEnabled", "AI 网盘助手", "配置自定义 OpenAI 兼容模型，对话检索、统计与整理网盘文件", "云端工具"),
         FeatureSwitchDef("sessionKeepalive", "后台会话保活", "自动在关键 Cookie 临近过期前温和续期", "系统与网络"),
     )
 }
@@ -408,13 +522,23 @@ data class HubConfigInfo(
     val hubUrl: String = "",
 ) {
     companion object {
-        fun fromJson(obj: JSONObject): HubConfigInfo = HubConfigInfo(
-            configured = obj.optBoolean("configured", false),
+        fun fromJson(obj: JSONObject, fallbackChannel: String = "beta"): HubConfigInfo = HubConfigInfo(
+            configured = if (obj.has("configured") && !obj.isNull("configured")) {
+                obj.optBoolean("configured", false)
+            } else {
+                obj.optBoolean("available", false)
+            },
             optIn = obj.optBoolean("optIn", false),
-            includeTelemetry = obj.optBoolean("includeTelemetry", false),
+            includeTelemetry = if (obj.has("includeTelemetry") && !obj.isNull("includeTelemetry")) {
+                obj.optBoolean("includeTelemetry", false)
+            } else {
+                obj.optBoolean("telemetryOptIn", false)
+            },
             telemetryRequired = obj.optBoolean("telemetryRequired", false),
-            channel = obj.optString("channel", "beta"),
-            hubUrl = obj.optString("hubUrl", ""),
+            channel = obj.optNonNullString("channel").ifBlank {
+                obj.optNonNullString("updateChannel").ifBlank { fallbackChannel }
+            },
+            hubUrl = obj.optNonNullString("hubUrl").ifBlank { obj.optNonNullString("baseUrl") },
         )
     }
 }
@@ -432,20 +556,20 @@ data class HubLiveBanner(
         fun fromUpdateJson(obj: JSONObject): HubLiveBanner? {
             val lb = obj.optJSONObject("liveBanner")
             if (lb != null && lb.optBoolean("enabled", false)) {
-                val txt = lb.optString("text", "").trim()
+                val txt = lb.optNonNullString("text").trim()
                 if (txt.isNotEmpty()) {
                     return HubLiveBanner(
-                        id = lb.optString("id", txt).take(80),
-                        level = lb.optString("level", "info"),
+                        id = lb.optNonNullString("id", txt).ifBlank { txt }.take(80),
+                        level = lb.optNonNullString("level", "info"),
                         text = txt,
                         dismissible = lb.optBoolean("dismissible", true),
-                        ctaLabel = lb.optString("ctaLabel", "").take(24),
-                        ctaUrl = lb.optString("ctaUrl", ""),
-                        ctaAction = lb.optString("ctaAction", ""),
+                        ctaLabel = lb.optNonNullString("ctaLabel").take(24),
+                        ctaUrl = lb.optNonNullString("ctaUrl"),
+                        ctaAction = lb.optNonNullString("ctaAction"),
                     )
                 }
             }
-            val notice = obj.optString("notice", "").trim()
+            val notice = obj.optNonNullString("notice").trim()
             if (notice.isNotEmpty()) {
                 return HubLiveBanner(
                     id = "notice:${notice.take(64)}",
@@ -473,18 +597,18 @@ data class HubPopup(
         fun fromUpdateJson(obj: JSONObject): HubPopup? {
             val p = obj.optJSONObject("popup") ?: return null
             if (!p.optBoolean("enabled", false)) return null
-            val title = p.optString("title", "").trim()
-            val body = p.optString("body", "").trim()
+            val title = p.optNonNullString("title").trim()
+            val body = p.optNonNullString("body").trim()
             if (title.isEmpty() && body.isEmpty()) return null
             return HubPopup(
-                id = p.optString("id", "$title:$body").take(80),
-                level = p.optString("level", "info"),
+                id = p.optNonNullString("id", "$title:$body").ifBlank { "$title:$body" }.take(80),
+                level = p.optNonNullString("level", "info"),
                 title = title.ifEmpty { "系统通知" },
                 body = body,
                 dismissible = p.optBoolean("dismissible", true),
-                ctaLabel = p.optString("ctaLabel", "").take(24),
-                ctaUrl = p.optString("ctaUrl", ""),
-                ctaAction = p.optString("ctaAction", ""),
+                ctaLabel = p.optNonNullString("ctaLabel").take(24),
+                ctaUrl = p.optNonNullString("ctaUrl"),
+                ctaAction = p.optNonNullString("ctaAction"),
             )
         }
     }
@@ -514,27 +638,29 @@ data class HubUpdateCheck(
     companion object {
         fun fromHubJson(obj: JSONObject, currentVer: String): HubUpdateCheck {
             val recObj = obj.optJSONObject("recommendedAsset")
-            val recKey = obj.optString("recommendedAssetKey", "android-arm64-apk")
-            val asset = if (recObj != null && recObj.optString("filename", "").isNotBlank()) {
+            val recKey = obj.optNonNullString("recommendedAssetKey", "android-arm64-apk")
+            val asset = if (recObj != null && recObj.optNonNullString("filename").isNotBlank()) {
                 HubUpdateAsset(
                     assetKey = recKey,
-                    filename = recObj.optString("filename", ""),
-                    url = recObj.optString("url", ""),
-                    sha256 = recObj.optString("sha256", ""),
+                    filename = recObj.optNonNullString("filename"),
+                    url = recObj.optNonNullString("url"),
+                    sha256 = recObj.optNonNullString("sha256"),
                     size = recObj.optLong("size", 0L),
                     fromHub = true,
                 )
             } else {
                 null
             }
+            val releaseUrl = obj.optNonNullString("releaseUrl")
+                .ifBlank { obj.optNonNullString("releasePageUrl") }
+                .ifBlank { "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases" }
             return HubUpdateCheck(
-                currentVersion = obj.optString("currentVersion", currentVer),
-                latestVersion = obj.optString("latestVersion", ""),
+                currentVersion = obj.optNonNullString("currentVersion", currentVer).ifBlank { currentVer },
+                latestVersion = obj.optNonNullString("latestVersion"),
                 hasUpdate = obj.optBoolean("hasUpdate", false),
                 forceUpgrade = obj.optBoolean("forceUpgrade", false),
-                changelog = obj.optString("changelog", ""),
-                releaseUrl = obj.optString("releaseUrl", "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases")
-                    .ifBlank { "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases" },
+                changelog = obj.optNonNullString("changelog"),
+                releaseUrl = releaseUrl,
                 recommendedAsset = asset,
                 liveBanner = HubLiveBanner.fromUpdateJson(obj),
                 popup = HubPopup.fromUpdateJson(obj),
@@ -544,12 +670,46 @@ data class HubUpdateCheck(
     }
 }
 
+object FeedbackCategoryMapper {
+    val supportedHubCategories = setOf("bug", "feature", "performance", "ui", "other")
+
+    fun toHubSubmission(uiCategory: String, rawMessage: String): Pair<String, String> {
+        val clean = uiCategory.trim().lowercase(Locale.ROOT)
+        if (clean in supportedHubCategories) return clean to rawMessage
+        val (hubCat, prefix) = when (clean) {
+            "download" -> "bug" to "[下载问题] "
+            "upload" -> "bug" to "[上传问题] "
+            "preview" -> "bug" to "[在线预览] "
+            "login" -> "bug" to "[登录异常] "
+            else -> "other" to ""
+        }
+        val msg = if (prefix.isNotEmpty() && !rawMessage.startsWith(prefix)) "$prefix$rawMessage" else rawMessage
+        return hubCat to msg
+    }
+
+    fun displayLabel(category: String): String = when (category.trim().lowercase(Locale.ROOT)) {
+        "bug" -> "问题反馈"
+        "feature" -> "功能建议"
+        "performance" -> "速度与性能"
+        "ui" -> "界面与交互"
+        "download" -> "下载问题"
+        "upload" -> "上传问题"
+        "preview" -> "在线预览"
+        "login" -> "登录异常"
+        "other" -> "其他"
+        else -> category.ifBlank { "其他" }
+    }
+}
+
 data class FeedbackReply(
     val id: String,
     val role: String,
     val message: String,
     val createdAt: String,
-)
+) {
+    val isAdmin: Boolean
+        get() = role.lowercase(Locale.ROOT) in setOf("admin", "author", "staff", "developer", "official")
+}
 
 data class FeedbackItem(
     val id: String,
@@ -562,32 +722,57 @@ data class FeedbackItem(
     val replies: List<FeedbackReply>,
 ) {
     companion object {
+        private fun parseReplyArray(arr: JSONArray?, out: MutableList<FeedbackReply>, seen: MutableSet<String>) {
+            if (arr == null) return
+            for (j in 0 until arr.length()) {
+                val r = arr.optJSONObject(j) ?: continue
+                val msg = r.optNonNullString("message")
+                    .ifBlank { r.optNonNullString("body") }
+                    .ifBlank { r.optNonNullString("content") }
+                    .trim()
+                if (msg.isEmpty()) continue
+                val role = r.optNonNullString("role")
+                    .ifBlank { r.optNonNullString("sender") }
+                    .ifBlank { r.optNonNullString("author") }
+                    .ifBlank { "user" }
+                val createdAt = r.optNonNullString("createdAt")
+                    .ifBlank { r.optNonNullString("created_at") }
+                val rawId = r.optNonNullString("id")
+                val dedupKey = if (rawId.isNotBlank()) "id:$rawId" else "body:$role|$msg|$createdAt"
+                if (seen.add(dedupKey)) {
+                    out.add(
+                        FeedbackReply(
+                            id = rawId.ifBlank { "${out.size}" },
+                            role = role,
+                            message = msg,
+                            createdAt = createdAt,
+                        ),
+                    )
+                }
+            }
+        }
+
         fun listFromJson(arr: JSONArray?): List<FeedbackItem> {
             if (arr == null) return emptyList()
             return List(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
-                val repArr = o.optJSONArray("replies")
-                val reps = if (repArr != null) {
-                    List(repArr.length()) { j ->
-                        val r = repArr.getJSONObject(j)
-                        FeedbackReply(
-                            id = r.optString("id", "$j"),
-                            role = r.optString("role", r.optString("sender", "user")),
-                            message = r.optString("message", r.optString("body", "")),
-                            createdAt = r.optString("createdAt", r.optString("created_at", "")),
-                        )
-                    }
-                } else {
-                    emptyList()
-                }
+                val reps = mutableListOf<FeedbackReply>()
+                val seen = LinkedHashSet<String>()
+                parseReplyArray(o.optJSONArray("messages"), reps, seen)
+                parseReplyArray(o.optJSONArray("replies"), reps, seen)
+                val adminReply = o.optNonNullString("adminReply")
+                    .ifBlank { o.optNonNullString("admin_reply") }
+                    .ifBlank { o.optNonNullString("adminNote") }
+                    .ifBlank { o.optNonNullString("admin_note") }
+                    .trim()
                 FeedbackItem(
-                    id = o.optString("id", ""),
-                    category = o.optString("category", "other"),
-                    status = o.optString("status", "open"),
-                    message = o.optString("message", ""),
-                    adminReply = o.optString("adminReply", o.optString("admin_reply", "")),
-                    createdAt = o.optString("createdAt", o.optString("created_at", "")),
-                    updatedAt = o.optString("updatedAt", o.optString("updated_at", "")),
+                    id = o.optNonNullString("id"),
+                    category = o.optNonNullString("category", "other").ifBlank { "other" },
+                    status = o.optNonNullString("status", "open").ifBlank { "open" },
+                    message = o.optNonNullString("message"),
+                    adminReply = adminReply,
+                    createdAt = o.optNonNullString("createdAt").ifBlank { o.optNonNullString("created_at") },
+                    updatedAt = o.optNonNullString("updatedAt").ifBlank { o.optNonNullString("updated_at") },
                     replies = reps,
                 )
             }
@@ -605,10 +790,10 @@ data class ChatConfigStatus(
     companion object {
         fun fromJson(obj: JSONObject): ChatConfigStatus = ChatConfigStatus(
             configured = obj.optBoolean("configured", false),
-            baseUrl = obj.optString("baseUrl", ""),
-            model = obj.optString("model", ""),
+            baseUrl = obj.optNonNullString("baseUrl"),
+            model = obj.optNonNullString("model"),
             running = obj.optBoolean("running", false),
-            lastError = obj.optString("lastError", ""),
+            lastError = obj.optNonNullString("lastError"),
         )
     }
 }
@@ -623,8 +808,8 @@ data class ChatHistoryEntry(
             val out = mutableListOf<ChatHistoryEntry>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val role = o.optString("role", "")
-                val content = o.optString("content", o.optString("text", "")).trim()
+                val role = o.optNonNullString("role")
+                val content = o.optNonNullString("content").ifBlank { o.optNonNullString("text") }.trim()
                 if (role in setOf("user", "assistant") && content.isNotEmpty()) {
                     out.add(ChatHistoryEntry(role = role, content = content))
                 }
@@ -645,17 +830,17 @@ data class CouponInfo(
 ) {
     companion object {
         fun fromJson(obj: JSONObject): CouponInfo {
-            val status = obj.optString("status", "")
+            val status = obj.optNonNullString("status")
             val available = obj.optBoolean("available", obj.optBoolean("qualified", false))
             val effective = obj.optBoolean("effective", obj.optBoolean("active", false))
             return CouponInfo(
                 qualified = available,
                 active = effective,
-                productId = obj.optString("productId", obj.optString("product_id", "")),
+                productId = obj.optNonNullString("productId").ifBlank { obj.optNonNullString("product_id") },
                 durationSec = obj.optLong("durationSec", obj.optLong("product_last", 30L)),
                 accelRatio = obj.optDouble("accelRatio", obj.optDouble("accel_ratio", 0.0)),
                 remainingSec = obj.optLong("remainingSec", obj.optLong("remaining_sec", 0L)),
-                label = obj.optString("label", status),
+                label = obj.optNonNullString("label").ifBlank { status },
             )
         }
     }

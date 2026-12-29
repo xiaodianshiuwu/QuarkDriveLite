@@ -11,6 +11,7 @@ pub(super) struct UploadItem {
     pub(super) local_path: String,
     pub(super) rel_dir: Vec<String>,
     pub(super) size: u64,
+    pub(super) cloud_name: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +54,60 @@ pub(super) fn expand_upload_sources(raw_paths: &[String]) -> Result<ExpandedUplo
     expand_upload_sources_with_options(raw_paths, false, || Ok(()), |_, _| {})
 }
 
+fn resolve_sibling_upload_names(
+    items: &[(String, String)], // (raw_name, default_safe_name)
+    assigned: &mut HashMap<String, String>, // cloud_name -> raw_name
+    preserve_extension: bool,
+) -> Vec<(String, bool)> {
+    // Count how many distinct raw names in this directory share each default_safe_name.
+    let mut group_counts: HashMap<&str, usize> = HashMap::new();
+    let mut exact_reserved: HashSet<String> = HashSet::new();
+    for (raw, default_name) in items {
+        *group_counts.entry(default_name.as_str()).or_insert(0) += 1;
+        if raw == default_name {
+            exact_reserved.insert(default_name.clone());
+        }
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for (raw, default_name) in items {
+        // If this exact raw name was already mapped under this parent (e.g., merged root dirs), reuse it.
+        if let Some((existing_cloud, _)) = assigned.iter().find(|(_, existing_raw)| *existing_raw == raw) {
+            let disambiguated = existing_cloud != default_name;
+            out.push((existing_cloud.clone(), disambiguated));
+            continue;
+        }
+        let default_taken_by_other = assigned
+            .get(default_name)
+            .is_some_and(|existing_raw| existing_raw != raw);
+        let group_collides = group_counts.get(default_name.as_str()).copied().unwrap_or(0) > 1;
+        let can_keep_default = !default_taken_by_other
+            && (!group_collides || raw == default_name);
+        if can_keep_default {
+            assigned.insert(default_name.clone(), raw.clone());
+            out.push((default_name.clone(), false));
+        } else {
+            let mut attempt = 0usize;
+            let chosen = loop {
+                let candidate =
+                    crate::protocol::disambiguate_upload_name(raw, preserve_extension, attempt);
+                let taken = assigned
+                    .get(&candidate)
+                    .is_some_and(|existing_raw| existing_raw != raw);
+                let hits_other_exact =
+                    exact_reserved.contains(&candidate) && raw != &candidate;
+                if !taken && !hits_other_exact {
+                    break candidate;
+                }
+                attempt += 1;
+            };
+            assigned.insert(chosen.clone(), raw.clone());
+            out.push((chosen, true));
+        }
+    }
+    out
+}
+
 pub(super) fn expand_upload_sources_with_options<C, F>(
     raw_paths: &[String],
     merge_duplicate_root_dirs: bool,
@@ -67,6 +122,8 @@ where
     let mut seen_dirs: HashSet<Vec<String>> = HashSet::new();
     let mut seen_raw_sources: HashSet<PathBuf> = HashSet::new();
     let mut used_root_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut assigned_child_dirs: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
+    let mut assigned_child_files: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
     let mut queue: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
 
     for raw in raw_paths {
@@ -88,6 +145,7 @@ where
                     local_path: raw.clone(),
                     rel_dir: Vec::new(),
                     size: 0,
+                    cloud_name: None,
                 });
                 if plan.files.len() % 256 == 0 {
                     on_progress(plan.dirs_to_ensure.len(), plan.files.len());
@@ -105,6 +163,7 @@ where
                         local_path: raw.clone(),
                         rel_dir: Vec::new(),
                         size: meta.len(),
+                        cloud_name: None,
                     });
                     if plan.files.len() % 256 == 0 {
                         on_progress(plan.dirs_to_ensure.len(), plan.files.len());
@@ -156,6 +215,9 @@ where
         }
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut dir_candidates: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut file_candidates: Vec<(String, PathBuf, u64, String)> = Vec::new();
+
         for (raw_child_name, child_path) in sorted {
             let child_meta = match std::fs::symlink_metadata(&child_path) {
                 Ok(meta) => meta,
@@ -178,15 +240,13 @@ where
                 continue;
             }
             if child_meta.is_file() {
-                plan.files.push(UploadItem {
-                    local_path: child_path.to_string_lossy().into_owned(),
-                    rel_dir: rel_segments.clone(),
-                    size: child_meta.len(),
-                });
-                if plan.files.len() % 256 == 0 {
-                    check_cancel()?;
-                    on_progress(plan.dirs_to_ensure.len(), plan.files.len());
-                }
+                let default_file_name = crate::protocol::safe_name(&raw_child_name);
+                file_candidates.push((
+                    raw_child_name,
+                    child_path,
+                    child_meta.len(),
+                    default_file_name,
+                ));
             } else if child_meta.is_dir() {
                 if depth >= MAX_UPLOAD_DIR_DEPTH {
                     return Err(err(
@@ -201,13 +261,50 @@ where
                     push_skipped_sample(&mut plan, &raw_child_name, "invalid_name", None);
                     continue;
                 }
-                let mut child_segments = rel_segments.clone();
-                child_segments.push(child_name);
-                queue.push_back((child_path, child_segments, depth + 1));
+                dir_candidates.push((raw_child_name, child_path, child_name));
             } else {
                 plan.skipped_count += 1;
                 plan.skipped_special += 1;
                 push_skipped_sample(&mut plan, &raw_child_name, "unsupported_type", None);
+            }
+        }
+
+        if !file_candidates.is_empty() {
+            let pairs: Vec<(String, String)> = file_candidates
+                .iter()
+                .map(|(raw, _, _, def)| (raw.clone(), def.clone()))
+                .collect();
+            let assigned = assigned_child_files.entry(rel_segments.clone()).or_default();
+            let resolved = resolve_sibling_upload_names(&pairs, assigned, true);
+            for ((_, child_path, size, _), (cloud_name, disambiguated)) in
+                file_candidates.into_iter().zip(resolved)
+            {
+                plan.files.push(UploadItem {
+                    local_path: child_path.to_string_lossy().into_owned(),
+                    rel_dir: rel_segments.clone(),
+                    size,
+                    cloud_name: disambiguated.then_some(cloud_name),
+                });
+                if plan.files.len() % 256 == 0 {
+                    check_cancel()?;
+                    on_progress(plan.dirs_to_ensure.len(), plan.files.len());
+                }
+            }
+        }
+
+        if !dir_candidates.is_empty() {
+            let pairs: Vec<(String, String)> = dir_candidates
+                .iter()
+                .map(|(raw, _, def)| (raw.clone(), def.clone()))
+                .collect();
+            let assigned = assigned_child_dirs.entry(rel_segments.clone()).or_default();
+            let resolved = resolve_sibling_upload_names(&pairs, assigned, false);
+            for ((_, child_path, _), (resolved_dir_name, _)) in
+                dir_candidates.into_iter().zip(resolved)
+            {
+                let mut child_segments = rel_segments.clone();
+                child_segments.push(resolved_dir_name);
+                queue.push_back((child_path, child_segments, depth + 1));
             }
         }
     }
@@ -216,14 +313,21 @@ where
     Ok(plan)
 }
 
-async fn list_child_dirs<F, Fut>(parent_fid: &str, core_call: &F) -> Result<HashMap<String, String>>
+async fn list_child_dirs<F, Fut, C>(
+    parent_fid: &str,
+    check_session: &C,
+    core_call: &F,
+) -> Result<HashMap<String, String>>
 where
     F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
+    C: Fn() -> Result<()>,
 {
     let mut dirs = HashMap::new();
+    let mut seen_fids: HashSet<String> = HashSet::new();
     let mut page = 1_u64;
     loop {
+        check_session()?;
         let res = core_call(
             "fs.list",
             json!({
@@ -235,53 +339,86 @@ where
         )
         .await?;
         let Some(items) = res["list"].as_array().or_else(|| res["items"].as_array()) else {
-            break;
+            return Err(err("SERVER", "云端目录列表响应缺少条目字段，已停止创建目录"));
         };
+        let has_more = res["hasMore"].as_bool();
+        let known_total = res["total"].as_i64().unwrap_or(-1);
+        let page_size = res["size"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .unwrap_or(100) as usize;
+        if items.is_empty() {
+            if has_more == Some(true) {
+                return Err(err(
+                    "SERVER",
+                    "云端目录翻页提前返回空页，未能确认目标目录，已停止创建",
+                ));
+            }
+            break;
+        }
+        let mut new_items = 0usize;
+        let mut all_have_fids = true;
         for item in items {
+            let fid = item["fid"].as_str().unwrap_or("");
+            if fid.is_empty() {
+                all_have_fids = false;
+            } else if seen_fids.insert(fid.to_owned()) {
+                new_items += 1;
+            }
             if item["dir"].as_bool() == Some(true) {
-                let fid = item["fid"].as_str().unwrap_or("");
                 let name = item["name"].as_str().unwrap_or("");
                 if !fid.is_empty() && !name.is_empty() {
                     dirs.entry(name.to_owned()).or_insert_with(|| fid.to_owned());
                 }
             }
         }
-        let has_more = res["hasMore"].as_bool();
-        let known_total = res["total"].as_i64().unwrap_or(-1);
-        let exhausted = items.is_empty()
-            || match has_more {
-                Some(false) => true,
-                Some(true) => false,
-                None => {
-                    (known_total >= 0 && (page * 100) >= known_total as u64) || items.len() < 100
-                }
-            };
-        if exhausted || page >= 500 {
+        if all_have_fids && new_items == 0 {
+            if has_more != Some(false) {
+                return Err(err(
+                    "SERVER",
+                    "云端目录翻页返回重复结果，未能确认目录是否存在，已停止创建",
+                ));
+            }
             break;
         }
-        page += 1;
+        let exhausted = match has_more {
+            Some(false) => true,
+            Some(true) => false,
+            None => {
+                (known_total >= 0 && seen_fids.len() as i64 >= known_total)
+                    || items.len() < page_size
+            }
+        };
+        if exhausted {
+            break;
+        }
+        page = page.saturating_add(1);
     }
     Ok(dirs)
 }
 
-async fn find_child_dir_fid<F, Fut>(
+async fn find_child_dir_fid<F, Fut, C>(
     parent_fid: &str,
     dir_name: &str,
     attempts: usize,
+    check_session: &C,
     core_call: &F,
 ) -> Result<(Option<String>, HashMap<String, String>)>
 where
     F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
+    C: Fn() -> Result<()>,
 {
     let mut last_map = HashMap::new();
     let mut delay_ms = 150_u64;
     for attempt in 0..attempts.max(1) {
+        check_session()?;
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            check_session()?;
             delay_ms = (delay_ms * 2).min(600);
         }
-        let map = list_child_dirs(parent_fid, core_call).await?;
+        let map = list_child_dirs(parent_fid, check_session, core_call).await?;
         if let Some(fid) = map.get(dir_name) {
             return Ok((Some(fid.clone()), map));
         }
@@ -290,15 +427,25 @@ where
     Ok((None, last_map))
 }
 
-async fn create_cloud_dir<F, Fut>(
+fn is_non_reusable_mkdir_error(code: &str) -> bool {
+    matches!(
+        code,
+        "NEED_LOGIN" | "ABORTED" | "TASK_FAILED" | "FORBIDDEN" | "INVALID_ARG" | "NO_SPACE"
+    )
+}
+
+async fn create_cloud_dir<F, Fut, C>(
     parent_fid: &str,
     dir_name: &str,
+    check_session: &C,
     core_call: &F,
 ) -> Result<(String, bool, Option<HashMap<String, String>>)>
 where
     F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
+    C: Fn() -> Result<()>,
 {
+    check_session()?;
     let mkdir_res = core_call(
         "fs.mkdir",
         json!({ "pdirFid": parent_fid, "name": dir_name }),
@@ -310,28 +457,67 @@ where
             if let Some(fid) = res["fid"].as_str().filter(|s| !s.is_empty()) {
                 return Ok((fid.to_owned(), true, None));
             }
-            if res["done"].as_bool() != Some(true) {
-                if let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) {
-                    let _ = core_call(
-                        "fs.waitTask",
-                        json!({ "taskIds": [task_id], "timeout": 30000, "interval": 400 }),
-                    )
-                    .await;
+            if res["done"].as_bool() == Some(true) {
+                let (found, refreshed) =
+                    find_child_dir_fid(parent_fid, dir_name, 4, check_session, core_call).await?;
+                let fid = found.ok_or_else(|| {
+                    err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
+                })?;
+                return Ok((fid, true, Some(refreshed)));
+            }
+            let Some(task_id) = res["taskId"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(err(
+                    "STORAGE",
+                    format!("云端创建目录「{dir_name}」未返回完成状态或任务号，请稍后重试"),
+                ));
+            };
+            match core_call(
+                "fs.waitTask",
+                json!({ "taskIds": [task_id], "timeout": 30000, "interval": 400 }),
+            )
+            .await
+            {
+                Ok(wait_res) => {
+                    if let Some(fid) = wait_res["fid"].as_str().filter(|s| !s.is_empty()) {
+                        return Ok((fid.to_owned(), true, None));
+                    }
+                    if wait_res["done"].as_bool() == Some(false) {
+                        return Err(err(
+                            "STORAGE",
+                            format!("云端创建目录「{dir_name}」尚未完成，请稍后重试"),
+                        ));
+                    }
+                    let (found, refreshed) =
+                        find_child_dir_fid(parent_fid, dir_name, 4, check_session, core_call)
+                            .await?;
+                    let fid = found.ok_or_else(|| {
+                        err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
+                    })?;
+                    Ok((fid, true, Some(refreshed)))
+                }
+                Err(e) => {
+                    if is_non_reusable_mkdir_error(&e.code) || e.code == "CONFLICT" {
+                        return Err(e);
+                    }
+                    // Ambiguous wait outcome (e.g. TIMEOUT/NETWORK): if a same-name dir exists,
+                    // reuse it strictly as non-fresh (`created = false`) so callers never assume
+                    // an empty freshly-created folder or inflate created counts.
+                    let (found, refreshed) =
+                        find_child_dir_fid(parent_fid, dir_name, 2, check_session, core_call)
+                            .await?;
+                    match found {
+                        Some(fid) => Ok((fid, false, Some(refreshed))),
+                        None => Err(e),
+                    }
                 }
             }
-            let (found, refreshed) =
-                find_child_dir_fid(parent_fid, dir_name, 4, core_call).await?;
-            let fid = found.ok_or_else(|| {
-                err("STORAGE", format!("已在云端提交创建「{dir_name}」，但暂未获取到目录标识，请稍后重试"))
-            })?;
-            Ok((fid, true, Some(refreshed)))
         }
         Err(e) => {
-            if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") {
+            if is_non_reusable_mkdir_error(&e.code) {
                 return Err(e);
             }
             let (found, refreshed) =
-                find_child_dir_fid(parent_fid, dir_name, 2, core_call).await?;
+                find_child_dir_fid(parent_fid, dir_name, 2, check_session, core_call).await?;
             match found {
                 Some(fid) => Ok((fid, false, Some(refreshed))),
                 None => Err(e),
@@ -343,7 +529,7 @@ where
 pub(super) async fn ensure_cloud_upload_dirs<F, Fut, C, P, L, FutL>(
     base_pdir_fid: &str,
     dirs_to_ensure: &[Vec<String>],
-    mut check_session: C,
+    check_session: C,
     core_call: F,
     mut on_progress: P,
     mut on_level_resolved: L,
@@ -351,7 +537,7 @@ pub(super) async fn ensure_cloud_upload_dirs<F, Fut, C, P, L, FutL>(
 where
     F: Fn(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
-    C: FnMut() -> Result<()>,
+    C: Fn() -> Result<()>,
     P: FnMut(usize, usize),
     L: FnMut(Vec<(Vec<String>, String, bool)>) -> FutL,
     FutL: Future<Output = Result<()>>,
@@ -397,9 +583,10 @@ where
 
         if !needed_parents.is_empty() {
             let core_ref = &core_call;
+            let session_ref = &check_session;
             let fetched: Vec<(String, Result<HashMap<String, String>>)> =
                 stream::iter(needed_parents.into_iter().map(|pfid| async move {
-                    let res = list_child_dirs(&pfid, core_ref).await;
+                    let res = list_child_dirs(&pfid, session_ref, core_ref).await;
                     (pfid, res)
                 }))
                 .buffer_unordered(CLOUD_DIR_PREP_CONCURRENCY)
@@ -431,9 +618,10 @@ where
         if !to_create.is_empty() {
             check_session()?;
             let core_ref = &core_call;
+            let session_ref = &check_session;
             let mut stream = stream::iter(to_create.into_iter().map(
                 |(rel_segments, parent_fid, dir_name)| async move {
-                    let res = create_cloud_dir(&parent_fid, &dir_name, core_ref).await;
+                    let res = create_cloud_dir(&parent_fid, &dir_name, session_ref, core_ref).await;
                     (rel_segments, parent_fid, dir_name, res)
                 },
             ))

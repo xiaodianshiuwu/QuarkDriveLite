@@ -309,6 +309,7 @@ async fn qk_call_inner(
             method,
             "transfer.upload"
                 | "transfer.download"
+                | "transfer.saveShare"
                 | "transfer.resume"
                 | "transfer.retry"
                 | "transfer.resumeAll"
@@ -400,7 +401,10 @@ async fn qk_call_inner(
                 let started = std::time::Instant::now();
                 let silent = params["silent"] == true;
                 let cleanup_source = params["cleanupSource"] == true;
-                let result = install_verified_update(state, update, silent, cleanup_source).await;
+                let allow_rollback = params["allowRollback"] == true;
+                let result =
+                    install_verified_update(state, update, silent, cleanup_source, allow_rollback)
+                        .await;
                 if let Ok(status) = &result {
                     let restarting = status["restarting"] == true;
                     let installer_opened = status["mode"] == "installer_opened";

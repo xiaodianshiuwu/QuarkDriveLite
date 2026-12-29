@@ -132,13 +132,28 @@ fun ShareScreen(vm: MainViewModel) {
                         }
 
                         // Action bar: Save to Drive & Direct Download
+                        val loadedInfo = if (inspected.hasMore) {
+                            "已加载 ${inspected.files.size} 项（第 ${inspected.page} 页，还有更多）"
+                        } else {
+                            "已加载全部 ${inspected.files.size} 项"
+                        }
+                        Text(
+                            loadedInfo,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            val countText = if (state.selectedShareFids.isEmpty()) "全部 (${inspected.files.size})" else "已选 (${state.selectedShareFids.size})"
+                            val countText = when {
+                                state.selectedShareFids.isNotEmpty() -> "已选 (${state.selectedShareFids.size})"
+                                inspected.hasMore -> "已加载 (${inspected.files.size})"
+                                else -> "全部 (${inspected.files.size})"
+                            }
                             Button(
                                 onClick = { showSaveFolderPicker = true },
+                                enabled = state.canOperateOnInspected,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -147,6 +162,7 @@ fun ShareScreen(vm: MainViewModel) {
                             }
                             FilledTonalButton(
                                 onClick = { vm.directDownloadSelectedShare() },
+                                enabled = state.canOperateOnInspected,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -177,6 +193,24 @@ fun ShareScreen(vm: MainViewModel) {
                                         else vm.toggleShareSelect(file.fid)
                                     },
                                 )
+                            }
+                            if (inspected.hasMore) {
+                                item(key = "share-load-more") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (state.loadingMore) {
+                                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            TextButton(onClick = { vm.loadMoreShareFiles() }) {
+                                                Text("加载更多（已加载 ${inspected.files.size} / ${maxOf(inspected.total, inspected.files.size)}）")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else if (!state.loading) {
@@ -223,6 +257,24 @@ fun ShareScreen(vm: MainViewModel) {
                                 )
                             }
                         }
+                        if (state.mySharesHasMore) {
+                            item(key = "my-shares-load-more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (state.loadingMoreMyShares) {
+                                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        TextButton(onClick = { vm.loadMoreMyShares() }) {
+                                            Text("加载更多（已显示 ${state.myShares.size} / ${maxOf(state.mySharesTotal, state.myShares.size)}）")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -236,7 +288,11 @@ fun ShareScreen(vm: MainViewModel) {
             onDismiss = { showSaveFolderPicker = false },
             onSelected = { destFid ->
                 showSaveFolderPicker = false
-                vm.saveSelectedShareToDrive(destFid)
+                if (state.canOperateOnInspected) {
+                    vm.saveSelectedShareToDrive(destFid)
+                } else {
+                    vm.toast("分享链接已变更，请重新解析后再转存")
+                }
             },
         )
     }

@@ -28,6 +28,7 @@ window.QDLCoreModules.transfers = function (ctx) {
   var transferSelected = new Set();
   var transferPage = 1;
   var transferDirFilter = 'all';
+  state.transferDirFilter = 'all';
   var transferExpandedIds = new Set();
 
   /* ================================================================== *
@@ -533,7 +534,7 @@ window.QDLCoreModules.transfers = function (ctx) {
     }
 
     if (!visible.length) {
-      var filtered = !!state.transferQuery || state.transferFilter !== 'all';
+      var filtered = !!state.transferQuery || state.transferFilter !== 'all' || transferDirFilter !== 'all';
       if (oldEmpty && oldEmpty.dataset.filtered !== String(filtered)) oldEmpty.remove();
       if (!el.tlist.querySelector('.empty')) {
         var box = h('div', 'empty');
@@ -546,6 +547,17 @@ window.QDLCoreModules.transfers = function (ctx) {
         action.addEventListener('click', function () {
           if (!filtered) return setView('files');
           if (el.transferQuery) el.transferQuery.value = '';
+          state.transferQuery = '';
+          transferDirFilter = 'all';
+          state.transferDirFilter = 'all';
+          var dirFilterBar = document.getElementById('p1-tdir-filters');
+          if (dirFilterBar) {
+            Array.prototype.forEach.call(dirFilterBar.querySelectorAll('[data-tdir]'), function (btn) {
+              var active = btn.dataset.tdir === 'all';
+              btn.classList.toggle('active', active);
+              btn.setAttribute('aria-selected', active ? 'true' : 'false');
+            });
+          }
           changeTransferFilter('all');
         });
         box.appendChild(action);
@@ -845,6 +857,7 @@ window.QDLCoreModules.transfers = function (ctx) {
       var next = (dir === 'download' || dir === 'upload') ? dir : 'all';
       if (transferDirFilter === next) return;
       transferDirFilter = next;
+      state.transferDirFilter = next;
       transferPage = 1;
       renderTransfers(true);
     }

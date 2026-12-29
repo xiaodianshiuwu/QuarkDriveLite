@@ -14,6 +14,12 @@ const TEXT: u64 = 256 * 1024;
 const IMAGE: u64 = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RefreshKind {
+    Download,
+    PlayDirect { quality: String },
+}
+
 pub(crate) struct Grant {
     token: String,
     generation: u64,
@@ -23,6 +29,7 @@ pub(crate) struct Grant {
     size: u64,
     pub(super) feature: Feature,
     pub(super) secret: bool,
+    refresh: RefreshKind,
     playlist: Option<Playlist>,
     touched: Mutex<Instant>,
     slots: Semaphore,
@@ -173,6 +180,47 @@ impl Part {
 }
 
 impl Core {
+    fn validate_preview_url(&self, raw: &str) -> Result<Url> {
+        #[cfg(test)]
+        if let Some(origin) = self.inner.api_origin_override.as_deref() {
+            if let (Ok(url), Ok(base)) = (Url::parse(raw), Url::parse(origin)) {
+                if url.origin() == base.origin() {
+                    return Ok(url);
+                }
+            }
+        }
+        validated_url(raw)
+    }
+
+    async fn play_video_list(
+        &self,
+        fid: &str,
+        generation: u64,
+        secret_token: Option<&str>,
+    ) -> Result<Value> {
+        let headers: Vec<(&str, &str)> = secret_token
+            .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
+            .unwrap_or_default();
+        match self
+            .request_with_headers(
+                generation,
+                reqwest::Method::POST,
+                "/1/clouddrive/file/v2/play",
+                &[],
+                Some(json!({"fid":fid,"resolutions":"low,normal,high,super,2k,4k,origin","supports":"fmp4"})),
+                &headers,
+            )
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(e) if secret_token.is_some() && e.biz_code == Some(24005) => {
+                self.clear_secret_token();
+                Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请重新输入密码解锁"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn preview_source(&self, fid: &str, generation: u64, secret_token: Option<&str>) -> Result<Value> {
         let headers: Vec<(&str, &str)> = secret_token
             .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
@@ -206,6 +254,7 @@ impl Core {
     }
 
     pub(crate) async fn preview_open(&self, p: Value) -> Result<Value> {
+        let generation = self.request_generation(&p)?;
         let fid = p["fid"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 256)
@@ -217,13 +266,10 @@ impl Core {
             feature
         };
         let is_secret = p["secret"] == true;
-        let generation = self.session_generation();
-        self.run_feature(feature,async {
+        let run_open = async {
             self.account_key().ok_or_else(||Error::new("NEED_LOGIN","请先登录夸克网盘"))?;
+            self.ensure_session(generation)?;
             let secret_token = if is_secret {
-                if !self.feature_enabled(Feature::PrivacySpace) {
-                    return Err(super::features::disabled());
-                }
                 Some(
                     self.secret_token_in_session(generation)
                         .ok_or_else(|| Error::new("SECRET_LOCKED", "隐私空间已锁定，请先输入隐私密码解锁"))?,
@@ -238,7 +284,7 @@ impl Core {
                 return self.start_video(fid,generation,&p,secret_token.as_deref()).await;
             }
             let rec=self.preview_source(fid,generation,secret_token.as_deref()).await?;
-            let url=validated_url(rec["download_url"].as_str().or_else(||rec["url"].as_str()).unwrap_or(""))?;
+            let url=self.validate_preview_url(rec["download_url"].as_str().or_else(||rec["url"].as_str()).unwrap_or(""))?;
             if let Some(name)=rec["file_name"].as_str().or_else(||rec["name"].as_str()).filter(|n|!n.is_empty()){
                 if matches!(feature,Feature::Subtitles) && !is_subtitle(name){return Err(bad());}
                 if format(name).map(|(_,m)|m)!=Some(mime) { return Err(bad()); }
@@ -246,15 +292,21 @@ impl Core {
             let size=rec["size"].as_u64().or_else(||rec["size"].as_str()?.parse().ok()).or_else(||p["size"].as_u64()).filter(|n|*n>0).ok_or_else(bad)?;
             if matches!(feature,Feature::Images) && size>IMAGE{return Err(Error::new("PREVIEW_SIZE","图片超过 16 MiB，请下载后查看"));}
             let token=uuid::Uuid::new_v4().simple().to_string();
-            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url:Mutex::new(url),mime,size,feature,secret:is_secret,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
+            let grant=Arc::new(Grant{token:token.clone(),playlist:None,generation,fid:fid.to_owned(),url:Mutex::new(url),mime,size,feature,secret:is_secret,refresh:RefreshKind::Download,touched:Mutex::new(Instant::now()),slots:Semaphore::new(3),active:Default::default()});
             if matches!(feature,Feature::Subtitles){
                 if size>2*1024*1024{return Err(Error::new("PREVIEW_SIZE","请选择小于 2 MiB 的字幕文件"));}
                 let data=self.fetch_part(&grant,0,size-1).await?;
+                if is_secret && self.secret_token_in_session(generation).is_none() {
+                    return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请先输入隐私密码解锁"));
+                }
                 use base64::Engine;
                 return Ok(json!({"mime":mime,"encoded":base64::engine::general_purpose::STANDARD.encode(data)}));
             }
             if matches!(feature,Feature::Text){
                 let data=self.fetch_part(&grant,0,size.min(TEXT)-1).await?;
+                if is_secret && self.secret_token_in_session(generation).is_none() {
+                    return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请先输入隐私密码解锁"));
+                }
                 let txt=match std::str::from_utf8(&data){
                     Ok(v)=>v,Err(e) if size>TEXT && e.error_len().is_none()=>std::str::from_utf8(&data[..e.valid_up_to()]).map_err(|_| bad())?,
                     _=>return Err(Error::new("PREVIEW","目前仅支持 UTF-8 文本，请下载原文件查看")),
@@ -264,6 +316,13 @@ impl Core {
             }
             self.publish(grant)?;
             Ok(json!({"ticket":token,"mime":mime,"size":size}))
+        };
+        self.run_feature(feature, async {
+            if is_secret {
+                self.run_feature(Feature::PrivacySpace, run_open).await
+            } else {
+                run_open.await
+            }
         }).await
     }
 
@@ -315,17 +374,33 @@ impl Core {
                         continue;
                     }
                     let sec = if g.secret {
+                        if !self.feature_enabled(Feature::PrivacySpace) {
+                            return Err(super::features::disabled());
+                        }
                         Some(self.secret_token_in_session(g.generation).ok_or_else(gone)?)
                     } else {
                         None
                     };
-                    let rec = self.preview_source(&g.fid, g.generation, sec.as_deref()).await?;
-                    let refreshed = validated_url(
-                        rec["download_url"]
-                            .as_str()
-                            .or_else(|| rec["url"].as_str())
-                            .unwrap_or(""),
-                    )?;
+                    let refreshed = match &g.refresh {
+                        RefreshKind::Download => {
+                            let rec = self
+                                .preview_source(&g.fid, g.generation, sec.as_deref())
+                                .await?;
+                            self.validate_preview_url(
+                                rec["download_url"]
+                                    .as_str()
+                                    .or_else(|| rec["url"].as_str())
+                                    .unwrap_or(""),
+                            )?
+                        }
+                        RefreshKind::PlayDirect { quality } => {
+                            let env = self
+                                .play_video_list(&g.fid, g.generation, sec.as_deref())
+                                .await?;
+                            self.select_refreshed_direct_mp4(&env["data"], quality, g.size)
+                                .ok_or_else(bad)?
+                        }
+                    };
                     *g.url.lock().unwrap() = refreshed.clone();
                     url = refreshed;
                     continue;
@@ -534,12 +609,15 @@ fn playlist(base: &Url, body: &str) -> Result<Playlist> {
     })
 }
 
-fn playable_stream(row: &Value) -> Option<(Url, bool, u64)> {
+fn playable_stream_with(
+    row: &Value,
+    validate: impl Fn(&str) -> Result<Url>,
+) -> Option<(Url, bool, u64)> {
     if row["accessable"] != true || row["trans_status"] != "success" {
         return None;
     }
     let info = &row["video_info"];
-    let url = validated_url(info["url"].as_str()?).ok()?;
+    let url = validate(info["url"].as_str()?).ok()?;
     match info["format"].as_str() {
         Some("m3u8") => Some((url, true, 0)),
         Some("mp4") => {
@@ -553,11 +631,36 @@ fn playable_stream(row: &Value) -> Option<(Url, bool, u64)> {
     }
 }
 
-fn playable_url(row: &Value) -> Option<Url> {
-    playable_stream(row).map(|(url, _, _)| url)
+#[cfg(test)]
+fn playable_stream(row: &Value) -> Option<(Url, bool, u64)> {
+    playable_stream_with(row, validated_url)
 }
 
+fn select_refreshed_direct_mp4_with(
+    data: &Value,
+    quality: &str,
+    expected_size: u64,
+    validate: impl Fn(&str) -> Result<Url>,
+) -> Option<Url> {
+    data["video_list"]
+        .as_array()?
+        .iter()
+        .take(24)
+        .filter(|row| row["resolution"].as_str() == Some(quality))
+        .filter_map(|row| playable_stream_with(row, &validate))
+        .find(|(_, is_hls, size)| !*is_hls && *size == expected_size)
+        .map(|(url, _, _)| url)
+}
+
+#[cfg(test)]
 fn choices(data: &Value) -> Vec<Value> {
+    choices_with(data, validated_url)
+}
+
+fn choices_with<F>(data: &Value, validate: F) -> Vec<Value>
+where
+    F: Fn(&str) -> Result<Url>,
+{
     let mut out: Vec<Value> = vec![];
     for row in data["video_list"].as_array().into_iter().flatten().take(24) {
         let code = row["resolution"].as_str().unwrap_or("");
@@ -569,7 +672,7 @@ fn choices(data: &Value) -> Vec<Value> {
         }
         let info = &row["video_info"];
         let allowed = row["accessable"] == true;
-        let playable = playable_url(row).is_some();
+        let playable = playable_stream_with(row, &validate).is_some();
         let member = match row["member_right"]
             .as_str()
             .unwrap_or("")
@@ -613,6 +716,17 @@ fn choices(data: &Value) -> Vec<Value> {
     out
 }
 impl Core {
+    fn select_refreshed_direct_mp4(
+        &self,
+        data: &Value,
+        quality: &str,
+        expected_size: u64,
+    ) -> Option<Url> {
+        select_refreshed_direct_mp4_with(data, quality, expected_size, |raw| {
+            self.validate_preview_url(raw)
+        })
+    }
+
     async fn media_bytes(&self, url: &Url, generation: u64, limit: usize) -> Result<Vec<u8>> {
         self.ensure_session(generation)?;
         let mut req = self
@@ -662,6 +776,7 @@ impl Core {
             size,
             feature: Feature::Duplicates,
             secret: false,
+            refresh: RefreshKind::Download,
             playlist: None,
             touched: Mutex::new(Instant::now()),
             slots: Semaphore::new(1),
@@ -723,6 +838,7 @@ impl Core {
             size: 0,
             feature: Feature::Documents,
             secret: secret_token.is_some(),
+            refresh: RefreshKind::Download,
             playlist: Some(Playlist {
                 local: vec![],
                 parts,
@@ -737,29 +853,9 @@ impl Core {
     }
 
     async fn start_video(&self, fid: &str, generation: u64, p: &Value, secret_token: Option<&str>) -> Result<Value> {
-        let headers: Vec<(&str, &str)> = secret_token
-            .map(|t| vec![(crate::vault::SECRET_AUTH_HEADER, t)])
-            .unwrap_or_default();
-        let env = match self
-            .request_with_headers(
-                generation,
-                reqwest::Method::POST,
-                "/1/clouddrive/file/v2/play",
-                &[],
-                Some(json!({"fid":fid,"resolutions":"low,normal,high,super,2k,4k,origin","supports":"fmp4"})),
-                &headers,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) if secret_token.is_some() && e.biz_code == Some(24005) => {
-                self.clear_secret_token();
-                return Err(Error::new("SECRET_LOCKED", "隐私空间已锁定，请重新输入密码解锁"));
-            }
-            Err(e) => return Err(e),
-        };
+        let env = self.play_video_list(fid, generation, secret_token).await?;
         let data = &env["data"];
-        let options = choices(data);
+        let options = choices_with(data, |raw| self.validate_preview_url(raw));
         let requested = p["quality"].as_str().unwrap_or("");
         let Some(best) = options
             .iter()
@@ -768,6 +864,7 @@ impl Core {
         else {
             return Ok(json!({"mime":"video/mp4","qualities":options,"unavailable":true}));
         };
+        let best_code = best["code"].as_str().unwrap_or("").to_owned();
         let rows = data["video_list"].as_array().ok_or_else(bad)?;
         // Prefer HLS (`m3u8`) when both HLS and MP4 exist for the chosen resolution,
         // and fall back cleanly to direct Range-streamed `mp4` when Quark only provides MP4.
@@ -775,7 +872,7 @@ impl Core {
             .iter()
             .take(24)
             .filter(|row| row["resolution"] == best["code"])
-            .filter_map(playable_stream)
+            .filter_map(|row| playable_stream_with(row, |raw| self.validate_preview_url(raw)))
             .collect();
         let (url, is_hls, direct_size) = matching
             .iter()
@@ -797,6 +894,7 @@ impl Core {
                 playlist: Some(hls),
                 feature: Feature::Media,
                 secret: secret_token.is_some(),
+                refresh: RefreshKind::Download,
                 touched: Mutex::new(Instant::now()),
                 slots: Semaphore::new(2),
                 active: Default::default(),
@@ -820,6 +918,7 @@ impl Core {
                 playlist: None,
                 feature: Feature::Media,
                 secret: secret_token.is_some(),
+                refresh: RefreshKind::PlayDirect { quality: best_code },
                 touched: Mutex::new(Instant::now()),
                 slots: Semaphore::new(3),
                 active: Default::default(),
@@ -842,7 +941,12 @@ impl Core {
             || !grant
                 .feature
                 .enabled(&super::session::settings(&state.document))
-            || (grant.secret && !Feature::PrivacySpace.enabled(&super::session::settings(&state.document)))
+            || (grant.secret
+                && (!Feature::PrivacySpace.enabled(&super::session::settings(&state.document))
+                    || !state
+                        .secret_token
+                        .as_ref()
+                        .is_some_and(|(g, tok)| *g == grant.generation && !tok.is_empty())))
         {
             return Err(gone());
         }
@@ -973,6 +1077,7 @@ mod tests {
                 size: 0,
                 feature: Feature::Media,
                 secret: false,
+                refresh: RefreshKind::Download,
                 touched: Mutex::new(Instant::now()),
                 slots: Semaphore::new(2),
                 active: Default::default(),
@@ -1069,6 +1174,7 @@ mod tests {
             size: 8,
             feature: Feature::Media,
             secret: false,
+            refresh: RefreshKind::Download,
             playlist: None,
             touched: Mutex::new(Instant::now()),
             slots: Semaphore::new(2),
@@ -1091,5 +1197,165 @@ mod tests {
         assert_eq!(old_hits.load(Ordering::SeqCst), 0);
         assert_eq!(new_hits.load(Ordering::SeqCst), 2);
         drop(srv);
+    }
+
+    #[tokio::test]
+    async fn g15_direct_mp4_refreshes_via_v2_play_not_download() {
+        use crate::tests::{MockHttpServer, MockResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let download_hits = Arc::new(AtomicUsize::new(0));
+        let play_hits = Arc::new(AtomicUsize::new(0));
+        let dl_bg = download_hits.clone();
+        let play_bg = play_hits.clone();
+        let origin_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let origin_bg = origin_holder.clone();
+
+        let srv = MockHttpServer::spawn(move |req| {
+            let origin = origin_bg.lock().unwrap().clone();
+            let path = req.target.split('?').next().unwrap_or("");
+            match path {
+                "/1/clouddrive/file/download" => {
+                    dl_bg.fetch_add(1, Ordering::SeqCst);
+                    MockResponse::json(200, json!({"code": 0, "data": [{"fid": "v1", "download_url": format!("{origin}/orig.mp4"), "size": 9999}]}))
+                }
+                "/1/clouddrive/file/v2/play" => {
+                    let n = play_bg.fetch_add(1, Ordering::SeqCst);
+                    let mp4_path = if n == 0 { "/expired.mp4" } else { "/refreshed.mp4" };
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "video_list": [
+                                    {
+                                        "resolution": "high",
+                                        "accessable": true,
+                                        "trans_status": "success",
+                                        "video_info": {
+                                            "format": "mp4",
+                                            "url": format!("{origin}{mp4_path}"),
+                                            "height": 720,
+                                            "size": 8
+                                        }
+                                    },
+                                    {
+                                        "resolution": "low",
+                                        "accessable": true,
+                                        "trans_status": "success",
+                                        "video_info": {
+                                            "format": "mp4",
+                                            "url": format!("{origin}/wrong-res.mp4"),
+                                            "height": 360,
+                                            "size": 8
+                                        }
+                                    }
+                                ]
+                            }
+                        }),
+                    )
+                }
+                "/expired.mp4" => MockResponse { status: 403, headers: vec![], body: vec![] },
+                "/refreshed.mp4" => MockResponse {
+                    status: 206,
+                    headers: vec![("Content-Range".into(), "bytes 0-3/8".into())],
+                    body: b"mp4!".to_vec(),
+                },
+                _ => MockResponse { status: 404, headers: vec![], body: vec![] },
+            }
+        });
+        *origin_holder.lock().unwrap() = srv.origin.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_with_api_origin(dir.path(), srv.origin.clone()).unwrap();
+        core.set_settings(json!({"mediaPlayback": true})).unwrap();
+        core.replace_cookies(json!([{"name": "__pus", "value": "tok", "domain": "quark.cn", "path": "/"}])).unwrap();
+
+        let opened = core
+            .call("preview.open", json!({"fid": "v1", "name": "clip.mp4", "quality": "high"}))
+            .await
+            .unwrap();
+        assert_eq!(opened["source"], "direct");
+        let ticket = opened["ticket"].as_str().unwrap();
+
+        let part = core.preview_part(ticket, Some("bytes=0-3"), false).await;
+        assert_eq!(part.status, 206);
+        assert_eq!(part.bytes, b"mp4!");
+        assert_eq!(play_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(download_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn g22_secret_inline_text_preview_respects_lock_and_privacy_space_disable() {
+        use crate::tests::{MockHttpServer, MockResponse};
+        use std::sync::mpsc;
+
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let arrived_tx = Mutex::new(Some(arrived_tx));
+        let release_rx = Mutex::new(release_rx);
+        let origin_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let origin_bg = origin_holder.clone();
+
+        let srv = MockHttpServer::spawn(move |req| {
+            let origin = origin_bg.lock().unwrap().clone();
+            let path = req.target.split('?').next().unwrap_or("");
+            if path == "/1/clouddrive/file/download" {
+                MockResponse::json(
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": [{"fid": "sec1", "file_name": "secret.txt", "size": 5, "download_url": format!("{origin}/secret-body")}]
+                    }),
+                )
+            } else if path == "/secret-body" {
+                if let Some(tx) = arrived_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                MockResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"hello".to_vec(),
+                }
+            } else {
+                MockResponse { status: 404, headers: vec![], body: vec![] }
+            }
+        });
+        *origin_holder.lock().unwrap() = srv.origin.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_with_api_origin(dir.path(), srv.origin.clone()).unwrap();
+        core.set_settings(json!({"textPreview": true, "privacySpace": true}))
+            .unwrap();
+        core.replace_cookies(json!([{"name": "__pus", "value": "tok", "domain": "quark.cn", "path": "/"}])).unwrap();
+        let gen = core.session_generation();
+        core.set_secret_token(gen, "secret-tok".into()).unwrap();
+
+        let core_bg = core.clone();
+        let task = tokio::spawn(async move {
+            core_bg
+                .call("preview.open", json!({"fid": "sec1", "name": "secret.txt", "secret": true}))
+                .await
+        });
+        tokio::task::spawn_blocking(move || arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .await
+            .unwrap();
+        // Lock privacy space while fetch_part is in-flight
+        core.clear_secret_token();
+        let _ = release_tx.send(());
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "SECRET_LOCKED");
+
+        // Also verify disabling PrivacySpace rejects secret preview with FEATURE_DISABLED
+        core.set_secret_token(gen, "secret-tok-2".into()).unwrap();
+        core.apply_feature_settings(json!({"privacySpace": false}))
+            .await
+            .unwrap();
+        let err2 = core
+            .call("preview.open", json!({"fid": "sec1", "name": "secret.txt", "secret": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, "FEATURE_DISABLED");
     }
 }

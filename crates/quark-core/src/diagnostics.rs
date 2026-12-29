@@ -153,8 +153,12 @@ fn rpc_error_level(method: &str, background: bool, error: &crate::Error) -> &'st
                     && matches!(method, "auth.quota" | "auth.getUserInfo" | "fs.dirDetail"))))
         || (background
             && method == "fs.dirDetail"
-            && error.code == "SERVER"
-            && error.http_status == Some(500))
+            && ((error.code == "SERVER"
+                && error.http_status.is_some_and(|s| (500..600).contains(&s)))
+                || matches!(error.code.as_str(), "NETWORK" | "RATE_LIMIT")))
+        || (method == "archive.unarchive"
+            && ((error.code == "FORBIDDEN" && error.biz_code == Some(32020))
+                || error.code.starts_with("ARCHIVE_")))
     {
         "warn"
     } else {
@@ -518,6 +522,38 @@ mod tests {
         assert_eq!(rpc_error_level("share.token", false, &share_pwd), "warn");
         assert_eq!(slow_call_threshold_ms(false), 3000);
         assert_eq!(slow_call_threshold_ms(true), 8000);
+
+        // G17: background fs.dirDetail 5xx / NETWORK / RATE_LIMIT downgrade to warn
+        for status in [500, 502, 503, 504] {
+            let mut e = crate::Error::new("SERVER", "upstream 5xx");
+            e.http_status = Some(status);
+            assert_eq!(rpc_error_level("fs.dirDetail", true, &e), "warn", "status={status}");
+            assert_eq!(rpc_error_level("fs.dirDetail", false, &e), "error", "fg status={status}");
+        }
+        for code in ["NETWORK", "RATE_LIMIT"] {
+            let e = crate::Error::new(code, "transient");
+            assert_eq!(rpc_error_level("fs.dirDetail", true, &e), "warn", "code={code}");
+            assert_eq!(rpc_error_level("fs.dirDetail", false, &e), "error", "fg code={code}");
+        }
+
+        // G17: archive.unarchive biz 32020 FORBIDDEN and ARCHIVE_* expected business errors downgrade to warn
+        let mut free_quota = crate::Error::new("FORBIDDEN", "free quota used");
+        free_quota.biz_code = Some(32020);
+        assert_eq!(rpc_error_level("archive.unarchive", false, &free_quota), "warn");
+        let mut other_forbidden = crate::Error::new("FORBIDDEN", "other");
+        other_forbidden.biz_code = Some(31002);
+        assert_eq!(rpc_error_level("archive.unarchive", false, &other_forbidden), "error");
+        for code in [
+            "ARCHIVE_NEED_PWD",
+            "ARCHIVE_PWD_ERROR",
+            "ARCHIVE_DAMAGED",
+            "ARCHIVE_TOO_LARGE",
+            "ARCHIVE_UNSUPPORTED",
+            "ARCHIVE_TOO_MANY_FILES",
+        ] {
+            let e = crate::Error::new(code, "archive business err");
+            assert_eq!(rpc_error_level("archive.unarchive", false, &e), "warn", "{code}");
+        }
     }
 }
 

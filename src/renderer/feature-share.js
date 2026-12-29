@@ -168,7 +168,9 @@ window.QDLFeatureFactories.share = function (context, signal) {
     }
     var shareAccount = state.account;
     shareModalOpen = true;
-    var init = initial && typeof initial === 'object' ? initial : {};
+    var init = typeof initial === 'string'
+      ? { text: initial, autoResolve: true }
+      : (initial && typeof initial === 'object' ? initial : {});
     var initialText = typeof init.text === 'string' ? init.text.trim() : '';
     var initialPasscode = typeof init.passcode === 'string' ? init.passcode.trim() : '';
     var autoResolve = !!init.autoResolve;
@@ -663,7 +665,8 @@ window.QDLFeatureFactories.share = function (context, signal) {
       });
 
       btnDirect.addEventListener('click', async function () {
-        var generation = state.account && state.account.sessionGeneration;
+        if (modalClosed || signal.aborted || !context.sameAccountSession(shareAccount)) return;
+        var generation = shareAccount && shareAccount.sessionGeneration;
         var picked = Array.from(session.selected.values());
         if (!picked.length || !session.stoken) return;
         setError('');
@@ -674,7 +677,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
           catch (err) { setError(friendlyErrorMessage(API.normalizeError(err), '选择本地下载目录失败')); return; }
           if (modalClosed || signal.aborted || !context.sameAccountSession(shareAccount)) return;
           if (!dir) return;
-          if (!hadDefault) await saveSettings({ downloadDir: dir });
+          if (!hadDefault && !(await saveSettings({ downloadDir: dir }))) return;
           if (modalClosed || signal.aborted || !context.sameAccountSession(shareAccount)) return;
         }
         var hasDirs = picked.some(function (i) { return !!i.dir; });
@@ -689,7 +692,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
             picked,
             scanCtrl.signal
           );
-          if (modalClosed || scanCtrl.signal.aborted) return;
+          if (modalClosed || scanCtrl.signal.aborted || !context.sameAccountSession(shareAccount)) return;
           var entries = result.entries || [];
           if (!entries.length) {
             setError('所选分享目录中没有可下载的文件');
@@ -704,7 +707,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
             passcode: session.passcode || ''
           };
           for (var start = 0; start < entries.length;) {
-            if (modalClosed || scanCtrl.signal.aborted) break;
+            if (modalClosed || scanCtrl.signal.aborted || !context.sameAccountSession(shareAccount)) break;
             var payload = {
               fids: [],
               names: [],
@@ -732,6 +735,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
             } while (start < entries.length && payload.fids.length < 1500 && bytesEst < 480 * 1024);
             if (relDirs.some(function (segs) { return segs.length > 0; })) payload.relDirs = relDirs;
             var ids = await API.transfer.download(payload);
+            if (!context.sameAccountSession(shareAccount)) break;
             if (Array.isArray(ids)) {
               for (var ti = 0; ti < ids.length; ti++) {
                 var tidStr = String(ids[ti]);

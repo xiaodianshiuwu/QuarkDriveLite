@@ -297,7 +297,6 @@ object BackgroundKeepAliveHelper {
         )
         OemFamily.MEIZU_FLYME -> listOf(
             "com.meizu.safe" to "com.meizu.safe.permission.SmartBGActivity",
-            "com.meizu.safe" to "com.meizu.safe.security.SHOW_APPSEC",
         )
         OemFamily.LENOVO_ZUI -> listOf(
             "com.lenovo.security" to "com.lenovo.security.purebackground.PureBackgroundActivity",
@@ -308,8 +307,8 @@ object BackgroundKeepAliveHelper {
         OemFamily.STOCK_ANDROID -> emptyList()
     }
 
-    private fun buildOemAutostartIntents(oem: OemFamily, pkg: String, label: String): List<Intent> {
-        return oemAutostartComponents(oem).map { (vendorPkg, cls) ->
+    internal fun buildOemAutostartIntents(oem: OemFamily, pkg: String, label: String): List<Intent> {
+        val list = oemAutostartComponents(oem).map { (vendorPkg, cls) ->
             Intent().apply {
                 component = ComponentName(vendorPkg, cls)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -321,7 +320,15 @@ object BackgroundKeepAliveHelper {
                     putExtra("package_label", label)
                 }
             }
+        }.toMutableList()
+        if (oem == OemFamily.MEIZU_FLYME) {
+            list += Intent("com.meizu.safe.security.SHOW_APPSEC").apply {
+                setPackage("com.meizu.safe")
+                putExtra("packageName", pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
+        return list
     }
 
     private fun buildOemBatteryIntents(oem: OemFamily, pkg: String, label: String): List<Intent> {

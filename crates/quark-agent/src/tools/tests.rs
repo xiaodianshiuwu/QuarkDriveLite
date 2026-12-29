@@ -883,6 +883,87 @@ mod fake_tests {
     }
 
     #[tokio::test]
+    async fn g20_transfer_control_and_list_enforce_both_remote_and_local_scope() {
+        let rw_dir = tempfile::tempdir().unwrap();
+        let ro_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let mut sc = scope(&["root"], true, &[rw_dir.path()]);
+        sc.local_read_roots.push(ro_dir.path().to_path_buf());
+        let h = harness(sc.clone());
+        let ctx = ctx_with(sc);
+
+        h.deps.transfers.lock().unwrap().extend([
+            json!({
+                "id": "dl-out", "kind": "download", "fid": "root", "name": "a.bin",
+                "status": "paused", "localPath": outside_dir.path().join("a.bin").to_string_lossy()
+            }),
+            json!({
+                "id": "dl-ro", "kind": "download", "fid": "root", "name": "b.bin",
+                "status": "paused", "localPath": ro_dir.path().join("b.bin").to_string_lossy()
+            }),
+            json!({
+                "id": "dl-rw", "kind": "download", "fid": "root", "name": "c.bin",
+                "status": "paused", "localPath": rw_dir.path().join("c.bin").to_string_lossy()
+            }),
+            json!({
+                "id": "ul-out", "kind": "upload", "pdirFid": "root", "name": "d.bin",
+                "status": "paused", "localPath": outside_dir.path().join("d.bin").to_string_lossy()
+            }),
+            json!({
+                "id": "ul-ro", "kind": "upload", "pdirFid": "root", "name": "e.bin",
+                "status": "paused", "localPath": ro_dir.path().join("e.bin").to_string_lossy()
+            }),
+        ]);
+
+        // list_transfers must exclude tasks whose localPath is outside local_roots even when remote fid is in scope
+        let listed = run(&h, &ctx, "list_transfers", json!({})).await;
+        let listed_ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed_ids, vec!["dl-ro", "dl-rw", "ul-ro"]);
+
+        // transfer_control rejects out-of-scope localPath on both download & upload despite valid remote ref
+        let dl_out = run(&h, &ctx, "transfer_control", json!({"task_id": "dl-out", "action": "resume"})).await;
+        assert_eq!(dl_out["error"]["code"], "AGENT_OUT_OF_SCOPE");
+        let ul_out = run(&h, &ctx, "transfer_control", json!({"task_id": "ul-out", "action": "resume"})).await;
+        assert_eq!(ul_out["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        // Download into read-only local root requires write permission -> AGENT_READ_ONLY
+        let dl_ro = run(&h, &ctx, "transfer_control", json!({"task_id": "dl-ro", "action": "resume"})).await;
+        assert_eq!(dl_ro["error"]["code"], "AGENT_READ_ONLY");
+
+        // Download into rw local root & upload from ro local root succeed
+        let dl_rw = run(&h, &ctx, "transfer_control", json!({"task_id": "dl-rw", "action": "resume"})).await;
+        assert_eq!(dl_rw["action"], "resume");
+        let ul_ro = run(&h, &ctx, "transfer_control", json!({"task_id": "ul-ro", "action": "resume"})).await;
+        assert_eq!(ul_ro["action"], "resume");
+    }
+
+    #[tokio::test]
+    async fn d13_download_files_preserves_size_known_for_zero_byte_files() {
+        let work = tempfile::tempdir().unwrap();
+        let h = harness(scope(&["root"], true, &[work.path()]));
+        let ctx = ctx_with(scope(&["root"], true, &[work.path()]));
+        h.deps.nodes.lock().unwrap().insert(
+            "zero-known".into(),
+            json!({"fid": "zero-known", "name": "empty.txt", "dir": false, "size": 0, "sizeKnown": true, "pdirFid": "root", "updatedAt": 1, "category": 0, "ext": "txt"}),
+        );
+        h.deps.nodes.lock().unwrap().insert(
+            "size-unknown".into(),
+            json!({"fid": "size-unknown", "name": "mystery.bin", "dir": false, "size": 0, "sizeKnown": false, "pdirFid": "root", "updatedAt": 1, "category": 0, "ext": "bin"}),
+        );
+        let out = run(&h, &ctx, "download_files", json!({"fids": ["zero-known", "size-unknown"]})).await;
+        assert_eq!(out["fids"], json!(["zero-known", "size-unknown"]));
+        let downloads = h.deps.downloads.lock().unwrap();
+        let dl_call = downloads.last().expect("transfer.download call");
+        assert_eq!(dl_call["sizes"], json!([0, null]));
+        assert_eq!(dl_call["sizeKnowns"], json!([true, false]));
+    }
+
+    #[tokio::test]
     async fn a01_a03_a09_a14_s04_s05_core_agent_tool_fixes() {
         let work = tempfile::tempdir().unwrap();
         let h = harness(scope(&["root"], true, &[work.path()]));

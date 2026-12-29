@@ -11,6 +11,7 @@
   var activeStageBatches = new Set();
   var stagedBatches = new WeakMap();
   var sessionGeneration = null;
+  var serverPlatform = null;
   var pollEpoch = 0;
   var polling = false;
   var featureRevision = null;
@@ -109,12 +110,15 @@
     pollTimer = window.setTimeout(poll, delayMs);
   }
 
-  async function syncCursorTip() {
+  async function syncCursorTip(updateSessionGen) {
     var epoch = ++pollEpoch;
     try {
       var res = await request('/api/events?init=1&transfers=revision', undefined, false);
       if (epoch !== pollEpoch) return;
       if (typeof res.after === 'number') cursor = res.after;
+      if (updateSessionGen && typeof res.sessionGeneration === 'number') {
+        sessionGeneration = res.sessionGeneration;
+      }
       if (res.transferRevision !== transferRevision) {
         transferRevision = res.transferRevision;
         emit('qk:transfer-revision', transferRevision);
@@ -129,12 +133,24 @@
     }
     try {
       var res = (await request('/api/rpc', json({ method: method, params: params }))).result;
-      if (method === 'auth.status' && res && sessionGeneration === null) sessionGeneration = res.sessionGeneration;
-      if (method === 'auth.login' && res) sessionGeneration = res.sessionGeneration;
-      if (method === 'auth.qrPoll' && res && res.account) sessionGeneration = res.account.sessionGeneration;
+      if (method === 'app.info' && res && typeof res.platform === 'string') {
+        serverPlatform = res.platform;
+      }
+      if (method === 'auth.status' && res && typeof res.sessionGeneration === 'number' && sessionGeneration === null) {
+        sessionGeneration = res.sessionGeneration;
+      }
+      if (method === 'auth.login' && res && typeof res.sessionGeneration === 'number') {
+        sessionGeneration = res.sessionGeneration;
+      }
+      if (method === 'auth.qrPoll' && res && res.account && typeof res.account.sessionGeneration === 'number') {
+        sessionGeneration = res.account.sessionGeneration;
+      }
+      if (method === 'auth.logout' && res && typeof res.sessionGeneration === 'number') {
+        sessionGeneration = res.sessionGeneration;
+      }
       if (method === 'chat.clear' || method === 'auth.login' || method === 'auth.logout' ||
           (method === 'auth.qrPoll' && res && res.state === 'ok')) {
-        await syncCursorTip();
+        await syncCursorTip(method === 'auth.login' || method === 'auth.logout' || method === 'auth.qrPoll');
       }
       return res;
     } finally {
@@ -204,11 +220,28 @@
     });
   }
 
-  async function mkdirOnHost(batchId, relPath) {
+  async function mkdirOnHost(batchId, relPath, signal) {
+    if (signal && signal.aborted) {
+      throw { code: 'ABORTED', message: '已取消发送' };
+    }
     var headers = { 'X-QDL-Relpath': encodeURIComponent(relPath) };
     if (batchId) headers['X-QDL-Batch'] = batchId;
-    var response = await fetch('/api/upload/mkdir', { method: 'POST', headers: headers });
+    var response;
+    try {
+      response = await fetch('/api/upload/mkdir', { method: 'POST', headers: headers, signal: signal });
+    } catch (err) {
+      if ((signal && signal.aborted) || (err && err.name === 'AbortError')) {
+        throw { code: 'ABORTED', message: '已取消发送' };
+      }
+      throw { code: 'NETWORK', message: '无法在主机创建暂存目录' };
+    }
+    if (signal && signal.aborted) {
+      throw { code: 'ABORTED', message: '已取消发送' };
+    }
     var text = await response.text();
+    if (signal && signal.aborted) {
+      throw { code: 'ABORTED', message: '已取消发送' };
+    }
     var data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) {}
     if (!response.ok) {
@@ -262,9 +295,11 @@
     var completed = false;
     try {
       for (var entry of files) {
+        if (abortCtrl && abortCtrl.signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
         var file = entry && entry.file ? entry.file : entry;
         var relPath = entry && entry.relPath ? entry.relPath : (asDirectories && file.webkitRelativePath ? file.webkitRelativePath : '');
         var data = await uploadToHost(file, function (loaded) { progress.value = sent + loaded; }, batchId, relPath, abortCtrl && abortCtrl.signal);
+        if (abortCtrl && abortCtrl.signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
         if ((asDirectories || relPath) && data.rootDir) {
           if (!seenRoots.has(data.rootDir)) {
             seenRoots.add(data.rootDir);
@@ -277,12 +312,14 @@
       }
       for (var dirRel of emptyDirs) {
         if (abortCtrl && abortCtrl.signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
-        var dRes = await mkdirOnHost(batchId, dirRel);
+        var dRes = await mkdirOnHost(batchId, dirRel, abortCtrl && abortCtrl.signal);
+        if (abortCtrl && abortCtrl.signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
         if (dRes && dRes.rootDir && !seenRoots.has(dRes.rootDir)) {
           seenRoots.add(dRes.rootDir);
           paths.push(dRes.rootDir);
         }
       }
+      if (abortCtrl && abortCtrl.signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
       completed = true;
       stagedBatches.set(paths, batchId);
       return paths;
@@ -339,6 +376,21 @@
     });
   }
 
+  function isValidServerAbsolutePath(p) {
+    if (!p || p.indexOf('\0') >= 0) return false;
+    if (serverPlatform === 'windows') {
+      return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+[\\][^\\]+/.test(p);
+    }
+    return /^\//.test(p);
+  }
+
+  function invalidServerPathError(example) {
+    if (serverPlatform === 'windows') {
+      return { code: 'INVALID_ARG', message: '请输入服务器上的绝对路径（例如 C:\\Downloads）' };
+    }
+    return { code: 'INVALID_ARG', message: '请输入服务器上的绝对路径（例如 ' + example + '），不支持 Windows 盘符路径' };
+  }
+
   async function invoke(channel, message) {
     if (channel !== 'qk_call') throw { code: 'UNAVAILABLE', message: 'Web 端不支持这个操作' };
     var method = message.method;
@@ -365,8 +417,8 @@
       if (picked == null) return [];
       picked = picked.trim();
       if (!picked) return [];
-      if (!/^\//.test(picked) && !/^[A-Za-z]:[\\/]/.test(picked)) {
-        throw { code: 'INVALID_ARG', message: '请输入服务器上的绝对路径（例如 /home/user/data）' };
+      if (!isValidServerAbsolutePath(picked)) {
+        throw invalidServerPathError('/home/user/data');
       }
       return [picked];
     }
@@ -375,8 +427,8 @@
       if (dir == null) return null;
       dir = dir.trim();
       if (!dir) return null;
-      if (!/^\//.test(dir) && !/^[A-Za-z]:[\\/]/.test(dir)) {
-        throw { code: 'INVALID_ARG', message: '请输入服务器上的绝对路径（例如 /home/user/Downloads）' };
+      if (!isValidServerAbsolutePath(dir)) {
+        throw invalidServerPathError('/home/user/Downloads');
       }
       return dir;
     }
@@ -392,8 +444,12 @@
           throw { code: 'WEB_ACCESS', message: 'Web 访问凭证已失效，请重新解锁' };
         }
         throw {
-          code: check.status === 403 ? 'ACCOUNT_MISMATCH' : 'NOT_FOUND',
-          message: check.status === 403 ? '该下载属于之前的登录会话，无法在当前会话保存到本机' : '该任务没有可保存到浏览器的下载文件'
+          code: check.status === 403 ? 'ACCOUNT_MISMATCH' : check.status === 409 ? 'FILE_MODIFIED' : 'NOT_FOUND',
+          message: check.status === 403
+            ? '该下载属于之前的登录会话，无法在当前会话保存到本机'
+            : check.status === 409
+              ? '服务端下载文件不完整或已被修改，请重新下载'
+              : '该任务没有可保存到浏览器的下载文件'
         };
       }
       var link = document.createElement('a');
@@ -420,9 +476,10 @@
     return result;
   }
 
-  async function collectDroppedEntries(entries) {
+  async function collectDroppedItems(droppedItems) {
     var files = [];
     var emptyDirs = [];
+    var failedNames = [];
     var hasDirs = false;
     function readBatch(reader) {
       return new Promise(function (resolve, reject) { reader.readEntries(resolve, reject); });
@@ -430,39 +487,83 @@
     function readFile(entry) {
       return new Promise(function (resolve, reject) { entry.file(resolve, reject); });
     }
-    async function walk(entry, prefix) {
+    async function walk(entry, prefix, fallbackFile) {
       if (!entry) return false;
       var rel = prefix ? prefix + '/' + entry.name : entry.name;
       if (entry.isFile) {
-        files.push({ file: await readFile(entry), relPath: prefix ? rel : '' });
+        try {
+          files.push({ file: await readFile(entry), relPath: prefix ? rel : '' });
+        } catch (_) {
+          if (fallbackFile) {
+            files.push({ file: fallbackFile, relPath: prefix ? rel : '' });
+          } else {
+            failedNames.push(rel || entry.name || '未命名文件');
+          }
+        }
         return true;
       }
       if (entry.isDirectory) {
         hasDirs = true;
-        var reader = entry.createReader();
-        var hasChildren = false;
-        while (true) {
-          var batch = await readBatch(reader);
-          if (!batch || !batch.length) break;
-          hasChildren = true;
-          for (var child of batch) await walk(child, rel);
+        try {
+          var reader = entry.createReader();
+          var hasChildren = false;
+          while (true) {
+            var batch = await readBatch(reader);
+            if (!batch || !batch.length) break;
+            hasChildren = true;
+            for (var child of batch) await walk(child, rel, null);
+          }
+          if (!hasChildren) emptyDirs.push(rel);
+        } catch (_) {
+          failedNames.push(rel || entry.name || '未命名目录');
         }
-        if (!hasChildren) emptyDirs.push(rel);
         return true;
       }
+      if (fallbackFile) {
+        files.push({ file: fallbackFile, relPath: prefix ? rel : '' });
+        return true;
+      }
+      failedNames.push(rel || entry.name || '未知项目');
       return false;
     }
-    for (var entry of entries) await walk(entry, '');
-    return { files: files, emptyDirs: emptyDirs, hasDirs: hasDirs };
+    for (var item of droppedItems) {
+      if (item.entry) {
+        await walk(item.entry, '', item.fallbackFile || null);
+      } else if (item.fallbackFile) {
+        files.push({ file: item.fallbackFile, relPath: '' });
+      } else {
+        failedNames.push('不可读项目');
+      }
+    }
+    return { files: files, emptyDirs: emptyDirs, hasDirs: hasDirs, failedNames: failedNames };
   }
 
   window.addEventListener('drop', async function (event) {
-    var items = Array.from(event.dataTransfer && event.dataTransfer.items || []);
-    var entries = items.map(function (it) {
-      return typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null;
-    }).filter(Boolean);
-    var fallbackFiles = Array.from(event.dataTransfer && event.dataTransfer.files || []);
-    if (!entries.length && !fallbackFiles.length) return;
+    var rawItems = Array.from(event.dataTransfer && event.dataTransfer.items || []);
+    var rawFiles = Array.from(event.dataTransfer && event.dataTransfer.files || []);
+    var droppedItems = [];
+    if (rawItems.length) {
+      var fileItems = rawItems.filter(function (it) { return it && it.kind === 'file'; });
+      for (var idx = 0; idx < fileItems.length; idx++) {
+        var it = fileItems[idx];
+        var entry = typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null;
+        var fallbackFile = typeof it.getAsFile === 'function' ? it.getAsFile() : null;
+        if (!fallbackFile && rawFiles.length === fileItems.length) {
+          fallbackFile = rawFiles[idx] || null;
+        }
+        droppedItems.push({ entry: entry, fallbackFile: fallbackFile });
+      }
+      if (!droppedItems.length && rawFiles.length) {
+        for (var fi = 0; fi < rawFiles.length; fi++) {
+          droppedItems.push({ entry: null, fallbackFile: rawFiles[fi] });
+        }
+      }
+    } else if (rawFiles.length) {
+      for (var fj = 0; fj < rawFiles.length; fj++) {
+        droppedItems.push({ entry: null, fallbackFile: rawFiles[fj] });
+      }
+    }
+    if (!droppedItems.length) return;
     event.preventDefault();
     if (typeof window.__qdlCanAcceptFileDrop === 'function' && !window.__qdlCanAcceptFileDrop()) {
       emit('qk:toast', { level: 'info', message: '请先关闭当前弹窗并切回文件列表后再拖拽上传' });
@@ -470,13 +571,22 @@
     }
     var dropTarget = typeof window.__qdlCaptureDropTarget === 'function' ? window.__qdlCaptureDropTarget() : null;
     try {
-      var staged;
-      if (entries.length) {
-        var collected = await collectDroppedEntries(entries);
-        staged = await stage(collected.files, collected.hasDirs, collected.emptyDirs);
-      } else {
-        staged = await stage(fallbackFiles, false);
+      var collected = await collectDroppedItems(droppedItems);
+      if (collected.failedNames.length) {
+        var sample = collected.failedNames.slice(0, 3).join('、') + (collected.failedNames.length > 3 ? ' 等' : '');
+        if (!collected.files.length && !collected.emptyDirs.length) {
+          emit('qk:toast', { level: 'error', message: '无法读取拖入的 ' + collected.failedNames.length + ' 个项目（' + sample + '），请检查权限或改用选择文件上传' });
+          return;
+        }
+        var proceed = typeof window.confirm === 'function'
+          ? window.confirm('有 ' + collected.failedNames.length + ' 个拖入项目无法读取（' + sample + '）。是否继续仅上传其余 ' + (collected.files.length + collected.emptyDirs.length) + ' 个可读项目？')
+          : false;
+        if (!proceed) {
+          emit('qk:toast', { level: 'warn', message: '已取消上传：部分拖入项目无法读取（' + sample + '）' });
+          return;
+        }
       }
+      var staged = await stage(collected.files, collected.hasDirs, collected.emptyDirs);
       if (staged.length) {
         emit('tauri://drag-drop', {
           paths: staged,

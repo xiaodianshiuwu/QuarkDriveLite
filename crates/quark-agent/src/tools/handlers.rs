@@ -62,7 +62,7 @@ impl QuarkTools {
             "list": res.get("list").cloned().unwrap_or(json!([])),
             "total": res.get("total").cloned().unwrap_or(json!(-1)),
             "page": res.get("page").cloned().unwrap_or(json!(page)),
-            "size": size,
+            "size": res.get("size").cloned().unwrap_or(json!(size)),
             "hasMore": res.get("hasMore").cloned().unwrap_or(json!(false)),
             "truncated": requested_size > MAX_PAGE_SIZE,
         });
@@ -132,7 +132,7 @@ impl QuarkTools {
             "filtered_out_on_page": skipped_out_of_scope,
             "scope_check_errors": scope_check_errors,
             "page": res.get("page").cloned().unwrap_or(json!(page)),
-            "size": size,
+            "size": res.get("size").cloned().unwrap_or(json!(size)),
             "hasMore": has_more,
             "truncated": requested_size > MAX_PAGE_SIZE,
             "scope_filtered": true,
@@ -214,6 +214,7 @@ impl QuarkTools {
                             "fid": item.get("fid").cloned().unwrap_or(Value::Null),
                             "name": name, "dir": false,
                             "size": item.get("size").cloned().unwrap_or(json!(0)),
+                            "sizeKnown": item.get("sizeKnown").cloned().unwrap_or(json!(false)),
                             "rel_path": rel, "depth": depth + 1,
                         }));
                         if out.len() >= max_entries {
@@ -278,12 +279,20 @@ impl QuarkTools {
                     continue;
                 }
             }
-            // S01：fail-closed 范围核验——有远端 fid/pdirFid 必须命中 remote_roots；无远端引用时必须命中 local_roots
-            if let Some(rfid) = extract_remote_ref(&t) {
+            // S01 + G20：fail-closed 范围核验——远程引用和本地路径只要存在就必须同时命中对应授权根，两者均缺失时拒绝
+            let remote_ref = extract_remote_ref(&t);
+            let local_refs = extract_local_refs(&t);
+            if remote_ref.is_none() && local_refs.is_empty() {
+                continue;
+            }
+            if let Some(rfid) = remote_ref {
                 if env.scope.remote_roots.is_empty() || env.assert_remote_in_scope(rfid).await.is_err() {
                     continue;
                 }
-            } else if !is_transfer_task_in_local_scope(&t, &local_roots) {
+            }
+            if !local_refs.is_empty()
+                && check_transfer_task_local_scope(&t, &local_roots, false).is_err()
+            {
                 continue;
             }
             filtered.push(ToolEnv::serialize_task(&t));
@@ -390,9 +399,24 @@ impl QuarkTools {
                     env.assert_writable("下载网盘文件到本地工作目录")?;
                     let workdir = Self::resolve_work_dir(env, None)?;
                     let safe_name = Self::safe_download_name(&name, &f);
+                    let size_known = info
+                        .get("sizeKnown")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| info.get("size").and_then(|v| v.as_u64()).is_some_and(|n| n > 0));
+                    let size_val = if size_known {
+                        info.get("size").and_then(|v| v.as_u64()).map(Value::from).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     let accepted = env.transfer_call(
                         "transfer.download",
-                        &json!({ "fids": [f], "localDir": workdir.to_string_lossy(), "names": [safe_name] }),
+                        &json!({
+                            "fids": [f],
+                            "localDir": workdir.to_string_lossy(),
+                            "names": [safe_name],
+                            "sizes": [size_val],
+                            "sizeKnowns": [size_known],
+                        }),
                     ).await?;
                     let ids: Vec<String> = accepted.as_array().map(|arr| {
                         arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
@@ -723,6 +747,8 @@ impl QuarkTools {
         let explicit = optional_string(&a("local_dir"), "local_dir")?;
         let dir = Self::resolve_work_dir(env, explicit.as_deref())?;
         let mut names: Vec<String> = Vec::new();
+        let mut sizes: Vec<Value> = Vec::new();
+        let mut size_knowns: Vec<bool> = Vec::new();
         for fid in &fids {
             let info = env.safe_info(fid).await?;
             if info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -730,10 +756,27 @@ impl QuarkTools {
             }
             let raw_name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
             names.push(Self::safe_download_name(raw_name, fid));
+            let size_known = info
+                .get("sizeKnown")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| info.get("size").and_then(|v| v.as_u64()).is_some_and(|n| n > 0));
+            let size_val = if size_known {
+                info.get("size").and_then(|v| v.as_u64()).map(Value::from).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            sizes.push(size_val);
+            size_knowns.push(size_known);
         }
         let accepted = env.transfer_call(
             "transfer.download",
-            &json!({ "fids": fids, "localDir": dir.to_string_lossy(), "names": names }),
+            &json!({
+                "fids": fids,
+                "localDir": dir.to_string_lossy(),
+                "names": names,
+                "sizes": sizes,
+                "sizeKnowns": size_knowns,
+            }),
         ).await?;
         let task_ids: Vec<String> = accepted.as_array().map(|arr| {
             arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
@@ -1031,14 +1074,22 @@ impl QuarkTools {
             .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该传输任务"))?;
         // 四种动作全部要求写权限：cancel 会删临时文件、中断用户自己的上传。
         env.assert_writable("控制传输任务")?;
-        // S01：fail-closed 范围核验——有远端引用核验 remote_roots；否则核验 local_roots
-        if let Some(rfid) = extract_remote_ref(&before) {
+        // S01 + G20：fail-closed 范围核验——远程引用和本地路径只要存在就必须同时校验；
+        // 下载任务写入本地路径，必须要求可写（rw）授权根覆盖，禁止通过远端引用跳过本地授权检查。
+        let remote_ref = extract_remote_ref(&before);
+        let local_refs = extract_local_refs(&before);
+        if remote_ref.is_none() && local_refs.is_empty() {
+            return Err(AgentToolError::new(AgentError::OutOfScope, "该传输任务不在授权目录范围内"));
+        }
+        if let Some(rfid) = remote_ref {
             if env.scope.remote_roots.is_empty() {
                 return Err(AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录"));
             }
             env.assert_remote_in_scope(rfid).await?;
-        } else if !is_transfer_task_in_local_scope(&before, &env.local_roots()) {
-            return Err(AgentToolError::new(AgentError::OutOfScope, "该传输任务不在授权目录范围内"));
+        }
+        if !local_refs.is_empty() {
+            let require_write = before.get("kind").and_then(|v| v.as_str()) == Some("download");
+            check_transfer_task_local_scope(&before, &env.local_roots(), require_write)?;
         }
         env.transfer_call(&format!("transfer.{action}"), &json!({ "id": task_id })).await?;
         let after = env

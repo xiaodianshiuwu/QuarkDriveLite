@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -64,7 +65,13 @@ fun FilesScreen(
     val clipboardShare by vm.clipboardShare.collectAsState()
 
     var searchOpen by remember { mutableStateOf(false) }
-    var searchDraft by remember { mutableStateOf("") }
+    var searchDraft by remember { mutableStateOf(state.searchQuery) }
+    LaunchedEffect(state.searchQuery) {
+        searchDraft = state.searchQuery
+    }
+    LaunchedEffect(state.isSearchMode) {
+        if (state.isSearchMode) searchOpen = true
+    }
     var showFabMenu by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
@@ -310,6 +317,24 @@ fun FilesScreen(
                                     onLongClick = { vm.toggleSelect(file.fid) },
                                 )
                             }
+                            if (state.hasMore) {
+                                item(key = "load-more", span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (state.loadingMore) {
+                                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            TextButton(onClick = { vm.loadMoreFiles() }) {
+                                                Text("加载更多（已显示 ${state.items.size} / ${state.total}）")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     else -> {
@@ -438,7 +463,7 @@ fun FilesScreen(
                         Text(file.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         val sizeText = if (file.isDir) {
                             val totalBytes = info?.optLong("totalSize", info.optLong("size", 0L)) ?: 0L
-                            val count = info?.optInt("fileCount", info.optInt("count", 0)) ?: 0
+                            val count = info?.optInt("items", info.optInt("fileCount", info.optInt("count", 0))) ?: 0
                             if (totalBytes > 0L || count > 0) "文件夹 · $count 个文件 · ${Formatters.bytes(totalBytes)}" else "文件夹"
                         } else {
                             Formatters.bytes(file.size)
@@ -833,20 +858,40 @@ fun FolderPickerDialog(
     var curFid by remember { mutableStateOf("0") }
     var stack by remember { mutableStateOf(listOf("0" to "全部文件")) }
     var folders by remember { mutableStateOf<List<DriveFile>>(emptyList()) }
+    var page by remember { mutableIntStateOf(1) }
+    var totalEntries by remember { mutableIntStateOf(0) }
+    var fetchedEntries by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    fun load(fid: String) {
+    fun load(fid: String, reset: Boolean = true) {
         scope.launch {
-            loading = true
-            val list = runCatching { vm.repo.listFiles(fid, page = 1, size = 100).first.filter { it.isDir } }
-                .getOrDefault(emptyList())
-            folders = list
+            val targetPage = if (reset) 1 else page + 1
+            if (reset) {
+                loading = true
+                folders = emptyList()
+                page = 1
+                totalEntries = 0
+                fetchedEntries = 0
+            } else {
+                loadingMore = true
+            }
+            val result = runCatching { vm.repo.listFiles(fid, page = targetPage, size = 100) }.getOrNull()
+            if (result != null) {
+                val (batch, total) = result
+                val dirs = batch.filter { it.isDir }
+                folders = if (reset) dirs else (folders + dirs).distinctBy { it.fid }
+                page = targetPage
+                fetchedEntries = if (reset) batch.size else fetchedEntries + batch.size
+                totalEntries = total
+            }
             loading = false
+            loadingMore = false
         }
     }
 
-    LaunchedEffect(curFid) { load(curFid) }
+    LaunchedEffect(curFid) { load(curFid, reset = true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -887,6 +932,19 @@ fun FolderPickerDialog(
                                     curFid = dir.fid
                                 },
                             )
+                        }
+                        if (fetchedEntries < totalEntries) {
+                            item(key = "load-more-dirs") {
+                                Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                                    if (loadingMore) {
+                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        TextButton(onClick = { load(curFid, reset = false) }) {
+                                            Text("加载更多目录")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

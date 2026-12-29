@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import cn.quarkdrive.lite.data.optNonNullString
 import cn.quarkdrive.lite.storage.BackgroundKeepAliveHelper
 import cn.quarkdrive.lite.ui.MainViewModel
 import cn.quarkdrive.lite.ui.theme.QuarkAmber
@@ -39,11 +40,13 @@ fun SettingsScreen(vm: MainViewModel) {
         keepAliveGuide = BackgroundKeepAliveHelper.inspect(context)
     }
 
-    val theme = settings.optString("theme", "system")
-    val fastTransfer = settings.optString("downloadChannel") == "fast"
+    val theme = settings.optNonNullString("theme", "system").ifBlank { "system" }
+    val fastTransfer = settings.optNonNullString("downloadChannel") == "fast"
     val allowHttpTransfer = settings.optBoolean("allowHttpTransfer", false)
     val clipDetect = settings.optBoolean("clipboardShareDetect", true)
-    val parallel = settings.optInt("downloadParallel", 6).coerceIn(1, 32)
+    val downloadStrategy = settings.optNonNullString("downloadStrategy", "auto").ifBlank { "auto" }
+    val parallel = settings.optInt("downloadParallel", 16).coerceIn(1, 24)
+    var parallelDraft by remember(parallel) { mutableFloatStateOf(parallel.toFloat()) }
 
     Scaffold(
         topBar = {
@@ -280,11 +283,45 @@ fun SettingsScreen(vm: MainViewModel) {
                         },
                     )
                     HorizontalDivider()
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text("下载并发连接数：$parallel", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("下载并发策略", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                "auto" to "智能自动",
+                                "parallel" to "手动并发",
+                                "sequential" to "单连接顺序",
+                            ).forEach { (key, label) ->
+                                FilterChip(
+                                    selected = downloadStrategy == key,
+                                    onClick = {
+                                        if (key == "parallel") {
+                                            vm.setDownloadStrategy("parallel", parallelDraft.toInt().coerceIn(1, 24))
+                                        } else {
+                                            vm.setDownloadStrategy(key)
+                                        }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        val isManualParallel = downloadStrategy == "parallel"
+                        val strategyDesc = when (downloadStrategy) {
+                            "parallel" -> "手动并发连接数：${parallelDraft.toInt()}（对新启动的下载任务生效）"
+                            "sequential" -> "当前为单连接顺序模式（固定 1 连接，适合弱网或限流环境）"
+                            else -> "当前为智能自动模式（引擎按文件大小与账号等级自动调整并发；切至「手动并发」可自定义连接数）"
+                        }
+                        Text(
+                            strategyDesc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isManualParallel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Slider(
-                            value = parallel.toFloat(),
-                            onValueChange = { vm.updateSetting("downloadParallel", it.toInt()) },
+                            value = parallelDraft,
+                            onValueChange = { parallelDraft = it },
+                            onValueChangeFinished = {
+                                vm.setDownloadStrategy("parallel", parallelDraft.toInt().coerceIn(1, 24))
+                            },
+                            enabled = isManualParallel,
                             valueRange = 1f..24f,
                             steps = 22,
                         )

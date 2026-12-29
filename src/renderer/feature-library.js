@@ -125,7 +125,7 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                   if (it.url) {
                     button(line, '查看/转存', () => {
                       ui.close();
-                      if (openShareImportModal) openShareImportModal(it.url);
+                      if (openShareImportModal) openShareImportModal({ text: it.url, passcode: it.passcode || '', autoResolve: true });
                     });
                     button(line, '复制链接', () => copyText(it.url, '分享链接'));
                   }
@@ -156,23 +156,47 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
           let crumbs = [{ fid: '2', name: '隐私空间' }];
           let currentFid = '2';
           let unlocked = false;
+          let secretSeq = 0;
+          let secretSeen = new Set();
 
-          async function loadSecretDir(dirFid) {
-            const valid = begin('正在读取隐私空间…');
-            currentFid = dirFid || '2';
+          async function loadSecretDir(dirFid, pageNum, append) {
+            const page = Math.max(1, pageNum || 1);
+            const targetFid = dirFid || '2';
+            const isAppend = !!append && page > 1 && targetFid === currentFid;
+            let valid;
+            if (!isAppend) {
+              secretSeq += 1;
+              secretSeen = new Set();
+              currentFid = targetFid;
+              const myDirSeq = secretSeq;
+              const baseValid = begin('正在读取隐私空间…');
+              valid = () => baseValid() && myDirSeq === secretSeq;
+            } else {
+              const myDirSeq = secretSeq;
+              foot.replaceChildren();
+              status.textContent = '正在加载更多隐私文件…';
+              valid = () => active() && myDirSeq === secretSeq && currentFid === targetFid;
+            }
             try {
-              const res = await API.secret.list({ pdirFid: currentFid, page: 1, size: 100 });
+              const res = await API.secret.list({ pdirFid: currentFid, page: page, size: 100 });
               if (!valid()) return;
               unlocked = true;
               renderSecretControls();
-              const items = Array.isArray(res.list) ? res.list : [];
+              const rawItems = Array.isArray(res.list) ? res.list : [];
+              const items = [];
+              for (const it of rawItems) {
+                const k = String(it && it.fid != null ? it.fid : '');
+                if (k && secretSeen.has(k)) continue;
+                if (k) secretSeen.add(k);
+                items.push(it);
+              }
               for (const it of items) {
                 const secretItem = Object.assign({}, it, { secret: true });
                 const line = row(it.name, [it.dir ? '文件夹' : fmtSize(it.size), when(it.updatedAt)].join('　'));
                 if (it.dir) {
                   button(line, '进入', () => {
                     crumbs = crumbs.concat([{ fid: String(it.fid), name: it.name }]);
-                    loadSecretDir(String(it.fid));
+                    loadSecretDir(String(it.fid), 1, false);
                   });
                 } else if (previewType && previewType(secretItem)) {
                   const pType = previewType(secretItem);
@@ -195,9 +219,13 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                   if (reloadCurrent) reloadCurrent();
                 });
               }
-              status.textContent = items.length
-                ? (crumbs.map(c => c.name).join(' / ') + ' · 共 ' + items.length + ' 项（支持直接播放隐私视频）')
+              const shown = list.children.length;
+              status.textContent = shown
+                ? (crumbs.map(c => c.name).join(' / ') + ' · 已显示 ' + shown + ' 项（支持直接播放隐私视频）')
                 : (crumbs.map(c => c.name).join(' / ') + ' 中暂无文件');
+              if (res.hasMore && items.length > 0) {
+                button(foot, '加载更多', () => loadSecretDir(currentFid, page + 1, true));
+              }
             } catch (e) {
               if (!valid()) return;
               if (e && e.code === 'SECRET_LOCKED') {
@@ -205,7 +233,7 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                 renderUnlockForm('隐私空间已锁定，请输入隐私密码解锁。');
               } else {
                 status.textContent = e.message || '读取隐私空间失败';
-                button(foot, '重试', () => loadSecretDir(currentFid));
+                button(foot, '重试', () => loadSecretDir(currentFid, page, isAppend));
               }
             }
           }
@@ -342,9 +370,10 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
           }).catch(() => {});
         } else if (key === 'deepRecycle') {
           async function loadDeep(pageNum) {
+            const currentPage = Math.max(1, pageNum || 1);
             const valid = begin('正在读取深度回收站记录…');
             try {
-              const res = await request('deepRecycle', { page: pageNum || 1 });
+              const res = await request('deepRecycle', { page: currentPage });
               if (!valid()) return;
               const items = Array.isArray(res.list) ? res.list : [];
               for (const it of items) {
@@ -362,26 +391,33 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                     line.remove();
                     if (reloadCurrent) reloadCurrent();
                   }, 'btn btn-sm btn-primary');
-                  button(line, '彻底清除', async () => {
-                    if (!await confirmDialog({ title: '彻底清除深回收记录', message: '清除「' + it.name + '」后将无法再找回，确认继续？', danger: true }) || !valid()) return;
+                  button(line, '移回回收站', async () => {
+                    if (!await confirmDialog({
+                      title: '移回普通回收站',
+                      message: '确认将「' + it.name + '」从深度回收站移回普通回收站？',
+                      detail: '移回后可在「回收站」中继续还原或彻底删除。',
+                      confirmText: '移回回收站'
+                    }) || !valid()) return;
                     await request('deepRecycleRemove', { recordIds: [it.recordId] });
-                    if (valid()) { toast('ok', '已提交彻底清除任务'); line.remove(); }
+                    if (valid()) { toast('ok', '已提交移回回收站任务'); line.remove(); }
                   });
                 }
               }
-              status.textContent = '深度回收站共 ' + (res.total || items.length) + ' 项' + (res.serviceDisabled ? '（云端恢复服务当前已关闭）' : '');
-              if (res.hasMore) button(foot, '下一页', () => loadDeep((pageNum || 1) + 1));
+              status.textContent = '深度回收站第 ' + currentPage + ' 页 · 共 ' + (res.total || items.length) + ' 项' + (res.serviceDisabled ? '（云端恢复服务当前已关闭）' : '');
+              if (currentPage > 1) button(foot, '上一页', () => loadDeep(currentPage - 1));
+              if (res.hasMore) button(foot, '下一页', () => loadDeep(currentPage + 1));
             } catch (e) {
-              if (valid()) { status.textContent = e.message || '读取深度回收站失败'; button(foot, '重试', () => loadDeep(1)); }
+              if (valid()) { status.textContent = e.message || '读取深度回收站失败'; button(foot, '重试', () => loadDeep(currentPage)); }
             }
           }
           options('刷新列表', () => loadDeep(1));
           loadDeep(1);
         } else if (key === 'seriesView') {
           async function loadSeries(pageNum) {
+            const currentPage = Math.max(1, pageNum || 1);
             const valid = begin('正在读取剧集与合集…');
             try {
-              const res = await request('series', { page: pageNum || 1 });
+              const res = await request('series', { page: currentPage });
               if (!valid()) return;
               const items = Array.isArray(res.list) ? res.list : [];
               for (const s of items) {
@@ -394,10 +430,13 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                   button(line, '打开目录', () => { ui.close(); navigate(String(firstFile.pdirFid), s.title || '剧集目录'); });
                 }
               }
-              status.textContent = items.length ? ('已显示 ' + items.length + ' 个剧集/合集') : '当前账号暂无自动聚合的剧集或合集';
-              if (res.hasMore) button(foot, '下一页', () => loadSeries((pageNum || 1) + 1));
+              status.textContent = items.length
+                ? ('第 ' + currentPage + ' 页 · 已显示 ' + items.length + ' 个剧集/合集')
+                : (currentPage > 1 ? ('第 ' + currentPage + ' 页暂无更多剧集/合集') : '当前账号暂无自动聚合的剧集或合集');
+              if (currentPage > 1) button(foot, '上一页', () => loadSeries(currentPage - 1));
+              if (res.hasMore) button(foot, '下一页', () => loadSeries(currentPage + 1));
             } catch (e) {
-              if (valid()) { status.textContent = e.message || '读取剧集失败'; button(foot, '重试', () => loadSeries(1)); }
+              if (valid()) { status.textContent = e.message || '读取剧集失败'; button(foot, '重试', () => loadSeries(currentPage)); }
             }
           }
           options('刷新', () => loadSeries(1));

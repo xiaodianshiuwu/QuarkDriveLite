@@ -704,11 +704,25 @@ fn preallocate_file_sync(file: &std::fs::File, total: u64) {
 /// the multi-ten-second post-download full-disk rescan on gigabit transfers.
 type WatermarkDigest = (String, String, String, u64);
 
+struct WatermarkState {
+    watermark: u64,
+    closed: bool,
+}
+
 struct WatermarkHasher {
-    tx: Option<std::sync::mpsc::SyncSender<Range<u64>>>,
+    state: Arc<(Mutex<WatermarkState>, std::sync::Condvar)>,
     handle: Option<tokio::task::JoinHandle<Result<WatermarkDigest>>>,
     next_offset: u64,
     total: u64,
+}
+
+impl Drop for WatermarkHasher {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.closed = true;
+            self.state.1.notify_all();
+        }
+    }
 }
 
 impl WatermarkHasher {
@@ -724,8 +738,15 @@ impl WatermarkHasher {
         if total == 0 || (!need_md5 && !need_sha1 && !need_sha256 && !need_crc64) {
             return None;
         }
-        let path = temp.to_path_buf();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Range<u64>>(128);
+        let path = fs_path(temp);
+        let state = Arc::new((
+            Mutex::new(WatermarkState {
+                watermark: 0,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = state.clone();
         let handle = tokio::task::spawn_blocking(move || -> Result<(String, String, String, u64)> {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path).map_err(io_err)?;
@@ -736,13 +757,33 @@ impl WatermarkHasher {
             let active_crypto = (need_md5 as u8) + (need_sha1 as u8) + (need_sha256 as u8);
             let mut buf = vec![0u8; HASH_BUF_CAP];
             let mut cursor = 0u64;
-            while let Ok(range) = rx.recv() {
+            loop {
+                let target = {
+                    let mut guard = worker_state.0.lock().unwrap();
+                    loop {
+                        check(&token)?;
+                        if guard.watermark > cursor {
+                            break guard.watermark;
+                        }
+                        if guard.closed {
+                            break cursor;
+                        }
+                        let (g, _) = worker_state
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(200))
+                            .unwrap();
+                        guard = g;
+                    }
+                };
+                if target == cursor {
+                    break;
+                }
                 check(&token)?;
-                if range.start != cursor || range.end < range.start {
+                if target < cursor || target > total {
                     return Err(err("CONTENT_MISMATCH", "水位线哈希偏移不连续"));
                 }
-                file.seek(SeekFrom::Start(range.start)).map_err(io_err)?;
-                let mut left = range.end - range.start;
+                file.seek(SeekFrom::Start(cursor)).map_err(io_err)?;
+                let mut left = target - cursor;
                 while left > 0 {
                     check(&token)?;
                     let cap = (left as usize).min(buf.len());
@@ -786,7 +827,7 @@ impl WatermarkHasher {
                     }
                     left -= n as u64;
                 }
-                cursor = range.end;
+                cursor = target;
             }
             if cursor != total {
                 return Err(err("CONTENT_MISMATCH", "水位线哈希未覆盖完整文件"));
@@ -799,7 +840,7 @@ impl WatermarkHasher {
             ))
         });
         Some(Self {
-            tx: Some(tx),
+            state,
             handle: Some(handle),
             next_offset: 0,
             total,
@@ -807,28 +848,32 @@ impl WatermarkHasher {
     }
 
     fn advance(&mut self, range: Range<u64>) {
-        if range.start != self.next_offset || range.end <= range.start {
+        if range.start != self.next_offset || range.end <= range.start || range.end > self.total {
             return;
         }
-        if let Some(tx) = self.tx.as_ref() {
-            if tx.send(range.clone()).is_ok() {
-                self.next_offset = range.end;
-            }
+        self.next_offset = range.end;
+        let mut guard = self.state.0.lock().unwrap();
+        if range.end > guard.watermark {
+            guard.watermark = range.end;
+            self.state.1.notify_one();
         }
     }
 
     async fn finish(mut self) -> Result<Option<(String, String, String, u64)>> {
-        drop(self.tx.take());
+        {
+            let mut guard = self.state.0.lock().unwrap();
+            guard.closed = true;
+            self.state.1.notify_all();
+        }
         let Some(handle) = self.handle.take() else {
             return Ok(None);
         };
-        if self.next_offset != self.total {
-            let _ = handle.await;
-            return Ok(None);
-        }
         let res = handle
             .await
             .map_err(|_| err("LOCAL_IO", "水位线校验任务异常退出"))??;
+        if self.next_offset != self.total {
+            return Err(err("CONTENT_MISMATCH", "水位线哈希未覆盖完整文件"));
+        }
         Ok(Some(res))
     }
 }
@@ -1148,6 +1193,18 @@ async fn open_owned_temp(
     .await
     .map_err(|_| err("LOCAL_IO", "打开下载临时文件失败"))??;
     Ok(fs::File::from_std(std_file))
+}
+
+async fn reset_owned_temp_for_multipart(path: &Path, total: u64) -> Result<()> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let file = open_owned_temp_sync(&owned, false, true, true, true)?;
+        file.set_len(total).map_err(io_err)?;
+        preallocate_file_sync(&file, total);
+        Ok(())
+    })
+    .await
+    .map_err(|_| err("LOCAL_IO", "重置下载临时文件失败"))?
 }
 
 /// Parse RFC 1864 Base64 `Content-MD5` response header into 32-char lowercase hex MD5.
@@ -1676,9 +1733,8 @@ pub(crate) async fn run(
                 if info["fid"].as_str() != Some(fid.as_str()) || info["dir"] == true {
                     return Err(err("CONFLICT", "快传文件详情与下载目标不一致"));
                 }
-                info["size"]
-                    .as_u64()
-                    .ok_or_else(|| err("SERVER", "服务端没有返回有效文件大小"))?
+                verified_info_size(&info)
+                    .ok_or_else(|| err("SERVER", "服务端没有返回有效文件大小，请稍后重试"))?
             }
         };
         let name = safe_name(fl.name.as_deref().unwrap_or(&task.name));
@@ -1689,7 +1745,7 @@ pub(crate) async fn run(
         tel.add_link_ms(info_start.elapsed().as_millis() as u64);
         let total = meta
             .size
-            .or_else(|| (task.size > 0).then_some(task.size))
+            .or_else(|| task.size_known.then_some(task.size))
             .ok_or_else(|| err("SERVER", "分享下载链接未返回文件大小"))?;
         let name = safe_name(meta.name.as_deref().unwrap_or(&task.name));
         initial_share_link = Some(meta.url);
@@ -1725,17 +1781,45 @@ pub(crate) async fn run(
         if info["dir"].as_bool().unwrap_or(false) {
             return Err(err("INVALID_ARG", "请进入文件夹选择要下载的文件"));
         }
-        let total = info["size"]
-            .as_u64()
-            .ok_or_else(|| err("SERVER", "服务端没有返回有效文件大小"))?;
-        let name = safe_name(info["name"].as_str().unwrap_or(&task.name));
-        (
-            total,
-            name,
-            info["md5"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-            info["sha1"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-            info["sha256"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-        )
+        let mut md5 = info["md5"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut sha1 = info["sha1"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut sha256 = info["sha256"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut name = safe_name(info["name"].as_str().unwrap_or(&task.name));
+        let total = match verified_info_size(&info) {
+            Some(sz) => sz,
+            None => {
+                // X01: `fs.info` reported an unknown size (`sizeKnown == false` / missing / <0).
+                // Never treat unknown size as a 0-byte file; attempt to resolve a verified size
+                // through the download-link metadata endpoint, or fail cleanly as retryable.
+                match request_link_meta_timed(m, id, &fid, tel, token).await {
+                    Ok(meta) => {
+                        if let Some(sz) = meta.size {
+                            if let Some(n) = meta.name.as_deref() {
+                                name = safe_name(n);
+                            }
+                            if md5.is_none() {
+                                md5 = meta.md5;
+                            }
+                            if sha1.is_none() {
+                                sha1 = meta.sha1;
+                            }
+                            if sha256.is_none() {
+                                sha256 = meta.sha256;
+                            }
+                            initial_share_link = Some(meta.url);
+                            sz
+                        } else {
+                            return Err(err("SERVER", "服务端没有返回有效文件大小，请稍后重试"));
+                        }
+                    }
+                    Err(e) if matches!(e.code.as_str(), "ABORTED" | "NEED_LOGIN") => return Err(e),
+                    Err(_) => {
+                        return Err(err("SERVER", "服务端没有返回有效文件大小，请稍后重试"));
+                    }
+                }
+            }
+        };
+        (total, name, md5, sha1, sha256)
     };
     let initial_fast_link = if active_fast {
         fast_meta.map(|fl| fl.url)
@@ -1874,7 +1958,7 @@ pub(crate) async fn run(
         }
         if published {
             for path in [&cp.target, finished_path] {
-                let lock = format!("{path}.qkreserve");
+                let lock = reserve_lock_path(Path::new(path));
                 if fs::read_to_string(&lock).await.ok().as_deref() == Some(id) {
                     let _ = fs::remove_file(&lock).await;
                 }
@@ -2175,12 +2259,12 @@ pub(crate) async fn run(
                     wm_digests
                 }
                 Err(e) if allow_http80 && e.code == "CONTENT_MISMATCH" => {
-                    // HTTP/80 integrity mismatch: reset partial state and retry cleanly over HTTPS.
+                    // HTTP/80 integrity mismatch: reset partial state safely (symlink-safe +
+                    // preallocated) and retry cleanly over HTTPS while preserving expected_crc64.
                     cp.parts.clear();
-                    cp.expected_crc64 = None;
                     cp.single_prefix_len = 0;
                     cp.single_prefix_sha256.clear();
-                    let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(&temp);
+                    reset_owned_temp_for_multipart(&temp, total).await?;
                     store(m, id, &cp)?;
                     let wm_digests = multipart_with_tel_ex(
                         m,
@@ -2476,21 +2560,45 @@ pub(crate) async fn run(
         return Err(err("CONTENT_MISMATCH", "下载文件长度不符"));
     }
     tel.set_stage("final_hash");
+    // G12: Always flush temp file to durable storage before marking `cp.ready = true`
+    // and publishing, even when inline/watermark hashing already covered all digests.
+    open_owned_temp(&temp, false, true, false, false)
+        .await?
+        .sync_all()
+        .await
+        .map_err(io_err)?;
     let (md5, sha1, sha256) = if let Some(digests) = inline_digest.filter(|d| {
-        (!need_md5 || !d.0.is_empty()) && (!need_sha1 || !d.1.is_empty()) && (!need_sha256 || !d.2.is_empty())
+        (!need_md5 || !d.0.is_empty())
+            && (!need_sha1 || !d.1.is_empty())
+            && (!need_sha256 || !d.2.is_empty())
     }) {
         digests
     } else {
-        open_owned_temp(&temp, false, true, false, false)
-            .await?
-            .sync_all()
-            .await
-            .map_err(io_err)?;
-        if need_md5 || need_sha1 || need_sha256 {
+        let need_crc64 = cp.expected_crc64.is_some();
+        if need_md5 || need_sha1 || need_sha256 || need_crc64 {
             let hash_start = Instant::now();
-            let digests = hash_file_selected(&temp, need_md5, need_sha1, need_sha256, token).await?;
+            let (md5, sha1, sha256, actual_crc64) = hash_file_selected_with_crc64(
+                &temp,
+                need_md5,
+                need_sha1,
+                need_sha256,
+                need_crc64,
+                token,
+            )
+            .await?;
             tel.add_hash_ms(hash_start.elapsed().as_millis() as u64);
-            digests
+            if let Some(expected_crc) = cp.expected_crc64 {
+                if actual_crc64 != expected_crc {
+                    invalidate_failed_digest(&mut cp);
+                    store(m, id, &cp)?;
+                    tel.set_stage("hash_crc64");
+                    return Err(err(
+                        "CONTENT_MISMATCH",
+                        "下载文件 CRC64 校验不符，已保留临时文件。重试将重新获取文件内容",
+                    ));
+                }
+            }
+            (md5, sha1, sha256)
         } else {
             (String::new(), String::new(), String::new())
         }
@@ -2546,8 +2654,22 @@ pub(crate) async fn run(
 }
 type ExpectedDigests = (Option<String>, Option<String>, Option<String>);
 
+fn verified_info_size(info: &serde_json::Value) -> Option<u64> {
+    if info["sizeKnown"].as_bool() == Some(false) {
+        return None;
+    }
+    let size = info["size"].as_u64()?;
+    if size == 0 && info["sizeKnown"].as_bool() != Some(true) {
+        return None;
+    }
+    Some(size)
+}
+
 fn file_digests(info: &serde_json::Value, fid: &str, total: u64) -> Result<ExpectedDigests> {
-    if info["dir"] == true || info["fid"].as_str() != Some(fid) || info["size"].as_u64() != Some(total) {
+    if info["dir"] == true
+        || info["fid"].as_str() != Some(fid)
+        || verified_info_size(info) != Some(total)
+    {
         return Err(err("CONFLICT", "云端文件已改变，请刷新目录后重新下载"));
     }
     let get = |key: &str| info[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -4337,13 +4459,15 @@ async fn multipart_with_tel_ex(
                 if crc64 != expected_crc {
                     shared_link.trip_http80_to_https();
                     cp.parts.clear();
-                    cp.expected_crc64 = None;
-                    let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(temp);
+                    if !allow_http80 {
+                        cp.expected_crc64 = None;
+                    }
+                    reset_owned_temp_for_multipart(temp, cp.total).await?;
                     let _ = store(m, id, cp);
                     return Err(err("CONTENT_MISMATCH", "下载文件 CRC64 校验不符，已重置分片并回退 HTTPS 重试"));
                 }
             }
-            if wm_need_md5 || wm_need_sha1 || wm_need_sha256 {
+            if wm_need_md5 || wm_need_sha1 || wm_need_sha256 || wm_need_crc64 {
                 return Ok(Some((md5, sha1, sha256)));
             }
         }
@@ -5044,6 +5168,17 @@ async fn single_with_tel_ex(
             )
             .await?;
             if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                // G23: distinguish real ETag version drift from CDN 412 rate limit (matching fetch_part_file_ex).
+                if let Some(resp_etag) = response
+                    .headers()
+                    .get("etag")
+                    .and_then(|s| s.to_str().ok())
+                    .and_then(strong_etag)
+                {
+                    if !cp.etag.is_empty() && resp_etag != cp.etag {
+                        return Err(err("CONFLICT", "下载过程中云端文件已改变，未拼接不同版本"));
+                    }
+                }
                 if let Some(tel) = tel {
                     tel.inc_http_412();
                 }
@@ -5134,7 +5269,7 @@ async fn single_with_tel_ex(
             let file = Arc::new(open_owned_temp_sync(temp, false, true, true, true)?);
             let mut md5 = (need_md5 || header_md5.is_some()).then(Md5::new);
             let mut sha1 = need_sha1.then(|| digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY));
-            let mut crc64 = header_crc64.map(|_| Crc64Ecma::new());
+            let mut crc64 = (header_crc64.is_some() || cp.expected_crc64.is_some()).then(Crc64Ecma::new);
             // Always save a strong local digest for recovering an already-written file.
             let mut sha256 = digest::Context::new(&digest::SHA256);
             let body_res = download_body_limited(
@@ -5187,9 +5322,15 @@ async fn single_with_tel_ex(
                     ));
                 }
             }
-            if let (Some(expected_crc), Some(actual_crc)) = (header_crc64, crc64.map(Crc64Ecma::finalize)) {
+            let actual_crc = crc64.map(Crc64Ecma::finalize);
+            if let (Some(expected_crc), Some(actual_crc)) = (header_crc64, actual_crc) {
                 if actual_crc != expected_crc {
                     return Err(err("CONTENT_MISMATCH", "下载响应 CRC64 校验不符"));
+                }
+            }
+            if let (Some(expected_crc), Some(actual_crc)) = (cp.expected_crc64, actual_crc) {
+                if actual_crc != expected_crc {
+                    return Err(err("CONTENT_MISMATCH", "下载文件 CRC64 校验不符"));
                 }
             }
             Ok(Some((
@@ -5276,6 +5417,27 @@ async fn single_with_tel_ex(
                     if fast && consecutive_412 >= 2 {
                         return Err(err("FAST_CDN_412", "快传单流触发 412，切换普通通道"));
                     }
+                    // G23: on standard path, after 2 consecutive 412s probe without If-Match
+                    // to detect genuine cloud file modification (ETag drift) vs CDN rate limit.
+                    if !fast && consecutive_412 == 2 && !cp.etag.is_empty() {
+                        if let Ok(probe_resp) =
+                            send_ex(m, &link, Some((0, 0)), None, token, true, false).await
+                        {
+                            if let Some(new_etag) = probe_resp
+                                .headers()
+                                .get("etag")
+                                .and_then(|s| s.to_str().ok())
+                                .and_then(strong_etag)
+                            {
+                                if new_etag != cp.etag {
+                                    return Err(err(
+                                        "CONFLICT",
+                                        "下载过程中云端文件已改变，未拼接不同版本",
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 } else {
                     consecutive_412 = 0;
                 }
@@ -5338,24 +5500,26 @@ async fn hash_file(path: &Path, token: &CancellationToken) -> Result<(String, St
     hash_file_selected(path, true, true, true, token).await
 }
 
-async fn hash_file_selected(
+async fn hash_file_selected_with_crc64(
     path: &Path,
     need_md5: bool,
     need_sha1: bool,
     need_sha256: bool,
+    need_crc64: bool,
     token: &CancellationToken,
-) -> Result<(String, String, String)> {
-    if !need_md5 && !need_sha1 && !need_sha256 {
-        return Ok((String::new(), String::new(), String::new()));
+) -> Result<(String, String, String, u64)> {
+    if !need_md5 && !need_sha1 && !need_sha256 && !need_crc64 {
+        return Ok((String::new(), String::new(), String::new(), 0));
     }
-    let path = path.to_path_buf();
+    let path = fs_path(path);
     let tok = token.clone();
-    tokio::task::spawn_blocking(move || -> Result<(String, String, String)> {
+    tokio::task::spawn_blocking(move || -> Result<(String, String, String, u64)> {
         use std::io::Read;
         let mut file = std::fs::File::open(&path).map_err(io_err)?;
         let mut md5 = need_md5.then(Md5::new);
         let mut sha1 = need_sha1.then(|| digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY));
         let mut sha256 = need_sha256.then(|| digest::Context::new(&digest::SHA256));
+        let mut crc64 = need_crc64.then(Crc64Ecma::new);
         let active_count = (need_md5 as u8) + (need_sha1 as u8) + (need_sha256 as u8);
         let mut buf = vec![0u8; HASH_BUF_CAP];
         loop {
@@ -5371,6 +5535,9 @@ async fn hash_file_selected(
                     let h2 = sha1.as_mut().map(|h| s.spawn(move || h.update(slice)));
                     if let Some(h) = sha256.as_mut() {
                         h.update(slice);
+                    }
+                    if let Some(c) = crc64.as_mut() {
+                        c.update(slice);
                     }
                     let first = h1.map(|j| j.join());
                     let second = h2.map(|j| j.join());
@@ -5389,16 +5556,33 @@ async fn hash_file_selected(
                 if let Some(h) = sha256.as_mut() {
                     h.update(slice);
                 }
+                if let Some(c) = crc64.as_mut() {
+                    c.update(slice);
+                }
             }
         }
         Ok((
             md5.map(|h| format!("{:x}", h.finalize())).unwrap_or_default(),
             sha1.map(|h| hex::encode(h.finish().as_ref())).unwrap_or_default(),
             sha256.map(|h| hex::encode(h.finish().as_ref())).unwrap_or_default(),
+            crc64.map(Crc64Ecma::finalize).unwrap_or(0),
         ))
     })
     .await
     .map_err(|_| err("LOCAL_IO", "校验下载文件失败"))?
+}
+
+async fn hash_file_selected(
+    path: &Path,
+    need_md5: bool,
+    need_sha1: bool,
+    need_sha256: bool,
+    token: &CancellationToken,
+) -> Result<(String, String, String)> {
+    let (md5, sha1, sha256, _) =
+        hash_file_selected_with_crc64(path, need_md5, need_sha1, need_sha256, false, token)
+            .await?;
+    Ok((md5, sha1, sha256))
 }
 fn validate_owned(task: &Task, cp: &Checkpoint) -> Result<()> {
     if cp.target.is_empty()
@@ -5450,16 +5634,22 @@ fn is_transient_publish_err(e: &quark_core::Error) -> bool {
         )
 }
 
+fn reserve_lock_path(target: &Path) -> PathBuf {
+    fs_path(Path::new(&format!("{}.qkreserve", target.to_string_lossy())))
+}
+
 async fn publish_once(temp: &Path, target: &Path, token: &CancellationToken) -> Result<()> {
     check(token)?;
-    match fs::hard_link(temp, target).await {
+    let source_fs = fs_path(temp);
+    let target_fs = fs_path(target);
+    match fs::hard_link(&source_fs, &target_fs).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(err("CONFLICT", "目标文件已存在，下载没有覆盖它"))
         }
         Err(e) if is_hard_link_fallback_err(&e) => {
-            let source = temp.to_owned();
-            let destination = target.to_owned();
+            let source = source_fs;
+            let destination = target_fs;
             tokio::task::spawn_blocking(move || rename_no_replace(&source, &destination))
                 .await
                 .map_err(|_| err("LOCAL_IO", "发布下载文件失败"))?
@@ -5491,9 +5681,10 @@ async fn publish(temp: &Path, target: &Path, token: &CancellationToken) -> Resul
         return Err(e);
     }
     // Target is already safely published; clean up temporary link best-effort (with short retries for Windows Defender).
-    if fs::try_exists(temp).await.unwrap_or(false) {
+    let temp_fs = fs_path(temp);
+    if fs::try_exists(&temp_fs).await.unwrap_or(false) {
         for attempt in 0..3u64 {
-            match fs::remove_file(temp).await {
+            match fs::remove_file(&temp_fs).await {
                 Ok(()) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(_) if attempt < 2 => {
@@ -5503,7 +5694,7 @@ async fn publish(temp: &Path, target: &Path, token: &CancellationToken) -> Resul
             }
         }
     }
-    let _ = fs::remove_file(format!("{}.qkreserve", target.to_string_lossy())).await;
+    let _ = fs::remove_file(reserve_lock_path(target)).await;
     Ok(())
 }
 // The checkpoint keeps ownership of the original temporary path until publication succeeds.
@@ -5513,8 +5704,10 @@ async fn publish_for_task(
 ) -> Result<()> {
     let original = PathBuf::from(&cp.target);
     let target = original.as_path();
+    let temp_fs = fs_path(temp);
+    let target_fs = fs_path(target);
     if cp.publish_target.take().is_some() { store(manager, id, cp)?; }
-    match publish(temp, target, token).await {
+    match publish(&temp_fs, &target_fs, token).await {
         Ok(()) => return Ok(()),
         Err(e) if e.code == "CONFLICT" => {}
         Err(e) => return Err(e),
@@ -5523,22 +5716,23 @@ async fn publish_for_task(
     loop {
         check(token)?;
         let alternate = reserve(manager, id, dir, name).await?;
+        let alternate_fs = fs_path(&alternate);
         cp.publish_target = Some(alternate.to_string_lossy().into_owned());
         let outcome = match store(manager, id, cp) {
-            Ok(()) => publish(temp, &alternate, token).await,
+            Ok(()) => publish(&temp_fs, &alternate_fs, token).await,
             Err(e) => Err(e),
         };
         if outcome.is_err() {
-            let lock = format!("{}.qkreserve", alternate.to_string_lossy());
+            let lock = reserve_lock_path(&alternate);
             if fs::read_to_string(&lock).await.ok().as_deref() == Some(id) {
-                let _ = fs::remove_file(lock).await;
+                let _ = fs::remove_file(&lock).await;
             }
         }
         match outcome {
             Ok(()) => {
-                let lock = format!("{}.qkreserve", target.to_string_lossy());
+                let lock = reserve_lock_path(target);
                 if fs::read_to_string(&lock).await.ok().as_deref() == Some(id) {
-                    let _ = fs::remove_file(lock).await;
+                    let _ = fs::remove_file(&lock).await;
                 }
                 return manager.update(id, |task| {
                     task.local_path = Some(alternate.to_string_lossy().into_owned());
@@ -5556,14 +5750,14 @@ pub async fn cleanup(task: &Task) -> Result<()> {
         return Ok(());
     }
     validate_owned(task, &cp)?;
-    match fs::remove_file(&cp.temp).await {
+    match fs::remove_file(fs_path(Path::new(&cp.temp))).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_err(e)),
     }
-    let lock = format!("{}.qkreserve", cp.target);
+    let lock = reserve_lock_path(Path::new(&cp.target));
     if fs::read_to_string(&lock).await.ok().as_deref() == Some(&task.id) {
-        match fs::remove_file(lock).await {
+        match fs::remove_file(&lock).await {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(e)),

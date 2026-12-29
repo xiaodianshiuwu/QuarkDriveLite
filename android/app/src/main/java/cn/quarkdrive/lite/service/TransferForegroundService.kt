@@ -11,6 +11,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import cn.quarkdrive.lite.MainActivity
 import cn.quarkdrive.lite.QuarkApplication
@@ -25,6 +26,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Pure formatting snapshot for transfer notifications, kept separate so JVM tests
@@ -114,53 +117,71 @@ class TransferForegroundService : Service() {
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var isInForeground: Boolean = false
+    @Volatile
+    private var latestStartId: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         acquireLocks()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val repo = (application as QuarkApplication).repository
+        latestStartId = startId
+        val app = application as QuarkApplication
+        val repo = app.repository
 
-        val initialNotification = buildActiveNotification(
-            TransferNotificationSnapshot(
-                title = "夸克网盘后台传输中",
-                contentText = "正在同步传输队列…",
-                subText = null,
-                expandedLines = emptyList(),
-                progress = 0,
-                indeterminate = true,
-                isUploadOnly = false,
-            ),
-        )
-        val startedForeground = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    initialNotification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, initialNotification)
+        if (!isInForeground) {
+            val initialNotification = buildActiveNotification(
+                TransferNotificationSnapshot(
+                    title = "夸克网盘后台传输中",
+                    contentText = "正在同步传输队列…",
+                    subText = null,
+                    expandedLines = emptyList(),
+                    progress = 0,
+                    indeterminate = true,
+                    isUploadOnly = false,
+                ),
+            )
+            val startedForeground = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        initialNotification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, initialNotification)
+                }
+                true
+            }.getOrDefault(false)
+
+            if (!startedForeground) {
+                // Android 12+ may reject background FGS start; avoid crashing and stop cleanly.
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
-            true
-        }.getOrDefault(false)
-
-        if (!startedForeground) {
-            // Android 12+ may reject background FGS start; avoid crashing and stop cleanly.
-            stopSelf(startId)
-            return START_NOT_STICKY
+            isInForeground = true
         }
 
         when (intent?.action) {
             ACTION_PAUSE_ALL -> {
+                val pauseStartId = startId
                 monitorJob?.cancel()
                 monitorJob = null
                 serviceScope.launch {
-                    runCatching { repo.transferAction("transfer.pauseAll") }
+                    runCatching {
+                        app.ensureCoreInitialized()
+                        repo.transferAction("transfer.pauseAll")
+                    }
+                    if (latestStartId != pauseStartId) {
+                        // A newer start/resume request superseded this pause request.
+                        return@launch
+                    }
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(
                         DONE_NOTIFICATION_ID,
@@ -170,22 +191,28 @@ class TransferForegroundService : Service() {
                             withResumeAction = true,
                         ),
                     )
+                    isInForeground = false
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopSelf(pauseStartId)
                 }
                 return START_NOT_STICKY
             }
             ACTION_RESUME_ALL -> {
                 serviceScope.launch {
-                    runCatching { repo.transferAction("transfer.resumeAll") }
+                    runCatching {
+                        app.ensureCoreInitialized()
+                        repo.transferAction("transfer.resumeAll")
+                    }
                 }
             }
         }
 
         if (monitorJob?.isActive != true) {
             monitorJob = serviceScope.launch {
+                runCatching { app.ensureCoreInitialized() }
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 var idleTicks = 0
+                var lastWakeRenewAt = SystemClock.elapsedRealtime()
                 val trackedActiveIds = LinkedHashSet<String>()
                 while (isActive) {
                     val tasks = runCatching { repo.syncTransfers(force = false) }.getOrElse { repo.transfers.value }
@@ -215,12 +242,18 @@ class TransferForegroundService : Service() {
                                     )
                                 }
                             }
+                            isInForeground = false
                             stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf()
+                            stopSelf(latestStartId)
                             break
                         }
                     } else {
                         idleTicks = 0
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastWakeRenewAt >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+                            renewWakeLock()
+                            lastWakeRenewAt = now
+                        }
                         val snapshot = TransferNotificationFormatter.formatActive(activeTasks, summary)
                         nm.notify(NOTIFICATION_ID, buildActiveNotification(snapshot))
                     }
@@ -235,10 +268,16 @@ class TransferForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         monitorJob?.cancel()
         monitorJob = null
-        val repo = (application as QuarkApplication).repository
+        val app = application as QuarkApplication
+        val repo = app.repository
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        serviceScope.launch {
-            runCatching { repo.transferAction("transfer.pauseAll") }
+        runBlocking(Dispatchers.IO) {
+            withTimeoutOrNull(3000L) {
+                runCatching {
+                    app.ensureCoreInitialized()
+                    repo.transferAction("transfer.pauseAll")
+                }
+            }
         }
         runCatching {
             nm.notify(
@@ -250,11 +289,14 @@ class TransferForegroundService : Service() {
                 ),
             )
         }
+        isInForeground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
 
     override fun onDestroy() {
+        isRunning = false
+        isInForeground = false
         serviceScope.cancel()
         releaseLocks()
         super.onDestroy()
@@ -265,7 +307,7 @@ class TransferForegroundService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QuarkDriveLite:TransferWake").apply {
                 setReferenceCounted(false)
-                acquire(4 * 60 * 60 * 1000L)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
             }
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             @Suppress("DEPRECATION")
@@ -278,6 +320,12 @@ class TransferForegroundService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
+        }
+    }
+
+    private fun renewWakeLock() {
+        runCatching {
+            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
         }
     }
 
@@ -372,8 +420,15 @@ class TransferForegroundService : Service() {
         const val ACTION_START = "cn.quarkdrive.lite.action.TRANSFER_START"
         const val ACTION_PAUSE_ALL = "cn.quarkdrive.lite.action.TRANSFER_PAUSE_ALL"
         const val ACTION_RESUME_ALL = "cn.quarkdrive.lite.action.TRANSFER_RESUME_ALL"
+        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 30 * 60 * 1000L
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
 
         fun ensureStarted(context: Context) {
+            if (isRunning) return
             val intent = Intent(context, TransferForegroundService::class.java).setAction(ACTION_START)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

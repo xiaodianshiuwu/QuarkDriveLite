@@ -293,7 +293,11 @@ impl AndroidBridge {
             transfers.set_observer(Arc::new(move |sample| obs.record_transfer_sample(sample)));
             tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
 
-            let _ = transfers.call("transfer.list", Value::Null).await;
+            let task_list = transfers
+                .call("transfer.list", Value::Null)
+                .await
+                .unwrap_or(Value::Null);
+            prune_unreferenced_staging_dir(&staging_dir, &task_list);
             let agent = AgentModule::new(core.clone(), transfers.clone());
             let features = FeatureSettings::new(core.clone(), agent.clone(), Surface::Desktop);
             features.restore().await;
@@ -434,17 +438,17 @@ impl AndroidBridge {
     }
 }
 
-fn enrich_preview_urls(state: &BridgeState, result: &mut Value) {
+fn enrich_preview_urls_with(media_port: u16, media_token: &str, result: &mut Value) {
     let Some(ticket) = result.get("ticket").and_then(|v| v.as_str()).map(str::to_owned) else {
         return;
     };
-    let base = format!(
-        "http://127.0.0.1:{}/preview/{}/{}",
-        state.media_port, state.media_token, ticket
-    );
+    let base = format!("http://127.0.0.1:{media_port}/preview/{media_token}/{ticket}");
     if let Some(obj) = result.as_object_mut() {
         obj.insert("mediaBaseUrl".into(), json!(base));
-        if obj.get("hls").and_then(|v| v.as_bool()) == Some(true) {
+        let is_hls = obj.get("source").and_then(|v| v.as_str()) == Some("hls")
+            || obj.get("hls").and_then(|v| v.as_bool()) == Some(true);
+        if is_hls {
+            obj.insert("hls".into(), json!(true));
             obj.insert("mediaUrl".into(), json!(format!("{base}/play.m3u8")));
         } else {
             obj.insert("mediaUrl".into(), json!(base));
@@ -452,7 +456,94 @@ fn enrich_preview_urls(state: &BridgeState, result: &mut Value) {
     }
 }
 
-fn sanitize_android_hub_payload(mut val: Value) -> Value {
+fn enrich_preview_urls(state: &BridgeState, result: &mut Value) {
+    enrich_preview_urls_with(state.media_port, &state.media_token, result);
+}
+
+fn remove_empty_parent_dirs(start: &Path, stop_root: &Path) {
+    let mut cur = start;
+    while cur != stop_root && cur.starts_with(stop_root) {
+        if std::fs::remove_dir(cur).is_err() {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+}
+
+fn collect_referenced_staging_paths(staging_dir: &Path, task_list: &Value) -> std::collections::HashSet<PathBuf> {
+    let mut refs = std::collections::HashSet::new();
+    let canon_root = std::fs::canonicalize(staging_dir).ok();
+    let Some(arr) = task_list.as_array() else {
+        return refs;
+    };
+    for task in arr {
+        if task.get("kind").and_then(|v| v.as_str()) != Some("upload") {
+            continue;
+        }
+        let Some(raw_path) = task.get("localPath").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if raw_path.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(raw_path);
+        if p.starts_with(staging_dir) {
+            refs.insert(p.clone());
+        }
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            if canon_root.as_ref().is_some_and(|r| canon.starts_with(r)) {
+                refs.insert(canon);
+            }
+        }
+    }
+    refs
+}
+
+fn prune_unreferenced_staging_dir(staging_dir: &Path, task_list: &Value) {
+    if !staging_dir.is_dir() {
+        return;
+    }
+    let referenced = collect_referenced_staging_paths(staging_dir, task_list);
+    let mut stack = vec![staging_dir.to_path_buf()];
+    let mut dirs_postorder = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if meta.is_dir() {
+                dirs_postorder.push(path.clone());
+                stack.push(path);
+            } else if meta.is_file() {
+                let keep = referenced.contains(&path)
+                    || std::fs::canonicalize(&path)
+                        .ok()
+                        .is_some_and(|c| referenced.contains(&c));
+                if !keep {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    for dir in dirs_postorder.into_iter().rev() {
+        if dir != staging_dir && dir.starts_with(staging_dir) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+fn sanitize_android_hub_payload(mut val: Value, core_settings: Option<&Value>) -> Value {
     if let Some(obj) = val.as_object_mut() {
         obj.insert("platform".into(), json!("android"));
         obj.insert("surface".into(), json!("android"));
@@ -472,6 +563,54 @@ fn sanitize_android_hub_payload(mut val: Value) -> Value {
             }
         }
         obj.insert("hasUiHotfix".into(), Value::Bool(false));
+
+        // Normalize Hub config/update fields so Kotlin and Rust private overlay stay aligned.
+        if let Some(avail) = obj.get("available").and_then(|v| v.as_bool()) {
+            if !obj.contains_key("configured") {
+                obj.insert("configured".into(), json!(avail));
+            }
+        }
+        if let Some(tel) = obj.get("telemetryOptIn").and_then(|v| v.as_bool()) {
+            if !obj.contains_key("includeTelemetry") {
+                obj.insert("includeTelemetry".into(), json!(tel));
+            }
+        }
+        if let Some(base_url) = obj.get("baseUrl").and_then(|v| v.as_str()).map(str::to_owned) {
+            if obj.get("hubUrl").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                obj.insert("hubUrl".into(), json!(base_url));
+            }
+        }
+        if let Some(release_page) = obj
+            .get("releasePageUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        {
+            if obj
+                .get("releaseUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .is_empty()
+            {
+                obj.insert("releaseUrl".into(), json!(release_page));
+            }
+        }
+        if obj
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            let channel = core_settings
+                .and_then(|s| s.get("updateChannel"))
+                .and_then(|v| v.as_str())
+                .filter(|s| matches!(*s, "stable" | "beta"))
+                .unwrap_or(if VERSION.contains("beta") {
+                    "beta"
+                } else {
+                    "stable"
+                });
+            obj.insert("channel".into(), json!(channel));
+        }
     }
     val
 }
@@ -640,10 +779,7 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
                     {
                         let _ = tokio::fs::remove_file(path).await;
                         if let Some(parent) = path.parent() {
-                            if parent != state.staging_dir && parent.starts_with(&state.staging_dir)
-                            {
-                                let _ = tokio::fs::remove_dir(parent).await;
-                            }
+                            remove_empty_parent_dirs(parent, &state.staging_dir);
                         }
                     }
                 }
@@ -654,15 +790,31 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
                 Value::Null
             })
         }
-        "hub.config" => Ok(sanitize_android_hub_payload(state.hub.config_info(VERSION))),
-        "hub.setOptIn" => Ok(sanitize_android_hub_payload(state.hub.set_opt_in(
-            params["optIn"].as_bool().unwrap_or(false),
-            params["includeTelemetry"] == true,
-            VERSION,
-        )?)),
-        "hub.checkUpdate" => Ok(sanitize_android_hub_payload(
-            state.hub.check_update(VERSION).await?,
-        )),
+        "hub.config" => {
+            let settings = state.core.settings();
+            Ok(sanitize_android_hub_payload(
+                state.hub.config_info(VERSION),
+                Some(&settings),
+            ))
+        }
+        "hub.setOptIn" => {
+            let settings = state.core.settings();
+            Ok(sanitize_android_hub_payload(
+                state.hub.set_opt_in(
+                    params["optIn"].as_bool().unwrap_or(false),
+                    params["includeTelemetry"] == true,
+                    VERSION,
+                )?,
+                Some(&settings),
+            ))
+        }
+        "hub.checkUpdate" => {
+            let settings = state.core.settings();
+            Ok(sanitize_android_hub_payload(
+                state.hub.check_update(VERSION).await?,
+                Some(&settings),
+            ))
+        }
         "hub.downloadUpdate" => {
             let asset_key = params["assetKey"].as_str();
             let local_dir = params["localDir"].as_str();
@@ -992,5 +1144,90 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(b.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn enrich_preview_urls_detects_source_hls_and_bool_hls() {
+        let mut from_source = json!({ "ticket": "tk1", "source": "hls", "mime": "video/mp4" });
+        enrich_preview_urls_with(8080, "tok", &mut from_source);
+        assert_eq!(from_source["hls"], json!(true));
+        assert_eq!(
+            from_source["mediaUrl"],
+            json!("http://127.0.0.1:8080/preview/tok/tk1/play.m3u8")
+        );
+
+        let mut from_flag = json!({ "ticket": "tk2", "hls": true });
+        enrich_preview_urls_with(8080, "tok", &mut from_flag);
+        assert_eq!(from_flag["hls"], json!(true));
+        assert_eq!(
+            from_flag["mediaUrl"],
+            json!("http://127.0.0.1:8080/preview/tok/tk2/play.m3u8")
+        );
+
+        let mut direct_mp4 = json!({ "ticket": "tk3", "source": "mp4" });
+        enrich_preview_urls_with(8080, "tok", &mut direct_mp4);
+        assert_eq!(
+            direct_mp4["mediaUrl"],
+            json!("http://127.0.0.1:8080/preview/tok/tk3")
+        );
+
+        let mut unavailable = json!({ "unavailable": true, "qualities": [] });
+        enrich_preview_urls_with(8080, "tok", &mut unavailable);
+        assert!(unavailable.get("mediaUrl").is_none());
+    }
+
+    #[test]
+    fn hub_payload_sanitization_bridges_overlay_fields_and_channel() {
+        let raw = json!({
+            "available": true,
+            "optIn": true,
+            "telemetryOptIn": true,
+            "telemetryRequired": true,
+            "baseUrl": "https://hub.example.invalid",
+            "releasePageUrl": "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases",
+            "recommendedAssetKey": "windows-x64-portable"
+        });
+        let settings = json!({ "updateChannel": "beta" });
+        let sanitized = sanitize_android_hub_payload(raw, Some(&settings));
+        assert_eq!(sanitized["configured"], json!(true));
+        assert_eq!(sanitized["includeTelemetry"], json!(true));
+        assert_eq!(sanitized["hubUrl"], json!("https://hub.example.invalid"));
+        assert_eq!(
+            sanitized["releaseUrl"],
+            json!("https://github.com/xiaodianshiuwu/QuarkDriveLite/releases")
+        );
+        assert_eq!(sanitized["channel"], json!("beta"));
+        assert!(sanitized["recommendedAssetKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("android-"));
+    }
+
+    #[test]
+    fn staging_cleanup_removes_nested_empty_dirs_and_prunes_unreferenced_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("upload-staging");
+        let keep_file = staging.join("batch-keep/root/sub/keep.bin");
+        let drop_file = staging.join("batch-drop/a/b/c/drop.bin");
+        std::fs::create_dir_all(keep_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(drop_file.parent().unwrap()).unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+        std::fs::write(&drop_file, b"drop").unwrap();
+
+        let tasks = json!([
+            { "id": "u1", "kind": "upload", "localPath": keep_file.to_string_lossy() }
+        ]);
+        prune_unreferenced_staging_dir(&staging, &tasks);
+
+        assert!(staging.is_dir());
+        assert!(keep_file.is_file());
+        assert!(!drop_file.exists());
+        assert!(!staging.join("batch-drop").exists());
+
+        // Now remove the kept file and verify empty ancestor directories up to staging_dir are cleaned.
+        std::fs::remove_file(&keep_file).unwrap();
+        remove_empty_parent_dirs(keep_file.parent().unwrap(), &staging);
+        assert!(staging.is_dir());
+        assert!(!staging.join("batch-keep").exists());
     }
 }

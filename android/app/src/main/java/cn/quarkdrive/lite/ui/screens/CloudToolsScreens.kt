@@ -170,15 +170,34 @@ private fun RecycleBinScreen(state: CloudToolsUiState, vm: MainViewModel) {
                         )
                     }
                 }
+                if (state.recycleHasMore) {
+                    item(key = "recycle-load-more") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (state.loadingMoreRecycle) {
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                            } else {
+                                TextButton(onClick = { vm.loadMoreRecycleBin() }) {
+                                    Text("加载更多（已显示 ${state.recycleItems.size} / ${maxOf(state.recycleTotal, state.recycleItems.size)}）")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     if (confirmClear) {
+        val totalDisplay = maxOf(state.recycleTotal, state.recycleItems.size)
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空回收站？") },
-            text = { Text("清空后云端回收站中的全部文件将永久删除，无法恢复。") },
+            text = { Text("清空后云端回收站中的全部 $totalDisplay 项文件将永久删除，无法恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -196,7 +215,12 @@ private fun RecycleBinScreen(state: CloudToolsUiState, vm: MainViewModel) {
 @Composable
 private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
     val file = state.archiveFile
-    var pwdInput by remember(state.archivePassword) { mutableStateOf(state.archivePassword) }
+    var pwdInput by remember(file?.fid) { mutableStateOf(state.archivePassword) }
+    LaunchedEffect(state.archivePassword) {
+        if (pwdInput != state.archivePassword) {
+            pwdInput = state.archivePassword
+        }
+    }
     var showDestPicker by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -213,7 +237,7 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
                         onClick = { showDestPicker = true },
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
-                        Text("云端解压")
+                        Text("解压整包")
                     }
                 },
             )
@@ -223,14 +247,24 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = pwdInput,
-                    onValueChange = { pwdInput = it },
-                    label = { Text("解压密码（如加密）") },
+                    onValueChange = {
+                        pwdInput = it
+                        vm.updateArchivePassword(it)
+                    },
+                    label = { Text("解压密码（如加密，提交解压时自动带入）") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
                 FilledTonalButton(onClick = {
                     if (file != null) vm.openArchive(file, pwd = pwdInput, path = state.archivePath)
                 }) { Text("解锁浏览") }
+            }
+            if (state.archivePath != "/" && state.archivePath != "0") {
+                Text(
+                    "提示：当前正在浏览压缩包内子目录；点击右上角「解压整包」将解压整个压缩包到选定目标目录。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             if (state.error != null) {
                 Text(state.error, color = QuarkRed, style = MaterialTheme.typography.bodySmall)
@@ -239,7 +273,7 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(state.archiveEntries) { entry ->
+                    items(state.archiveEntries, key = { "${it.path}|${it.name}|${it.isDir}" }) { entry ->
                         ListItem(
                             headlineContent = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = { Text(if (entry.isDir) "目录" else Formatters.bytes(entry.size)) },
@@ -263,11 +297,11 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
     if (showDestPicker) {
         FolderPickerDialog(
             vm = vm,
-            title = "选择解压目标网盘目录",
+            title = "解压整个压缩包到网盘目录",
             onDismiss = { showDestPicker = false },
             onSelected = { destFid ->
                 showDestPicker = false
-                vm.extractCurrentArchive(destFid)
+                vm.extractCurrentArchive(destFid, passwordOverride = pwdInput)
             },
         )
     }
