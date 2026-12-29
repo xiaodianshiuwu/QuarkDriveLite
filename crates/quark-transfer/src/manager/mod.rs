@@ -1581,9 +1581,35 @@ impl TransferManager {
         );
     }
 
-    // A cloud quota failure must not burn through a whole queue of uploads.
-    // Keep other accounts, the opposite direction and running tasks untouched.
+    // A cloud quota failure or fatal local filesystem condition (disk full,
+    // read-only remount EROFS, unwritable directory) must not burn through a
+    // whole queue of pending tasks. Keep other accounts, the opposite direction
+    // and running tasks untouched.
+    #[cfg(test)]
     fn pause_pending_for_capacity(&self, kind: &str, account: Option<&str>) -> usize {
+        let reason = if kind == "upload" {
+            "网盘空间不足，已暂停等待上传的任务"
+        } else {
+            "本地磁盘空间不足，已暂停等待下载的任务"
+        };
+        self.pause_pending_for_fatal_block(kind, account, reason)
+    }
+
+    fn fatal_download_block_reason(error: &Error) -> Option<&'static str> {
+        match error.io_kind.as_deref() {
+            Some("StorageFull") => Some("本地磁盘空间不足，已暂停等待下载的任务"),
+            Some("ReadOnlyFilesystem") => Some("目标磁盘处于只读状态，已暂停等待下载的任务"),
+            Some("PermissionDenied") => Some("目标目录无写入权限，已暂停等待下载的任务"),
+            _ => None,
+        }
+    }
+
+    fn pause_pending_for_fatal_block(
+        &self,
+        kind: &str,
+        account: Option<&str>,
+        reason: &str,
+    ) -> usize {
         let mut paused = 0usize;
         {
             let mut tasks = self
@@ -1596,7 +1622,7 @@ impl TransferManager {
             for t in tasks.iter_mut() {
                 if t.kind == kind && t.status == "pending" && t.account_key.as_deref() == account {
                     t.status = "paused".into();
-                    t.error = Some(if kind == "upload" { "网盘空间不足，已暂停等待上传的任务" } else { "本地磁盘空间不足，已暂停等待下载的任务" }.into());
+                    t.error = Some(reason.to_owned());
                     t.updated_at = ts;
                     t.view_revision = rev;
                     paused += 1;
@@ -1923,17 +1949,26 @@ impl TransferManager {
                     let tel = timing;
                     let started = std::time::Instant::now();
                     let mut outcome_opt: Option<(&'static str, Option<String>)> = None;
-                    let disk_full_download = matches!(
-                        &result,
-                        Err(e) if e.io_kind.as_deref() == Some("StorageFull")
-                    );
+                    let download_block_reason = match &result {
+                        Err(e) => TransferManager::fatal_download_block_reason(e),
+                        Ok(()) => None,
+                    };
                     let quota_full = matches!(&result, Err(e) if e.code == "NO_SPACE");
-                    let mut blocked = None;
+                    let mut blocked: Option<(String, Option<String>, &'static str)> = None;
                     let mut share_blocked: Option<(String, Option<String>, String, String, bool)> = None;
                     let saved_seq = manager.update_returning_seq(&id, |t| {
-                        if t.status == "running" && ((t.kind == "download" && disk_full_download)
-                            || (t.kind == "upload" && quota_full)) {
-                            blocked = Some((t.kind.clone(), t.account_key.clone()));
+                        if t.status == "running" {
+                            if t.kind == "download" {
+                                if let Some(reason) = download_block_reason {
+                                    blocked = Some((t.kind.clone(), t.account_key.clone(), reason));
+                                }
+                            } else if t.kind == "upload" && quota_full {
+                                blocked = Some((
+                                    t.kind.clone(),
+                                    t.account_key.clone(),
+                                    "网盘空间不足，已暂停等待上传的任务",
+                                ));
+                            }
                         }
                         match &result {
                             Ok(()) => {
@@ -2010,8 +2045,8 @@ impl TransferManager {
                         }
                         t.speed = 0;
                     });
-                    if let Some((kind, account)) = blocked {
-                        manager.pause_pending_for_capacity(&kind, account.as_deref());
+                    if let Some((kind, account, reason)) = blocked {
+                        manager.pause_pending_for_fatal_block(&kind, account.as_deref(), reason);
                     }
                     if let Some((pwd_id, account, err_code, hint, clear_ctx)) = share_blocked {
                         manager.pause_pending_for_share(

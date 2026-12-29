@@ -1553,3 +1553,63 @@ fn capped_large_download_flag_gates_engine_bucket_and_clears_cleanly() {
     manager.set_capped_large_download(&id, false);
     assert!(!manager.inner.engine.has_capped_large_download());
 }
+
+#[tokio::test]
+async fn fatal_disk_errors_pause_remaining_pending_downloads_without_touching_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}]))
+        .unwrap();
+    let manager = TransferManager::open(core.clone()).unwrap();
+    manager.inner.started.store(true, Ordering::SeqCst);
+    let account = core.account_key();
+
+    // Verify ReadOnlyFilesystem, StorageFull, and PermissionDenied classify as fatal download blockers
+    let ro_err = err("LOCAL_IO", "目标磁盘处于只读状态").with_io_kind("ReadOnlyFilesystem");
+    let ro_reason = TransferManager::fatal_download_block_reason(&ro_err)
+        .expect("ReadOnlyFilesystem must pause pending download queue");
+    assert!(ro_reason.contains("只读"));
+    assert!(TransferManager::fatal_download_block_reason(
+        &err("LOCAL_IO", "disk full").with_io_kind("StorageFull")
+    )
+    .is_some());
+    assert!(TransferManager::fatal_download_block_reason(
+        &err("LOCAL_IO", "permission denied").with_io_kind("PermissionDenied")
+    )
+    .is_some());
+    assert!(TransferManager::fatal_download_block_reason(
+        &err("LOCAL_IO", "not found").with_io_kind("NotFound")
+    )
+    .is_none());
+
+    let dl_ids = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["d1", "d2", "d3"],
+                "localDir": dir.path(),
+                "sizes": [1024, 2048, 4096]
+            }),
+        )
+        .await
+        .unwrap();
+    // Seed an upload task for the same account so we verify opposite-direction tasks stay pending
+    let mut ul_task = manager.task(dl_ids[0].as_str().unwrap()).unwrap();
+    ul_task.id = "ul-stay-pending".into();
+    ul_task.kind = "upload".into();
+    ul_task.status = "pending".into();
+    manager.inner.tasks.lock().unwrap().push(ul_task);
+
+    let paused = manager.pause_pending_for_fatal_block("download", account.as_deref(), ro_reason);
+    assert_eq!(paused, 3);
+    for id in dl_ids.as_array().unwrap() {
+        let t = manager.task(id.as_str().unwrap()).unwrap();
+        assert_eq!(t.status, "paused");
+        assert_eq!(t.error.as_deref(), Some(ro_reason));
+    }
+    assert_eq!(
+        manager.task("ul-stay-pending").unwrap().status,
+        "pending",
+        "upload tasks must not be paused by a local download disk failure"
+    );
+}
