@@ -4,9 +4,9 @@
  *
  * Modes:
  *   node scripts/verify-linux-compat.mjs --mode web --arch <x64|arm64> --archive <path.tar.gz>
- *   node scripts/verify-linux-compat.mjs --mode deb --package <path.deb> [--max-glibc 2.34] [--max-glibcxx none]
- *   node scripts/verify-linux-compat.mjs --mode rpm --package <path.rpm> [--max-glibc 2.34] [--max-glibcxx none]
- *   node scripts/verify-linux-compat.mjs --mode appimage --package <path.AppImage> [--max-outer-glibc 2.28]
+ *   node scripts/verify-linux-compat.mjs --mode deb [--arch <x64|arm64>] --package <path.deb> [--max-glibc 2.34] [--max-glibcxx none]
+ *   node scripts/verify-linux-compat.mjs --mode rpm [--arch <x64|arm64>] --package <path.rpm> [--max-glibc 2.34] [--max-glibcxx none]
+ *   node scripts/verify-linux-compat.mjs --mode appimage [--arch <x64|arm64>] --package <path.AppImage> [--max-outer-glibc 2.28]
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -137,10 +137,35 @@ function walkFiles(root) {
   return out;
 }
 
-function expectedMachine(arch) {
-  if (arch === 'x64') return 'Advanced Micro Devices X86-64';
-  if (arch === 'arm64') return 'AArch64';
+function archSpec(arch) {
+  const normalized = arch || 'x64';
+  if (normalized === 'x64') {
+    return {
+      arch: 'x64',
+      machine: 'Advanced Micro Devices X86-64',
+      debArch: 'amd64',
+      rpmArch: 'x86_64',
+      multiarch: 'x86_64-linux-gnu',
+      ldLinux: 'ld-linux-x86-64.so.2',
+      baselineLabel: 'Linux x86_64 glibc >= 2.28 (kernel >= 3.2)',
+    };
+  }
+  if (normalized === 'arm64') {
+    return {
+      arch: 'arm64',
+      machine: 'AArch64',
+      debArch: 'arm64',
+      rpmArch: 'aarch64',
+      multiarch: 'aarch64-linux-gnu',
+      ldLinux: 'ld-linux-aarch64.so.1',
+      baselineLabel: 'Linux aarch64 glibc >= 2.28 (kernel >= 3.2)',
+    };
+  }
   throw new Error(`Unsupported arch: ${arch}`);
+}
+
+function expectedMachine(arch) {
+  return archSpec(arch).machine;
 }
 
 function verifyWeb(args) {
@@ -190,6 +215,7 @@ function verifyWeb(args) {
 }
 
 function verifyDeb(args) {
+  const spec = archSpec(args.arch || 'x64');
   const pkg = path.resolve(args.package || '');
   const maxGlibc = args['max-glibc'] || '2.34';
   const maxGlibcxx = args['max-glibcxx'] || 'none';
@@ -198,7 +224,7 @@ function verifyDeb(args) {
   try {
     const arch = run('dpkg-deb', ['-f', pkg, 'Architecture']).trim();
     const depends = run('dpkg-deb', ['-f', pkg, 'Depends']).trim();
-    if (arch !== 'amd64') throw new Error(`DEB: unexpected architecture ${arch}`);
+    if (arch !== spec.debArch) throw new Error(`DEB: unexpected architecture ${arch} (expected ${spec.debArch})`);
     if (!/libwebkit2gtk-4\.1-0/.test(depends) || !/libgtk-3-0/.test(depends)) {
       throw new Error(`DEB: Depends must honestly declare libwebkit2gtk-4.1-0 and libgtk-3-0 (got: ${depends})`);
     }
@@ -209,8 +235,8 @@ function verifyDeb(args) {
     for (const elf of elfs) {
       const info = inspectElf(elf);
       const rel = path.relative(tmp, elf);
-      if (info.machine !== expectedMachine('x64')) {
-        throw new Error(`DEB ${rel}: unexpected arch ${info.machine}`);
+      if (info.machine !== spec.machine) {
+        throw new Error(`DEB ${rel}: unexpected arch ${info.machine} (expected ${spec.machine})`);
       }
       assertSymbolCaps(info, `DEB ${rel}`, { GLIBC: maxGlibc, GLIBCXX: maxGlibcxx });
       if (rel === 'usr/bin/quark-drive-lite-tauri') {
@@ -236,6 +262,7 @@ function verifyDeb(args) {
 }
 
 function verifyRpm(args) {
+  const spec = archSpec(args.arch || 'x64');
   const pkg = path.resolve(args.package || '');
   const maxGlibc = args['max-glibc'] || '2.34';
   const maxGlibcxx = args['max-glibcxx'] || 'none';
@@ -244,7 +271,7 @@ function verifyRpm(args) {
   try {
     const arch = run('rpm', ['-qp', '--qf', '%{ARCH}', pkg]).trim();
     const requires = run('rpm', ['-qp', '--requires', pkg]).trim().split('\n').filter(Boolean);
-    if (arch !== 'x86_64') throw new Error(`RPM: unexpected arch ${arch}`);
+    if (arch !== spec.rpmArch) throw new Error(`RPM: unexpected arch ${arch} (expected ${spec.rpmArch})`);
     if (!requires.includes('libwebkit2gtk-4.1.so.0()(64bit)') || !requires.includes('libgtk-3.so.0()(64bit)')) {
       throw new Error(`RPM: Requires must honestly declare libwebkit2gtk-4.1 and libgtk-3 (got: ${requires.join(', ')})`);
     }
@@ -255,8 +282,8 @@ function verifyRpm(args) {
     for (const elf of elfs) {
       const info = inspectElf(elf);
       const rel = path.relative(tmp, elf);
-      if (info.machine !== expectedMachine('x64')) {
-        throw new Error(`RPM ${rel}: unexpected arch ${info.machine}`);
+      if (info.machine !== spec.machine) {
+        throw new Error(`RPM ${rel}: unexpected arch ${info.machine} (expected ${spec.machine})`);
       }
       assertSymbolCaps(info, `RPM ${rel}`, { GLIBC: maxGlibc, GLIBCXX: maxGlibcxx });
       if (rel === 'usr/bin/quark-drive-lite-tauri') {
@@ -282,11 +309,12 @@ function verifyRpm(args) {
 }
 
 function verifyAppImage(args) {
+  const spec = archSpec(args.arch || 'x64');
   const pkg = path.resolve(args.package || '');
   if (!fs.existsSync(pkg)) throw new Error('Missing AppImage package');
   const outer = inspectElf(pkg);
-  if (outer.machine !== expectedMachine('x64')) {
-    throw new Error(`AppImage outer runtime: unexpected arch ${outer.machine}`);
+  if (outer.machine !== spec.machine) {
+    throw new Error(`AppImage outer runtime: unexpected arch ${outer.machine} (expected ${spec.machine})`);
   }
   if (outer.hasInterp || outer.needed.length > 0) {
     throw new Error(`AppImage outer runtime must be statically linked (interp=${outer.hasInterp}, needed=${outer.needed.join(',')})`);
@@ -307,7 +335,7 @@ function verifyAppImage(args) {
     run('sh', ['-n', appRun]);
     const compatLib = path.join(sq, 'usr/lib-compat');
     const compatExec = path.join(sq, 'usr/libexec-compat/webkit2gtk-4.1');
-    for (const req of ['ld-linux-x86-64.so.2', 'libc.so.6', 'libm.so.6', 'libstdc++.so.6', 'libgcc_s.so.1']) {
+    for (const req of [spec.ldLinux, 'libc.so.6', 'libm.so.6', 'libstdc++.so.6', 'libgcc_s.so.1']) {
       if (!fs.existsSync(path.join(compatLib, req))) {
         throw new Error(`AppImage missing private compat library: usr/lib-compat/${req}`);
       }
@@ -324,7 +352,7 @@ function verifyAppImage(args) {
       const tp = path.join(sq, 'usr/bin', tool);
       if (fs.existsSync(tp) && !isElf(tp)) run('sh', ['-n', tp]);
     }
-    for (const webkitRel of ['usr/lib/x86_64-linux-gnu/webkit2gtk-4.1', 'usr/lib/webkit2gtk-4.1']) {
+    for (const webkitRel of [`usr/lib/${spec.multiarch}/webkit2gtk-4.1`, 'usr/lib/webkit2gtk-4.1']) {
       const wd = path.join(sq, webkitRel);
       if (!fs.existsSync(wd)) continue;
       for (const ent of fs.readdirSync(wd)) {
@@ -344,9 +372,9 @@ function verifyAppImage(args) {
     const bundledNames = new Set();
     const librarySearchDirs = [
       path.join(sq, 'usr/lib'),
-      path.join(sq, 'usr/lib/x86_64-linux-gnu'),
+      path.join(sq, `usr/lib/${spec.multiarch}`),
       path.join(sq, 'usr/lib/webkit2gtk-4.1'),
-      path.join(sq, 'usr/lib/x86_64-linux-gnu/webkit2gtk-4.1'),
+      path.join(sq, `usr/lib/${spec.multiarch}/webkit2gtk-4.1`),
       compatLib,
     ];
     for (const dir of librarySearchDirs) {
@@ -362,8 +390,8 @@ function verifyAppImage(args) {
     for (const elf of elfs) {
       const rel = path.relative(sq, elf);
       const info = inspectElf(elf);
-      if (info.machine !== expectedMachine('x64')) {
-        throw new Error(`AppImage ${rel}: unexpected arch ${info.machine}`);
+      if (info.machine !== spec.machine) {
+        throw new Error(`AppImage ${rel}: unexpected arch ${info.machine} (expected ${spec.machine})`);
       }
       if (rel === 'usr/bin/quark-drive-lite-tauri') {
         if (info.hasDebugOrSymtab) throw new Error(`AppImage ${rel}: retains debug sections or .symtab`);
@@ -388,6 +416,7 @@ function verifyAppImage(args) {
     console.log(JSON.stringify({
       ok: true,
       mode: 'appimage',
+      arch: spec.arch,
       package: path.basename(pkg),
       sizeBytes: fs.statSync(pkg).size,
       outerStatic: true,
@@ -395,7 +424,7 @@ function verifyAppImage(args) {
       compatWrappers: wrappers,
       bundledLibraryClosureComplete: true,
       internalMaxVersions: internalMax,
-      hostBaselineWithCompatLoader: 'Linux x86_64 glibc >= 2.28 (kernel >= 3.2)',
+      hostBaselineWithCompatLoader: spec.baselineLabel,
     }, null, 2));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

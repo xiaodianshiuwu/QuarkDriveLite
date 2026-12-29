@@ -19,10 +19,23 @@ INPUT_APPIMAGE=$(realpath "$1")
 OUTPUT_APPIMAGE=$(realpath -m "$2")
 test -f "$INPUT_APPIMAGE"
 
-if [[ "$(uname -m)" != "x86_64" ]]; then
-  echo "build-compat-appimage.sh currently supports x86_64 Linux build hosts." >&2
-  exit 1
-fi
+HOST_ARCH=$(uname -m)
+case "$HOST_ARCH" in
+  x86_64)
+    MULTIARCH_TRIPLET="x86_64-linux-gnu"
+    LD_LINUX_NAME="ld-linux-x86-64.so.2"
+    APPIMAGETOOL_ARCH="x86_64"
+    ;;
+  aarch64)
+    MULTIARCH_TRIPLET="aarch64-linux-gnu"
+    LD_LINUX_NAME="ld-linux-aarch64.so.1"
+    APPIMAGETOOL_ARCH="aarch64"
+    ;;
+  *)
+    echo "build-compat-appimage.sh supports x86_64 and aarch64 Linux build hosts (got: $HOST_ARCH)." >&2
+    exit 1
+    ;;
+esac
 
 WORK=$(mktemp -d)
 cleanup() { rm -rf "$WORK"; }
@@ -47,7 +60,7 @@ fi
 # Find a real file path for a system shared library on Ubuntu 22.04 build host.
 resolve_host_lib() {
   local name="$1" candidate
-  for dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64; do
+  for dir in "/lib/${MULTIARCH_TRIPLET}" "/usr/lib/${MULTIARCH_TRIPLET}" /lib64 /usr/lib64 /lib /usr/lib; do
     candidate="$dir/$name"
     if [[ -e "$candidate" ]]; then
       realpath "$candidate"
@@ -73,7 +86,7 @@ copy_lib() {
 # Core private runtime: dynamic loader, glibc family, C++ & GCC runtime.
 # These are placed strictly in usr/lib-compat/ (never added to exported LD_LIBRARY_PATH).
 CORE_COMPAT_LIBS=(
-  ld-linux-x86-64.so.2
+  "$LD_LINUX_NAME"
   libc.so.6
   libm.so.6
   libmvec.so.1
@@ -96,7 +109,7 @@ for lib in "${CORE_COMPAT_LIBS[@]}"; do
   copy_lib "$lib" || true
 done
 
-for req in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libstdc++.so.6 libgcc_s.so.1; do
+for req in "$LD_LINUX_NAME" libc.so.6 libm.so.6 libstdc++.so.6 libgcc_s.so.1; do
   if [[ ! -f "$COMPAT_LIB/$req" ]]; then
     echo "Missing required core compat library: $req" >&2
     exit 1
@@ -105,7 +118,7 @@ done
 
 # Ensure WebKitGTK 4.1 helper processes and TLS/pixbuf plugins are present.
 WEBKIT_LIBEXEC=""
-for cand in /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1 /usr/libexec/webkit2gtk-4.1; do
+for cand in "/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1" /usr/libexec/webkit2gtk-4.1; do
   if [[ -d "$cand" ]]; then
     WEBKIT_LIBEXEC="$cand"
     break
@@ -113,7 +126,7 @@ for cand in /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1 /usr/libexec/webkit2gtk-4.1
 done
 
 # Locate bundled or host WebKit helper directory.
-REAL_WEBKIT_DIR="$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1"
+REAL_WEBKIT_DIR="$APPDIR/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1"
 if [[ ! -d "$REAL_WEBKIT_DIR" ]]; then
   REAL_WEBKIT_DIR="$APPDIR/usr/lib/webkit2gtk-4.1"
 fi
@@ -128,7 +141,7 @@ if [[ ! -d "$REAL_WEBKIT_DIR" ]]; then
 fi
 
 # Bundle GIO TLS module (libgiognutls.so) so HTTPS inside WebKitGTK works on legacy hosts.
-HOST_GIO_MODULES="/usr/lib/x86_64-linux-gnu/gio/modules"
+HOST_GIO_MODULES="/usr/lib/${MULTIARCH_TRIPLET}/gio/modules"
 APP_GIO_MODULES="$APPDIR/usr/lib/gio/modules"
 mkdir -p "$APP_GIO_MODULES"
 if [[ -d "$HOST_GIO_MODULES" ]]; then
@@ -149,7 +162,7 @@ if [[ -d /usr/share/glib-2.0/schemas && ! -f "$APPDIR/usr/share/glib-2.0/schemas
 fi
 
 # Bundle gdk-pixbuf loaders (SVG/PNG/JPEG) so icons render cleanly without matching host loader ABI.
-HOST_PIXBUF_DIR=$(find /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 -maxdepth 2 -type d -name loaders 2>/dev/null | head -n 1 || true)
+HOST_PIXBUF_DIR=$(find "/usr/lib/${MULTIARCH_TRIPLET}/gdk-pixbuf-2.0" -maxdepth 2 -type d -name loaders 2>/dev/null | head -n 1 || true)
 APP_PIXBUF_LOADERS="$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders"
 if [[ -n "$HOST_PIXBUF_DIR" ]]; then
   mkdir -p "$APP_PIXBUF_LOADERS"
@@ -157,7 +170,7 @@ if [[ -n "$HOST_PIXBUF_DIR" ]]; then
 fi
 
 # Bundle minimal gconv modules for UTF-8 / GB18030 / ISO-8859-1 conversions under private glibc.
-HOST_GCONV="/usr/lib/x86_64-linux-gnu/gconv"
+HOST_GCONV="/usr/lib/${MULTIARCH_TRIPLET}/gconv"
 if [[ -d "$HOST_GCONV" ]]; then
   mkdir -p "$APPDIR/usr/lib-compat/gconv"
   cp -fL "$HOST_GCONV/gconv-modules"* "$APPDIR/usr/lib-compat/gconv/" 2>/dev/null || true
@@ -184,9 +197,9 @@ for sandbox_tool in bwrap xdg-dbus-proxy; do
 HERE=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
 APPDIR=\$(cd "\$HERE/../.." && pwd)
 if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
-  exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
+  exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
     --inhibit-rpath "" \\
-    --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib-compat" \\
+    --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib-compat" \\
     "\$HERE/$sandbox_tool.real" "\$@"
 fi
 for sys_bin in "/usr/bin/$sandbox_tool" "/bin/$sandbox_tool"; do
@@ -194,9 +207,9 @@ for sys_bin in "/usr/bin/$sandbox_tool" "/bin/$sandbox_tool"; do
     exec "\$sys_bin" "\$@"
   fi
 done
-exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
+exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
   --inhibit-rpath "" \\
-  --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib-compat" \\
+  --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib-compat" \\
   "\$HERE/$sandbox_tool.real" "\$@"
 STWRAP
       chmod 755 "$APPDIR/usr/bin/$sandbox_tool"
@@ -211,7 +224,7 @@ done
 if copy_lib libEGL_mesa.so.0; then
   copy_lib libglapi.so.0 || true
   DRI_SRC=""
-  for cand in /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so /usr/lib64/dri/swrast_dri.so; do
+  for cand in "/usr/lib/${MULTIARCH_TRIPLET}/dri/swrast_dri.so" /usr/lib64/dri/swrast_dri.so /usr/lib/dri/swrast_dri.so; do
     if [[ -e "$cand" ]]; then DRI_SRC=$(realpath "$cand"); break; fi
   done
   if [[ -n "$DRI_SRC" ]]; then
@@ -230,19 +243,22 @@ fi
 # except those in the host-ABI-safe allowlist (graphics drivers, etc. — and on legacy
 # software-rendered compat mode we even bundle cairo/harfbuzz/freetype/fontconfig/X11 client
 # libs if they are missing or require glibc > 2.28 on older hosts).
-python3 - "$APPDIR" <<'PY'
+python3 - "$APPDIR" "$MULTIARCH_TRIPLET" <<'PY'
 import os, re, shutil, subprocess, sys
 
 appdir = sys.argv[1]
+multiarch = sys.argv[2]
 usr_lib = os.path.join(appdir, "usr", "lib")
 compat_lib = os.path.join(appdir, "usr", "lib-compat")
 search_dirs = [
     usr_lib,
     compat_lib,
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib/x86_64-linux-gnu",
+    f"/lib/{multiarch}",
+    f"/usr/lib/{multiarch}",
     "/lib64",
     "/usr/lib64",
+    "/lib",
+    "/usr/lib",
 ]
 
 def find_host(name):
@@ -254,9 +270,9 @@ def find_host(name):
 
 compat_search_dirs = [
     usr_lib,
-    os.path.join(usr_lib, "x86_64-linux-gnu"),
+    os.path.join(usr_lib, multiarch),
     os.path.join(usr_lib, "webkit2gtk-4.1"),
-    os.path.join(usr_lib, "x86_64-linux-gnu", "webkit2gtk-4.1"),
+    os.path.join(usr_lib, multiarch, "webkit2gtk-4.1"),
     compat_lib,
 ]
 
@@ -347,9 +363,9 @@ while [ "\$APPDIR" != "/" ] && [ ! -d "\$APPDIR/usr/lib-compat" ]; do
   APPDIR=\$(dirname -- "\$APPDIR")
 done
 if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
-  exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
+  exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
     --inhibit-rpath "" \\
-    --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
+    --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
     "\$HERE/$base.real" "\$@"
 fi
 exec "\$HERE/$base.real" "\$@"
@@ -360,9 +376,9 @@ INPLACE
 #!/bin/sh
 HERE=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
 APPDIR=\$(cd "\$HERE/../../.." && pwd)
-exec "\$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \\
+exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
   --inhibit-rpath "" \\
-  --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/x86_64-linux-gnu:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
+  --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
   "\$APPDIR/$REL_WEBKIT_DIR/$base.real" "\$@"
 WRAPPER
   chmod 755 "$COMPAT_EXEC/$base"
@@ -402,7 +418,7 @@ else
   # 2. Check host libstdc++.so.6 exposes GLIBCXX_3.4.30 (required by bundled WebKitGTK/ICU).
   if [ "$need_compat" -eq 0 ]; then
     found_cxx=0
-    for cand in /lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /lib64/libstdc++.so.6 /usr/lib64/libstdc++.so.6; do
+    for cand in /lib/__MULTIARCH_TRIPLET__/libstdc++.so.6 /usr/lib/__MULTIARCH_TRIPLET__/libstdc++.so.6 /lib64/libstdc++.so.6 /usr/lib64/libstdc++.so.6 /lib/libstdc++.so.6 /usr/lib/libstdc++.so.6; do
       if [ -r "$cand" ]; then
         if grep -q 'GLIBCXX_3\.4\.30' "$cand" 2>/dev/null; then
           found_cxx=1
@@ -418,7 +434,7 @@ else
   # 3. Check minimal hosts missing libwayland-client.so.0 (bundled inside usr/lib-compat/).
   if [ "$need_compat" -eq 0 ]; then
     found_wl=0
-    for cand in /lib/x86_64-linux-gnu/libwayland-client.so.0 /usr/lib/x86_64-linux-gnu/libwayland-client.so.0 /lib64/libwayland-client.so.0 /usr/lib64/libwayland-client.so.0; do
+    for cand in /lib/__MULTIARCH_TRIPLET__/libwayland-client.so.0 /usr/lib/__MULTIARCH_TRIPLET__/libwayland-client.so.0 /lib64/libwayland-client.so.0 /usr/lib64/libwayland-client.so.0 /lib/libwayland-client.so.0 /usr/lib/libwayland-client.so.0; do
       if [ -e "$cand" ]; then
         found_wl=1
         break
@@ -514,7 +530,7 @@ if [ "$is_cli_only" -eq 0 ] && [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] &
   if mkdir -p "$cache_dir" 2>/dev/null && chmod 700 "$cache_dir" 2>/dev/null; then
     cache_file="$cache_dir/loaders_${mount_tag}.cache"
     cache_tmp="$cache_file.$$"
-    if "$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \
+    if "$APPDIR/usr/lib-compat/__LD_LINUX_NAME__" \
       --inhibit-rpath "" \
       --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib-compat" \
       "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders"/*.so \
@@ -534,15 +550,19 @@ fi
 export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export GTK_PATH="$APPDIR/usr/lib/gtk-3.0"
 
-exec "$APPDIR/usr/lib-compat/ld-linux-x86-64.so.2" \
+exec "$APPDIR/usr/lib-compat/__LD_LINUX_NAME__" \
   --inhibit-rpath "" \
-  --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu:$APPDIR/usr/lib/webkit2gtk-4.1:$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1:$APPDIR/usr/lib-compat" \
+  --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__:$APPDIR/usr/lib/webkit2gtk-4.1:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__/webkit2gtk-4.1:$APPDIR/usr/lib-compat" \
   "$APPDIR/usr/bin/quark-drive-lite-tauri" "$@"
 APPRUN
+sed -i \
+  -e "s|__MULTIARCH_TRIPLET__|${MULTIARCH_TRIPLET}|g" \
+  -e "s|__LD_LINUX_NAME__|${LD_LINUX_NAME}|g" \
+  "$APPDIR/AppRun"
 chmod 755 "$APPDIR/AppRun"
 
 # Copy gdk-pixbuf-query-loaders so loaders.cache can be built using the bundled ABI at runtime.
-for ql in /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders /usr/bin/gdk-pixbuf-query-loaders; do
+for ql in "/usr/lib/${MULTIARCH_TRIPLET}/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders" /usr/bin/gdk-pixbuf-query-loaders; do
   if [[ -x "$ql" ]]; then
     cp -fL "$ql" "$APPDIR/usr/bin/gdk-pixbuf-query-loaders"
     chmod 755 "$APPDIR/usr/bin/gdk-pixbuf-query-loaders"
@@ -555,7 +575,7 @@ APPIMAGETOOL=""
 if command -v appimagetool >/dev/null 2>&1; then
   APPIMAGETOOL=$(command -v appimagetool)
 else
-  for cand in "$HOME/.cache/tauri/appimagetool-x86_64.AppImage" "$HOME/.cache/tauri/"*appimagetool*; do
+  for cand in "$HOME/.cache/tauri/appimagetool-${APPIMAGETOOL_ARCH}.AppImage" "$HOME/.cache/tauri/"*appimagetool*; do
     if [[ -f "$cand" ]]; then
       APPIMAGETOOL="$cand"
       break
@@ -563,8 +583,8 @@ else
   done
 fi
 if [[ -z "$APPIMAGETOOL" ]]; then
-  APPIMAGETOOL="$WORK/appimagetool-x86_64.AppImage"
-  curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$APPIMAGETOOL"
+  APPIMAGETOOL="$WORK/appimagetool-${APPIMAGETOOL_ARCH}.AppImage"
+  curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGETOOL_ARCH}.AppImage" -o "$APPIMAGETOOL"
 fi
 chmod +x "$APPIMAGETOOL"
 
@@ -574,6 +594,6 @@ chmod a+rx "$APPDIR/AppRun" "$APPDIR/AppRun.native" "$COMPAT_EXEC"/*
 
 # Download static type-2 AppImage runtime if available or let appimagetool use its embedded static runtime.
 mkdir -p "$(dirname "$OUTPUT_APPIMAGE")"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUTPUT_APPIMAGE"
+ARCH="$APPIMAGETOOL_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUTPUT_APPIMAGE"
 chmod 755 "$OUTPUT_APPIMAGE"
 echo "Built Universal Smart-Loader AppImage: $OUTPUT_APPIMAGE ($(du -h "$OUTPUT_APPIMAGE" | cut -f1))"

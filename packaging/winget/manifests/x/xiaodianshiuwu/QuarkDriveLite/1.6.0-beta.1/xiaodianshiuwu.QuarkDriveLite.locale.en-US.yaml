@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: xiaodianshiuwu.QuarkDriveLite
+PackageVersion: 1.6.0-beta.1
+PackageLocale: en-US
+Publisher: xiaodianshiuwu
+PublisherUrl: https://github.com/xiaodianshiuwu
+PublisherSupportUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/issues
+Author: xiaodianshiuwu
+PackageName: Quark Drive Lite
+PackageUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite
+License: AGPL-3.0-only
+LicenseUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSE
+ShortDescription: Lightweight native Quark Cloud Drive client built with Tauri 2 and Rust
+Description: Quark Drive Lite is a fast, ad-free, low-memory native desktop client for Quark Cloud Drive built with Tauri 2 and Rust, featuring a high-speed concurrent transfer engine, online media and document preview, direct share link downloads, private vault, offline downloads, and cloud archive extraction.
+Tags:
+- quark
+- cloud-drive
+- tauri
+- rust
+ReleaseNotesUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1
+ManifestType: locale
+ManifestVersion: 1.6.0

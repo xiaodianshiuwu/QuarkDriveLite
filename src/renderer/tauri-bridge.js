@@ -52,7 +52,8 @@
       scheduleProfileMove: method('app.scheduleProfileMove'),
       openView: method('app.openView'),
       onOpenView: function (cb) { return listen('qk:open-view', cb); },
-      onSettingsSync: function (cb) { return listen('qk:settings-sync', cb); }
+      onSettingsSync: function (cb) { return listen('qk:settings-sync', cb); },
+      onFullscreenChange: function (cb) { return listen('qk:fullscreen-changed', cb); }
     },
     onToast: function (cb) { return listen('qk:toast', cb); },
     onTransferUpdate: function (cb) { return listen('qk:transfer-update', cb); }

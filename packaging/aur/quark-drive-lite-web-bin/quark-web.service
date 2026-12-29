@@ -1,0 +1,50 @@
+[Unit]
+Description=Quark Drive Lite Headless Web Server
+Documentation=https://github.com/xiaodianshiuwu/QuarkDriveLite
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quark-web
+Group=quark-web
+WorkingDirectory=/var/lib/quark-drive-lite-web
+StateDirectory=quark-drive-lite-web
+StateDirectoryMode=0700
+Environment=QK_PROFILE_DIR=/var/lib/quark-drive-lite-web
+Environment=QDL_WEB_DOWNLOAD_DIR=/var/lib/quark-drive-lite-web/downloads
+Environment=QDL_WEB_BIND=127.0.0.1
+Environment=QDL_WEB_PORT=8787
+EnvironmentFile=-/etc/quark-drive-lite-web/env
+ExecStart=/usr/bin/quark-web
+Restart=on-failure
+RestartSec=5s
+UMask=0027
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/quark-drive-lite-web
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

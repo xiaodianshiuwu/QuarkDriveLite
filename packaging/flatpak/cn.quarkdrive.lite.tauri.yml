@@ -1,21 +1,18 @@
-# Reference Flatpak Manifest (Evaluation Artifact — NOT published in release.yml)
+# Official Flatpak Manifest for Quark Drive Lite (AGPL-3.0-only)
 #
-# Purpose:
-#   Documents a clean isolated-runtime Flatpak packaging option for legacy Linux
-#   desktops (e.g., Kylin V10 SP1, UOS 20, Ubuntu 20.04, Debian 10/11, Rocky/Alma 8–9)
-#   where system libwebkit2gtk-4.1 is unavailable.
+# Supports both x86_64 and aarch64 Linux desktops via isolated org.gnome.Platform//47
+# runtime (ideal for SteamOS, Fedora Silverblue/Kinoite, Endless OS, and legacy
+# desktops lacking system libwebkit2gtk-4.1).
 #
-# Tradeoffs vs Universal Smart-Loader AppImage (primary Linux portable release):
-#   + Cleanest desktop sandboxing and Mesa/GPU runtime isolation via org.gnome.Platform.
-#   - Requires end users to have Flatpak installed and access to Flathub (or a large
-#     offline .flatpak bundle / OSTree repo mirror), which is frequently unavailable
-#     on airgapped or enterprise Kylin/UOS desktops.
-#   - Does not support existing AppImage in-place Ed25519 self-update flow; updates
-#     must go through a Flatpak repository.
+# Local build example (requires flatpak-builder + org.gnome.Platform/Sdk//47
+# and org.freedesktop.Sdk.Extension.rust-stable//24.08):
+#   cargo vendor --locked vendor
+#   flatpak-builder --user --install --force-clean build-flatpak \
+#     packaging/flatpak/cn.quarkdrive.lite.tauri.yml
 #
-# Note: Build requires offline vendored Cargo/npm sources (flatpak-builder forbids
-# network during build) plus authorized proprietary engine staging if building an
-# official package. Public source builds compile the AGPL-3.0-only public stub.
+# Note: flatpak-builder disables network inside the sandbox; ensure Cargo crates
+# are vendored (`cargo vendor --locked`) with a `.cargo/config.toml` pointing to
+# `vendor/` before running offline builds (e.g. Flathub submission).
 
 id: cn.quarkdrive.lite.tauri
 runtime: org.gnome.Platform
@@ -23,7 +20,6 @@ runtime-version: '47'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-  - org.freedesktop.Sdk.Extension.node20
 command: quark-drive-lite-tauri
 
 finish-args:
@@ -31,9 +27,11 @@ finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
+  - --socket=pulseaudio
   - --device=dri
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.FileManager1
+  - --talk-name=org.freedesktop.portal.Desktop
   - --filesystem=xdg-download
   - --filesystem=xdg-documents
 
@@ -41,14 +39,33 @@ modules:
   - name: quark-drive-lite
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node20/bin
+      append-path: /usr/lib/sdk/rust-stable/bin
       env:
         CARGO_HOME: /run/build/quark-drive-lite/cargo
+        CARGO_TARGET_DIR: /run/build/quark-drive-lite/target
     build-commands:
-      # Replace with vendored offline cargo/npm steps when generating a Flathub/OSTree bundle.
-      - cargo build --release --offline --locked -p quark-drive-lite-tauri
-      - install -Dm755 target/release/quark-drive-lite-tauri /app/bin/quark-drive-lite-tauri
+      - cargo build --release --offline --locked --manifest-path src-tauri/Cargo.toml
+      - install -Dm755 /run/build/quark-drive-lite/target/release/quark-drive-lite-tauri /app/bin/quark-drive-lite-tauri
+      - ln -s quark-drive-lite-tauri /app/bin/quark-drive-lite
+      - install -Dm644 LICENSE /app/share/licenses/cn.quarkdrive.lite.tauri/LICENSE
+      - install -Dm644 src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/cn.quarkdrive.lite.tauri.png
       - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/cn.quarkdrive.lite.tauri.png
+      - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256@2/apps/cn.quarkdrive.lite.tauri.png
+      - install -Dm644 packaging/linux/cn.quarkdrive.lite.tauri.metainfo.xml /app/share/metainfo/cn.quarkdrive.lite.tauri.metainfo.xml
+      - |
+        install -Dm644 /dev/stdin /app/share/applications/cn.quarkdrive.lite.tauri.desktop <<'DESKTOP'
+        [Desktop Entry]
+        Name=Quark Drive Lite
+        Name[zh_CN]=夸克网盘极简版
+        Comment=Lightweight native Quark Cloud Drive client
+        Comment[zh_CN]=夸克网盘极简客户端
+        Exec=quark-drive-lite-tauri %U
+        Icon=cn.quarkdrive.lite.tauri
+        Terminal=false
+        Type=Application
+        Categories=Utility;Network;FileTransfer;
+        StartupWMClass=quark-drive-lite-tauri
+        DESKTOP
     sources:
       - type: dir
         path: ../..

@@ -49,7 +49,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Verify Rust transfer & Android bridge unit tests
         run: cargo test -p quark-transfer --lib
@@ -63,7 +63,7 @@ jobs:
           node scripts/stage-official-engine.mjs --preflight
           node scripts/stage-official-engine.mjs
 
-      - name: Build Android universal APK (arm64-v8a + armeabi-v7a, API 26-35) & verify gates
+      - name: Build Android universal APK (arm64-v8a + armeabi-v7a + x86_64, API 26-35) & verify gates
         env:
           QDL_ANDROID_KEYSTORE_B64: ${{ secrets.QDL_ANDROID_KEYSTORE_B64 }}
           QDL_ANDROID_KEYSTORE_PATH: ${{ secrets.QDL_ANDROID_KEYSTORE_PATH }}
@@ -83,7 +83,7 @@ jobs:
             echo "ERROR: Official Android release keystore is required (configure QDL_ANDROID_KEYSTORE_B64)."
             exit 1
           fi
-          node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a --release --test
+          node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a,x86_64 --release --test
           mkdir -p dist-release
           version=$(grep -E 'versionName\s*=\s*"' android/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           apk="android/app/build/outputs/apk/release/app-release.apk"

@@ -29,6 +29,9 @@ const auditedPackages = [
   ['linux-x64-deb', 'Linux-x64.deb'],
   ['linux-x64-rpm', 'Linux-x64.rpm'],
   ['linux-x64-appimage-github', 'Linux-x64.AppImage'],
+  ['linux-arm64-deb', 'Linux-arm64.deb'],
+  ['linux-arm64-rpm', 'Linux-arm64.rpm'],
+  ['linux-arm64-appimage-github', 'Linux-arm64.AppImage'],
   ['linux-x64-web-github', 'Linux-x64-Web.tar.gz'],
   ['linux-arm64-web-github', 'Linux-arm64-Web.tar.gz'],
 ].map(([key, suffix]) => {

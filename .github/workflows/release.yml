@@ -307,7 +307,13 @@ jobs:
   build-linux:
     environment: official-build
     needs: release-source
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x64, deb_arch: amd64, rpm_arch: x86_64, docker_platform: linux/amd64 }
+          - { os: ubuntu-22.04-arm, arch: arm64, deb_arch: arm64, rpm_arch: aarch64, docker_platform: linux/arm64 }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -334,18 +340,19 @@ jobs:
         env:
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-          BUILD_RECEIPT: dist-release/build-inputs-linux-x64.sha256
+          BUILD_RECEIPT: dist-release/build-inputs-linux-${{ matrix.arch }}.sha256
         run: node scripts/stage-official-engine.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
         env:
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
-      - name: Build Linux DEB, RPM & AppImage
+      - name: Build Linux DEB, RPM & AppImage (${{ matrix.arch }})
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           APPIMAGE_EXTRACT_AND_RUN: '1'
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
+          ARCH: ${{ matrix.arch }}
         run: |
           npm run build -- -- --locked --features proprietary-engine
           mkdir -p dist-release
@@ -357,22 +364,26 @@ jobs:
           test "${#deb[@]}" -eq 1
           test "${#rpm[@]}" -eq 1
           test "${#appimage[@]}" -eq 1
-          cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.deb"
-          cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
-          bash scripts/build-compat-appimage.sh "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
-          chmod +x "dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
-      - name: Verify ELF ABI, symbol versions, recursive closure and Linux container matrix
+          cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.deb"
+          cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.rpm"
+          bash scripts/build-compat-appimage.sh "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
+          chmod +x "dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
+      - name: Verify ELF ABI, symbol versions, recursive closure and Linux container matrix (${{ matrix.arch }})
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+          DOCKER_PLATFORM: ${{ matrix.docker_platform }}
         run: |
           version=$(node -p "require('./package.json').version")
-          deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.deb"
-          rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.rpm"
-          image="$PWD/dist-release/QuarkDriveLite-$version-Linux-x64.AppImage"
-          node scripts/verify-linux-compat.mjs --mode deb --package "$deb" --max-glibc 2.34 --max-glibcxx none
-          node scripts/verify-linux-compat.mjs --mode rpm --package "$rpm" --max-glibc 2.34 --max-glibcxx none
-          node scripts/verify-linux-compat.mjs --mode appimage --package "$image"
-          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.deb"
+          rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.rpm"
+          image="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
+          node scripts/verify-linux-compat.mjs --mode deb --arch "$ARCH" --package "$deb" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode rpm --arch "$ARCH" --package "$rpm" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode appimage --arch "$ARCH" --package "$image"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$DEB_ARCH"
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           package=$(dpkg-deb -f "$deb" Package)
           sudo apt-get install -y "$deb"
@@ -384,7 +395,7 @@ jobs:
           sudo apt-get remove -y "$package"
           test ! -e /usr/bin/quark-drive-lite-tauri
           test ! -e "$desktop"
-          test "$(rpm -qp --qf '%{ARCH}' "$rpm")" = x86_64
+          test "$(rpm -qp --qf '%{ARCH}' "$rpm")" = "$RPM_ARCH"
           test "$(rpm -qp --qf '%{NAME}' "$rpm")" = quark-drive-lite
           test "$(rpm -qp --qf '%{VERSION}' "$rpm" | tr '~' '-')" = "$version"
           rpm -qp --requires "$rpm" | grep -qx 'libwebkit2gtk-4.1.so.0()(64bit)'
@@ -392,12 +403,14 @@ jobs:
           rpm -qlp "$rpm" | grep -qx '/usr/bin/quark-drive-lite-tauri'
           rpm -qlp "$rpm" | grep -qE '/usr/share/applications/.*[.]desktop$'
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
-          bash scripts/linux-compat-container-test.sh appimage ubuntu:20.04 linux/amd64 "$image" 0
-          bash scripts/linux-compat-container-test.sh appimage debian:11 linux/amd64 "$image" 0
-          bash scripts/linux-compat-container-test.sh appimage debian:10 linux/amd64 "$image" 0
-          bash scripts/linux-compat-container-test.sh appimage rockylinux:9 linux/amd64 "$image" 0
-          bash scripts/linux-compat-container-test.sh deb debian:12 linux/amd64 "$deb"
-          bash scripts/linux-compat-container-test.sh rpm fedora:41 linux/amd64 "$rpm"
+          bash scripts/linux-compat-container-test.sh appimage ubuntu:20.04 "$DOCKER_PLATFORM" "$image" 0
+          bash scripts/linux-compat-container-test.sh appimage debian:11 "$DOCKER_PLATFORM" "$image" 0
+          if [ "$ARCH" = x64 ]; then
+            bash scripts/linux-compat-container-test.sh appimage debian:10 "$DOCKER_PLATFORM" "$image" 0
+            bash scripts/linux-compat-container-test.sh appimage rockylinux:9 "$DOCKER_PLATFORM" "$image" 0
+          fi
+          bash scripts/linux-compat-container-test.sh deb debian:12 "$DOCKER_PLATFORM" "$deb"
+          bash scripts/linux-compat-container-test.sh rpm fedora:41 "$DOCKER_PLATFORM" "$rpm"
       - name: Scrub private source tree from runner workspace
         if: always()
         run: |
@@ -405,7 +418,7 @@ jobs:
           git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-linux-x64
+          name: release-linux-${{ matrix.arch }}
           path: dist-release/
           if-no-files-found: error
 
@@ -423,7 +436,7 @@ jobs:
           - os: macos-15-intel
             arch: x64
             binary_arch: x86_64
-            bundles: app
+            bundles: app,dmg
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -653,7 +666,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - name: Verify required official release inputs
         env:
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
@@ -665,7 +678,7 @@ jobs:
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-android.sha256
         run: node scripts/stage-official-engine.mjs
-      - name: Build Android universal APK (arm64-v8a + armeabi-v7a, API 26–35) & verify alignment
+      - name: Build Android universal APK (arm64-v8a + armeabi-v7a + x86_64, API 26–35) & verify alignment
         env:
           QDL_ANDROID_KEYSTORE_B64: ${{ secrets.QDL_ANDROID_KEYSTORE_B64 }}
           QDL_ANDROID_KEYSTORE_PATH: ${{ secrets.QDL_ANDROID_KEYSTORE_PATH }}
@@ -685,7 +698,7 @@ jobs:
             echo "ERROR: Official Android release keystore is required (configure QDL_ANDROID_KEYSTORE_B64)."
             exit 1
           fi
-          node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a --release --test
+          node scripts/build-android.mjs --abi arm64-v8a,armeabi-v7a,x86_64 --release --test
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           apk="android/app/build/outputs/apk/release/app-release.apk"
@@ -743,8 +756,8 @@ jobs:
         run: |
           shopt -s nullglob
           receipts=(all-artifacts/build-inputs-*.sha256)
-          if [ "${#receipts[@]}" -ne 7 ]; then
-            echo 'Expected build input checksums from all seven builders.'
+          if [ "${#receipts[@]}" -ne 8 ]; then
+            echo "Expected build input checksums from all eight builders (got ${#receipts[@]})."
             exit 1
           fi
           cp "${receipts[0]}" BUILD_INPUTS.sha256
@@ -795,13 +808,17 @@ jobs:
             ['Windows 10/11 (x64) 便携版', `QuarkDriveLite-${ver}-Windows-x64-Portable.zip`, 'UTF-8 编码兼容，解压即运行，无需安装'],
             ['macOS Apple Silicon (arm64)', `QuarkDriveLite-${ver}-macOS-arm64.dmg`, '磁盘镜像安装版，拖入「应用程序」即可使用'],
             ['macOS Apple Silicon (arm64)', `QuarkDriveLite-${ver}-macOS-arm64.zip`, '压缩包版，解压即用，支持应用内原位升级'],
-            ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.zip`, 'Intel 芯片 Mac 压缩包版，解压后拖入「应用程序」'],
+            ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.dmg`, 'Intel 芯片 Mac 磁盘镜像安装版，拖入「应用程序」即可使用'],
+            ['macOS Intel (x64)', `QuarkDriveLite-${ver}-macOS-x64.zip`, 'Intel 芯片 Mac 压缩包版，解压后拖入「应用程序」，支持应用内原位升级'],
             ['Linux x64 (Ubuntu 22.04+ / Debian 12+)', `QuarkDriveLite-${ver}-Linux-x64.deb`, '需系统 `libwebkit2gtk-4.1-0` 与 `libgtk-3-0`（`glibc ≥ 2.34`）；`sudo apt install ./QuarkDriveLite-' + ver + '-Linux-x64.deb`'],
             ['Linux x64 (Fedora 36+ 等)', `QuarkDriveLite-${ver}-Linux-x64.rpm`, '需系统 `webkit2gtk4.1` 与 `gtk3`（`glibc ≥ 2.34`）；Rocky/Alma 8–9 无 4.1 库，请改用通用 AppImage 或静态 Web 版'],
             ['Linux x64 (通用智能便携版)', `QuarkDriveLite-${ver}-Linux-x64.AppImage`, '双模式加载器（`glibc ≥ 2.28`）：现代系统走原生 GPU 加速，麒麟 V10 SP1 / UOS / Ubuntu 20.04 / Debian 10–11 / Rocky 8–9 自动切换内置隔离兼容运行时'],
+            ['Linux ARM64 (Ubuntu 22.04+ / Debian 12+)', `QuarkDriveLite-${ver}-Linux-arm64.deb`, '原生 ARM64 桌面（树莓派 5 / 飞腾 / 鲲鹏 / Asahi Linux）；需 `libwebkit2gtk-4.1-0`、`libgtk-3-0`'],
+            ['Linux ARM64 (Fedora 36+ 等)', `QuarkDriveLite-${ver}-Linux-arm64.rpm`, '原生 ARM64 桌面 RPM 包；需 `webkit2gtk4.1`、`gtk3`'],
+            ['Linux ARM64 (通用智能便携版)', `QuarkDriveLite-${ver}-Linux-arm64.AppImage`, 'ARM64 双模式加载器（`glibc ≥ 2.28`），现代系统原生加速，旧系统自动切换内置隔离运行时'],
             ['Linux x64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容 Alpine / 麒麟 / UOS / Debian 10+ / Rocky 8+'],
             ['Linux ARM64 (静态 Web · 任意发行版)', `QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz`, '`musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine'],
-            ['Android 8.0–16 (arm64 + armv7 通用版)', `QuarkDriveLite-${ver}-Android-universal.apk`, '16KB 页对齐原生 Jetpack Compose + Rust 引擎，支持新版 A1 界面、通知栏实时传输进度与国产 ROM 一键后台保活指引'],
+            ['Android 8.0–16 (arm64 + armv7 + x86_64 通用版)', `QuarkDriveLite-${ver}-Android-universal.apk`, '16KB 页对齐原生 Jetpack Compose + Rust 引擎（兼容真机 / WSA / ChromeOS / Waydroid），支持新版 A1 界面、通知栏实时传输进度与国产 ROM 一键后台保活指引'],
           ];
           const expectedFiles = new Set([...rows.map((row) => row[1]), 'SHA256SUMS.txt']);
           const missing = [...expectedFiles].filter((file) => !files.includes(file) ||
@@ -868,17 +885,20 @@ jobs:
           fs.writeFileSync('release-notes.md', releaseBody, 'utf8');
           fs.writeFileSync('hub-changelog.txt', section.slice(0, 8000), 'utf8');
           EOF
-      - name: Generate audited AUR PKGBUILD & .SRCINFO for this release
+      - name: Generate audited packaging manifests (AUR, Homebrew, Winget, Scoop)
         env:
           TAG_NAME: ${{ needs.release-source.outputs.tag }}
         run: |
           ver=$(node -p "require('./package.json').version")
-          deb_sha=$(sha256sum "all-artifacts/QuarkDriveLite-${ver}-Linux-x64.deb" | awk '{print $1}')
-          node scripts/update-aur-pkgbuild.mjs \
+          today=$(date -u +%Y-%m-%d)
+          node scripts/sync-packaging-manifests.mjs \
             --version "$ver" \
             --tag "$TAG_NAME" \
-            --deb-sha256 "$deb_sha" \
-            --out-dir aur-release
+            --date "$today" \
+            --sha256sums all-artifacts/SHA256SUMS.txt \
+            --out-dir packaging-release
+          mkdir -p aur-release
+          cp -a packaging-release/aur/. aur-release/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: audited-release
@@ -886,6 +906,7 @@ jobs:
           path: |
             all-artifacts/
             aur-release/
+            packaging-release/
             BUILD_INPUTS.sha256
             release-notes.md
             hub-changelog.txt
@@ -956,7 +977,7 @@ jobs:
           TAG_NAME: ${{ needs.release-source.outputs.tag }}
         run: |
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME")
-          for suffix in Linux-x64.rpm Linux-x64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
+          for suffix in Linux-x64.rpm Linux-x64.AppImage Linux-arm64.rpm Linux-arm64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
             asset="QuarkDriveLite-${TAG_NAME#v}-$suffix"
             digest="sha256:$(sha256sum "all-artifacts/$asset" | cut -d ' ' -f 1)"
             size=$(stat -c %s "all-artifacts/$asset")

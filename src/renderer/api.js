@@ -246,6 +246,9 @@
       },
       onSettingsSync: function (cb) {
         return subscribe([['app', 'onSettingsSync'], ['on', 'qk:settings-sync']], cb);
+      },
+      onFullscreenChange: function (cb) {
+        return subscribe([['app', 'onFullscreenChange'], ['on', 'qk:fullscreen-changed']], cb);
       }
     },
 

@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>quark-drive-lite</Name>
+  <Repository>ghcr.io/xiaodianshiuwu/quark-drive-lite:latest</Repository>
+  <Registry>https://github.com/xiaodianshiuwu/QuarkDriveLite/pkgs/container/quark-drive-lite</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/xiaodianshiuwu/QuarkDriveLite/issues</Support>
+  <Project>https://github.com/xiaodianshiuwu/QuarkDriveLite</Project>
+  <Overview>Quark Drive Lite (夸克网盘极简版) — 轻量级原生 Rust 夸克网盘无桌面 Web 服务端（AGPL-3.0-only）。内置高并发分片传输引擎、断点续传、云端工具与流式媒体预览；采用 QCK2 AES-256-GCM 加密会话与严格同源校验。首次启动若未设置自定义 QDL_WEB_ACCESS_KEY，访问密钥会自动生成在 /data/web-access.key 并在容器日志中打印一次。</Overview>
+  <Category>Cloud: Tools: Network:Web</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/main/packaging/docker/unraid/quark-drive-lite.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/main/docs/assets/app-icon.png</Icon>
+  <ExtraParams>--stop-timeout 25</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebUI Port" Target="8787" Default="8787" Mode="tcp" Description="quark-web HTTP WebUI 端口（容器内默认监听 0.0.0.0:8787，健康检查路径 /healthz）" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="Appdata Directory (/data)" Target="/data" Default="/mnt/user/appdata/quark-drive-lite" Mode="rw" Description="加密会话、配置、断点、上传暂存与 web-access.key 目录（容器启动时自动收紧为 0700；务必位于本地 cache/array，不要放在 SMB/NFS 共享上）" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/quark-drive-lite</Config>
+  <Config Name="Downloads Directory (/downloads)" Target="/downloads" Default="/mnt/user/downloads/quark" Mode="rw" Description="默认下载保存目录（对应 QDL_WEB_DOWNLOAD_DIR=/downloads，仅调整顶层挂载点属主，不会递归扫描已有媒体库）" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/downloads/quark</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="运行用户 UID（Unraid 标准 nobody 用户为 99）" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="运行用户组 GID（Unraid 标准 users 组为 100）" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Timezone (TZ)" Target="TZ" Default="Asia/Shanghai" Mode="" Description="容器时区，例如 Asia/Shanghai" Type="Variable" Display="always" Required="false" Mask="false">Asia/Shanghai</Config>
+  <Config Name="Web Access Key (QDL_WEB_ACCESS_KEY)" Target="QDL_WEB_ACCESS_KEY" Default="" Mode="" Description="可选：自定义 Web 访问密钥（16–128 位非空白可见 ASCII）；留空则自动生成 64 位十六进制密钥保存于 /data/web-access.key" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Allowed Hosts (QDL_WEB_ALLOWED_HOSTS)" Target="QDL_WEB_ALLOWED_HOSTS" Default="" Mode="" Description="可选：允许访问的域名或局域网 IP 白名单（逗号分隔，例如 unraid.local,192.168.1.100,quark.example.com）；配置反向代理时强烈建议填写" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Print Access Key on Startup (QDL_WEB_PRINT_KEY)" Target="QDL_WEB_PRINT_KEY" Default="" Mode="" Description="可选：设为 0 禁止在容器日志打印自动生成的访问密钥；留空时仅在未设置 QDL_WEB_ACCESS_KEY 的情况下打印一次" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

@@ -128,38 +128,34 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 
 | Platform | Package | Install / Run Notes |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | Per-user NSIS installer, no admin privileges required, in-app signed updates |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | Portable archive with rollback-safe in-place updates |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | Drag into `Applications`; supports in-place updates |
-| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Extract and drag into `Applications` |
-| **Linux x64 (Ubuntu 22.04+ / Debian 12+)** | `QuarkDriveLite-<ver>-Linux-x64.deb` | Requires GTK 3 & WebKitGTK 4.1 (`glibc >= 2.34`): `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
-| **Linux x64 (Fedora 36+)** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | Requires `gtk3` & `webkit2gtk4.1` (`glibc >= 2.34`); on Rocky/Alma 8–9 use the Universal AppImage or static Web build |
-| **Arch Linux / Manjaro (AUR)** | [`packaging/aur/`](packaging/aur/) | Official `quark-drive-lite-bin` (prebuilt binary) and `quark-drive-lite` (source build) `PKGBUILD` + `.SRCINFO` (`makepkg -si`) |
-| **Linux x64 (Universal Smart AppImage)** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled runtime on older systems such as Ubuntu 20.04 and Debian 10–11 |
-| **Docker / NAS (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | Minimal Alpine multi-arch image wrapping static musl `quark-web` with `PUID`/`PGID`, custom access key, host allowlist & `/healthz`; see [`docker-compose.yml`](docker-compose.yml) |
-| **Linux x64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (tested in Alpine, Debian 10 and Rocky 8 containers): `tar -xzf ... && ./quark-web` |
-| **Linux ARM64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (Raspberry Pi / ARM servers / Alpine): `tar -xzf ... && ./quark-web` |
-| **Android 8.0–16 (Universal APK)** | `QuarkDriveLite-<ver>-Android-universal.apk` | Native Jetpack Compose + shared Rust core (`arm64-v8a` + `armeabi-v7a`, 16KB aligned), A1 modern UI, real-time notification progress bar & 1-tap OEM keep-alive guide |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | Per-user NSIS installer, no admin privileges required, in-app signed updates; [**Winget**](packaging/winget/) manifests included |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | Portable archive with rollback-safe in-place updates; [**Scoop**](packaging/scoop/) manifest included |
+| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | Borderless Overlay titlebar, drag into `Applications`, in-place updates & [**Homebrew Cask**](packaging/homebrew/) |
+| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.dmg` / `.zip` | Borderless Overlay titlebar, DMG or ZIP archive, in-place updates & [**Homebrew Cask**](packaging/homebrew/) |
+| **Linux x64 / ARM64 (Debian / Ubuntu)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.deb` | Native x86_64 & ARM64 (Raspberry Pi 5 / Asahi Linux); requires GTK 3 & WebKitGTK 4.1 (`glibc >= 2.34`) |
+| **Linux x64 / ARM64 (Fedora / RHEL)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.rpm` | Native x86_64 & ARM64 RPM (`gtk3` & `webkit2gtk4.1`); on Rocky/Alma 8–9 use the Universal AppImage or static Web build |
+| **Linux x64 / ARM64 (Universal AppImage)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled isolated runtime on legacy systems |
+| **Arch Linux / Flatpak / NixOS** | [`packaging/aur/`](packaging/aur/) · [`packaging/flatpak/`](packaging/flatpak/) · [`flake.nix`](flake.nix) | Official AUR packages (`quark-drive-lite-bin`, `quark-drive-lite`, `quark-drive-lite-web-bin`), Flatpak + AppStream, Nix Flake & NixOS module |
+| **Docker / NAS / Reverse Proxy (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | Multi-arch Alpine image with [`docker-compose.yml`](docker-compose.yml), Unraid template, Podman & Nginx/Caddy/Traefik templates; see [`docs/DOCKER_AND_NAS.md`](docs/DOCKER_AND_NAS.md) |
+| **Linux x64 / ARM64 (Static musl Web & Systemd)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies; includes [`install-quark-web.sh`](packaging/systemd/install-quark-web.sh) hardened systemd installer |
+| **Android 8.0–16 (Universal 3-ABI APK)** | `QuarkDriveLite-<ver>-Android-universal.apk` | Native Jetpack Compose + shared Rust core (`arm64-v8a` + `armeabi-v7a` + `x86_64`, 16KB aligned, supports phones, WSA, ChromeOS & Waydroid) + [**Obtainium**](packaging/android/) config |
 
 <details>
-<summary>Docker / Docker Compose & Arch Linux (AUR) Quick Start</summary>
+<summary>Package Managers, Docker / NAS & Systemd Quick Start</summary>
 
-#### Docker Compose (`linux/amd64` & `linux/arm64`)
 ```bash
-# Use the bundled docker-compose.yml (use :beta for prereleases, or uncomment `build: .` to build from source)
-docker compose up -d
-# Show the auto-generated access key (or set QDL_WEB_ACCESS_KEY to a 16–128 char ASCII secret)
-docker compose logs -f quark-drive-lite
-```
-> Environment variables: `QDL_WEB_BIND` (`0.0.0.0` in Docker, `127.0.0.1` by default on bare metal), `QDL_WEB_PORT` (`8787`), `QDL_WEB_ACCESS_KEY`, `QDL_WEB_ALLOWED_HOSTS`, `QDL_WEB_DOWNLOAD_DIR` (`/downloads`), `PUID`/`PGID`.
+# Docker Compose (linux/amd64 & linux/arm64; full NAS & reverse-proxy guide in docs/DOCKER_AND_NAS.md)
+docker compose up -d && docker compose logs -f quark-drive-lite
 
-#### Arch Linux / Manjaro / EndeavourOS (AUR `PKGBUILD`)
-```bash
-# Prebuilt binary package (recommended)
-cd packaging/aur/quark-drive-lite-bin && makepkg -si
+# Bare-metal Linux hardened systemd installer (auto-detects x86_64 / aarch64 & verifies SHA256SUMS.txt)
+sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787
 
-# Or build from AGPL-3.0 source (x86_64 & aarch64)
-cd packaging/aur/quark-drive-lite && makepkg -si
+# macOS Homebrew Cask / Windows Winget & Scoop / Arch AUR / Nix Flake
+brew install --cask --no-quarantine ./packaging/homebrew/Casks/quark-drive-lite.rb
+winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/1.6.0-beta.1
+scoop install packaging/scoop/quark-drive-lite.json
+(cd packaging/aur/quark-drive-lite-bin && makepkg -si)
+nix run .#quark-web
 ```
 
 </details>

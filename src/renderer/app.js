@@ -18,6 +18,9 @@
     compactQueue = window.localStorage.getItem(denseKey) !== 'no';
   } catch (_) { /* A restricted webview can still switch for this session. */ }
   document.documentElement.dataset.layout = useP1 ? 'p1' : 'classic';
+  if (window.qk && window.qk.runtime === 'tauri' && window.qk.platform === 'darwin') {
+    document.documentElement.dataset.macosOverlay = '1';
+  }
 
   /* ================================================================== *
    * 常量与状态
@@ -5550,6 +5553,11 @@
     if (API.app && typeof API.app.onSettingsSync === 'function') {
       unsubs.push(API.app.onSettingsSync(function (saved) {
         acceptSettings(saved);
+      }));
+    }
+    if (API.app && typeof API.app.onFullscreenChange === 'function') {
+      unsubs.push(API.app.onFullscreenChange(function (isFull) {
+        document.documentElement.dataset.fullscreen = isFull ? '1' : '0';
       }));
     }
 

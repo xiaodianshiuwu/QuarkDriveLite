@@ -1,0 +1,34 @@
+# Quark Drive Lite Web (quark-web) — Production Automatic HTTPS Reverse Proxy for Caddy v2
+#
+# IMPORTANT — Configure quark-web before enabling this proxy:
+#   1. Set QDL_WEB_ALLOWED_HOSTS=quark.example.com in quark-web's environment
+#      (REQUIRED if quark-web binds to 127.0.0.1; strongly recommended even on 0.0.0.0).
+#   2. Caddy automatically provisions & renews Let's Encrypt TLS certificates and preserves
+#      the incoming Host header by default, so quark-web's strict Origin == https://{Host}
+#      same-origin check and `; Secure` HttpOnly cookie work out of the box.
+
+quark.example.com {
+    # Caddy does not enforce a request body size limit by default; avoid adding a restrictive
+    # `request_body { max_size ... }` limit, or keep it explicitly unbounded (`max_size 0`)
+    # so multi-GiB browser uploads to /api/upload never trigger HTTP 413:
+    request_body {
+        max_size 0
+    }
+
+    # Bare-metal or host-mapped container: 127.0.0.1:8787
+    # Same Docker network: quark-drive-lite:8787
+    reverse_proxy 127.0.0.1:8787 {
+        # CRITICAL: Unbuffered response streaming for /api/download and HTTP Range seeking
+        # on /api/preview/ (video/audio preview).
+        flush_interval -1
+
+        # Preserve external Host (including non-standard ports if any) for same-origin checks.
+        header_up Host {http.request.host}
+
+        transport http {
+            read_timeout 1h
+            write_timeout 1h
+            response_header_timeout 60s
+        }
+    }
+}

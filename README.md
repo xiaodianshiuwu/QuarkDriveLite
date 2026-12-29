@@ -126,49 +126,54 @@
 
 | 平台 | 文件名 | 安装与运行方式 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量中文向导、免管理员、支持应用内一键升级） |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（解压即运行，配置独立） |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | 拖入「应用程序」使用，支持应用内原位升级 |
-| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | 解压后拖入「应用程序」使用 |
-| **Linux x64（Ubuntu 22.04+ / Debian 12+）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 需系统 `libwebkit2gtk-4.1-0`、`libgtk-3-0`（`glibc ≥ 2.34`）；`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
-| **Linux x64（Fedora 36+ 等）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | 需系统 `webkit2gtk4.1`、`gtk3`（`glibc ≥ 2.34`）；Rocky/Alma 8–9 无 4.1 库，请改用通用 AppImage 或静态 Web 版 |
-| **Arch Linux / Manjaro (AUR)** | [`packaging/aur/`](packaging/aur/) | 官方维护 `quark-drive-lite-bin`（免编译二进制）与 `quark-drive-lite`（源码编译）`PKGBUILD`：可在对应目录执行 `makepkg -si` 或待同步 AUR 后用 `yay`/`paru` 安装 |
-| **Linux x64（通用智能便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，在 Ubuntu 20.04 和 Debian 10–11 等旧系统上支持内置运行库；`chmod +x` 后运行 |
-| **Docker / NAS (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | 基于静态 musl `quark-web` 的轻量 Alpine 多架构镜像，支持 `PUID`/`PGID`、自定义密钥、反代域名白名单与 `/healthz`；见 [`docker-compose.yml`](docker-compose.yml) |
-| **Linux x64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，已在 Alpine、Debian 10、Rocky 8 等容器启动：`tar -xzf ... && ./quark-web` |
-| **Linux ARM64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine：`tar -xzf ... && ./quark-web` |
-| **Android 8.0–16（通用双架构）** | `QuarkDriveLite-<ver>-Android-universal.apk` | 原生 Jetpack Compose + Rust 内核（`arm64-v8a` + `armeabi-v7a`，16KB 页对齐），支持新版 A1 界面、通知栏实时进度与国产 ROM 一键后台保活指引 |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量中文向导、免管理员、支持应用内一键升级）；另提供 [**Winget**](packaging/winget/) 官方清单 |
+| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（解压即运行，配置独立）；另提供 [**Scoop**](packaging/scoop/) 官方清单 |
+| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | 沉浸式无边框透明标题栏设计，拖入「应用程序」使用，支持应用内原位升级与 [**Homebrew Cask**](packaging/homebrew/) |
+| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.dmg` / `.zip` | Intel Mac 沉浸式无边框版，支持 DMG 拖入或 ZIP 解压，支持 [**Homebrew Cask**](packaging/homebrew/) |
+| **Linux x64 / ARM64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.deb` | 覆盖 x86_64 及树莓派 5 / 飞腾 / 鲲鹏等 ARM64 桌面（需 `libwebkit2gtk-4.1-0`、`libgtk-3-0`，`glibc ≥ 2.34`） |
+| **Linux x64 / ARM64（Fedora / RHEL 等）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.rpm` | 覆盖 x86_64 与 ARM64 桌面（需 `webkit2gtk4.1`、`gtk3`）；Rocky/Alma 8–9 请改用通用 AppImage 或静态 Web 版 |
+| **Linux x64 / ARM64（通用智能 AppImage）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，Ubuntu 20.04 / Debian 10–11 等旧系统自动切换内置隔离运行时 |
+| **Arch Linux / Flatpak / NixOS** | [`packaging/aur/`](packaging/aur/) · [`packaging/flatpak/`](packaging/flatpak/) · [`flake.nix`](flake.nix) | 官方 AUR 3 包（`quark-drive-lite-bin` / `quark-drive-lite` / `quark-drive-lite-web-bin`）、Flatpak + AppStream 元数据、Nix Flake & NixOS 模块 |
+| **Docker / NAS / 反向代理 (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | 多架构轻量 Alpine 镜像，含 [`docker-compose.yml`](docker-compose.yml)、Unraid 模板、Podman、Nginx/Caddy/Traefik 零缓冲反代；详见 [**Docker 与 NAS 部署手册**](docs/DOCKER_AND_NAS.md) |
+| **Linux x64 / ARM64（静态 Web & Systemd）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，支持 [`install-quark-web.sh`](packaging/systemd/install-quark-web.sh) 跨发行版一键安装 Systemd 加固服务 |
+| **Android 8.0–16（三架构通用版）** | `QuarkDriveLite-<ver>-Android-universal.apk` | 原生 Jetpack Compose + Rust 内核（`arm64-v8a` + `armeabi-v7a` + `x86_64`，兼容真机 / WSA / ChromeOS / Waydroid，16KB 页对齐），另提供 [**Obtainium**](packaging/android/) 一键追踪配置 |
 
 <details>
-<summary>🐳 展开查看 Docker / Docker Compose 与 Arch Linux (AUR) 快速部署命令</summary>
+<summary>🐳 展开查看全生态包管理器与 Docker / NAS / Systemd 快速部署命令</summary>
 
-#### Docker Compose（推荐用于 NAS / Linux 服务器，支持 `x86_64` 与 `arm64`）
+#### 1. Docker Compose / NAS / 反向代理（支持 `linux/amd64` 与 `linux/arm64`）
 ```bash
-# 直接使用仓库内置 docker-compose.yml（默认镜像 ghcr.io/xiaodianshiuwu/quark-drive-lite:latest，预览版可用 :beta）
+# 直接使用仓库内置 docker-compose.yml（正式版 :latest，预览版 :beta）
 docker compose up -d
-# 查看首次启动自动生成的 Web 访问密钥（或通过 QDL_WEB_ACCESS_KEY 环境变量自行指定 16–128 位密钥）
+# 查看首次启动自动生成的 Web 访问密钥（或通过 QDL_WEB_ACCESS_KEY 自行指定 16–128 位密钥）
 docker compose logs -f quark-drive-lite
 ```
+> 群晖 Synology / 威联通 QNAP / 飞牛 fnOS / Unraid（`packaging/docker/unraid/quark-drive-lite.xml`）/ Podman（`packaging/docker/podman-compose.yml`）以及 Nginx / Caddy / Traefik 大文件零缓冲反代模板，请直接查阅 [**Docker 与 NAS 全平台部署手册**](docs/DOCKER_AND_NAS.md)。
 
+#### 2. 裸机 Linux / VPS / 树莓派（无 Docker 一键 Systemd 安装）
 ```bash
-# 或单行 docker run（本地源码构建：docker build -t quark-drive-lite .）
-docker run -d --name quark-drive-lite --restart unless-stopped \
-  -p 8787:8787 \
-  -e PUID=1000 -e PGID=1000 -e TZ=Asia/Shanghai \
-  -v "$(pwd)/data:/data" \
-  -v "$(pwd)/downloads:/downloads" \
-  ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+# 自动识别 x86_64 / aarch64，校验 SHA256SUMS.txt 并注册安全加固 systemd 服务
+sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787
 ```
-> 常用环境变量：`QDL_WEB_BIND`（容器默认 `0.0.0.0`，裸机默认 `127.0.0.1`）、`QDL_WEB_PORT`（默认 `8787`）、`QDL_WEB_ACCESS_KEY`（可选自定义密钥）、`QDL_WEB_ALLOWED_HOSTS`（可选域名/IP 白名单，逗号分隔）、`QDL_WEB_DOWNLOAD_DIR`（默认 `/downloads`）。
 
-#### Arch Linux / Manjaro / EndeavourOS（官方 AUR `PKGBUILD`）
+#### 3. 桌面包管理器（macOS / Windows / Arch Linux / NixOS / Flatpak / Android）
 ```bash
-# 免编译二进制版（推荐）
-cd packaging/aur/quark-drive-lite-bin && makepkg -si
+# macOS Homebrew Cask（Apple Silicon & Intel）
+brew install --cask --no-quarantine ./packaging/homebrew/Casks/quark-drive-lite.rb
 
-# 或从 AGPL-3.0 源码编译（支持 x86_64 & aarch64）
-cd packaging/aur/quark-drive-lite && makepkg -si
+# Windows Winget（安装版） / Scoop（便携版）
+winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/1.6.0-beta.1
+scoop install packaging/scoop/quark-drive-lite.json
+
+# Arch Linux / Manjaro / EndeavourOS（AUR 官方 3 包）
+cd packaging/aur/quark-drive-lite-bin && makepkg -si      # 桌面免编译二进制版
+cd packaging/aur/quark-drive-lite && makepkg -si          # 桌面源码编译版（x86_64 / aarch64）
+cd packaging/aur/quark-drive-lite-web-bin && makepkg -si  # 无头 Web 服务端 + systemd
+
+# NixOS / Nix Flake
+nix run .#quark-web        # 或 nix build .#quark-drive-lite（Linux 桌面）
 ```
+> Android 开源用户可将 [`packaging/android/obtainium.json`](packaging/android/obtainium.json) 导入 **Obtainium** 自动追踪 GitHub Releases 更新。
 
 </details>
 

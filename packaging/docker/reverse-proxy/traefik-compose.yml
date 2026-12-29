@@ -1,0 +1,81 @@
+# Quark Drive Lite Web (quark-web) + Traefik v3 Production HTTPS Compose Example
+#
+# Usage:
+#   1. Replace `quark.example.com` and `you@example.com` below.
+#   2. Set a strong QDL_WEB_ACCESS_KEY (or read auto-generated ./data/web-access.key).
+#   3. Run: docker compose -f packaging/docker/reverse-proxy/traefik-compose.yml up -d
+#
+# Zero-buffering & large-file notes:
+#   - `responseforwarding.flushinterval=-1` flushes streamed downloads (/api/download) and
+#     HTTP byte-Range video previews (/api/preview/) immediately without proxy buffering.
+#   - Do NOT attach a Traefik `buffering` middleware with small `maxRequestBodyBytes` or
+#     `memRequestBodyBytes`, otherwise multi-GiB uploads to /api/upload will fail with 413
+#     or spill heavily into memory.
+#   - EntryPoint respondingTimeouts are set to 0s (no arbitrary 60s read/write cutoff) so
+#     multi-gigabyte streaming transfers stay alive.
+
+services:
+  traefik:
+    image: traefik:v3.3
+    container_name: traefik
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=proxy"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      - "--entrypoints.websecure.address=:443"
+      # Keep read/write timeouts unbounded for multi-GiB streaming uploads & downloads
+      - "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=0s"
+      - "--entrypoints.websecure.transport.respondingTimeouts.writeTimeout=0s"
+      - "--entrypoints.websecure.transport.respondingTimeouts.idleTimeout=180s"
+      - "--certificatesresolvers.letsencrypt.acme.email=you@example.com"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
+      - "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    networks:
+      - proxy
+
+  quark-drive-lite:
+    image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+    container_name: quark-drive-lite
+    restart: unless-stopped
+    # Gives quark-web up to 25s on SIGTERM to pause active transfers and flush checkpoints
+    stop_grace_period: 25s
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=1000
+      - PGID=1000
+      - QDL_WEB_BIND=0.0.0.0
+      - QDL_WEB_PORT=8787
+      # REQUIRED: Match the public domain configured in Traefik router Host(...) rule
+      - QDL_WEB_ALLOWED_HOSTS=quark.example.com
+      # Recommended for internet-facing HTTPS deployments (16-128 non-whitespace ASCII):
+      # - QDL_WEB_ACCESS_KEY=ReplaceWithYourStrongAccessKey2026
+      # - QDL_WEB_PRINT_KEY=0
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.quark.rule=Host(`quark.example.com`)"
+      - "traefik.http.routers.quark.entrypoints=websecure"
+      - "traefik.http.routers.quark.tls=true"
+      - "traefik.http.routers.quark.tls.certresolver=letsencrypt"
+      - "traefik.http.services.quark.loadbalancer.server.port=8787"
+      # CRITICAL: Disable response buffering for streaming downloads and Range media seeking
+      - "traefik.http.services.quark.loadbalancer.responseforwarding.flushinterval=-1"
+
+networks:
+  proxy:
+    name: proxy

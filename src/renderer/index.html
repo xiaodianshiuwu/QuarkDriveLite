@@ -15,9 +15,11 @@
 </head>
 <body>
 
+<div class="mac-drag-strip" data-tauri-drag-region aria-hidden="true"></div>
+
 <!-- 顶部提示条（未注入桥接层 / 登录态失效 / 开发假数据模式） -->
-<div class="banners" id="banners" role="status" aria-live="polite"></div>
-<div id="feature-welcome" class="banner banner-info" aria-label="首次启动功能预设" hidden>
+<div class="banners" id="banners" role="status" aria-live="polite" data-tauri-drag-region></div>
+<div id="feature-welcome" class="banner banner-info" aria-label="首次启动功能预设" hidden data-tauri-drag-region>
   <span class="banner-text">从极简开始，或选择需要的功能。</span>
   <div class="banner-actions">
     <button type="button" class="btn btn-sm" data-feature-welcome="minimal">极简</button>
@@ -31,8 +33,8 @@
 <div class="app">
 
   <!-- ======================= 左侧极简导航 ======================= -->
-  <aside class="sidebar">
-    <div class="brand">
+  <aside class="sidebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
       <span class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 24 24" class="ic"><use href="#i-cloud"></use></svg>
       </span>
@@ -112,9 +114,9 @@
   <main class="main">
 
     <!-- 顶栏：导航控制组 + 面包屑 + 搜索 + 操作 + 账号区 -->
-    <header class="topbar">
-      <div class="view-heading" id="view-heading" hidden><strong id="view-name"></strong><span id="view-help"></span></div>
-      <div class="directory-nav" id="directory-nav">
+    <header class="topbar" data-tauri-drag-region>
+      <div class="view-heading" id="view-heading" hidden data-tauri-drag-region><strong id="view-name"></strong><span id="view-help"></span></div>
+      <div class="directory-nav" id="directory-nav" data-tauri-drag-region>
         <div class="nav-history" role="group" aria-label="目录历史">
           <button type="button" class="btn btn-icon btn-nav-hist" id="btn-back" title="后退（Alt+←）" aria-label="后退" disabled>
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-arrow-left"></use></svg>
@@ -131,7 +133,7 @@
           <button type="button" class="crumbs-scroll-btn" id="btn-crumbs-prev" title="向左滚动路径（支持鼠标滚轮）" aria-label="向左滚动路径" hidden>
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron-left"></use></svg>
           </button>
-          <div class="crumbs" id="crumbs" aria-label="目录路径"></div>
+          <div class="crumbs" id="crumbs" aria-label="目录路径" data-tauri-drag-region></div>
           <button type="button" class="crumbs-scroll-btn" id="btn-crumbs-next" title="向右滚动路径（支持鼠标滚轮）" aria-label="向右滚动路径" hidden>
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron"></use></svg>
           </button>

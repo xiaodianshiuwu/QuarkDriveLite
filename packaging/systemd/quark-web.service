@@ -1,0 +1,39 @@
+[Unit]
+Description=Quark Drive Lite Headless Web Server (quark-web)
+Documentation=https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/docs/DOCKER_AND_NAS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quark-web
+Group=quark-web
+WorkingDirectory=/var/lib/quark-drive-lite-web
+EnvironmentFile=-/etc/quark-drive-lite-web/env
+ExecStart=/usr/local/bin/quark-web
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+# Gives quark-web ample time on SIGTERM to pause active transfers, flush
+# checkpoints, and release profile locks cleanly before systemd escalates.
+TimeoutStopSec=25
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# If QK_PROFILE_DIR or QDL_WEB_DOWNLOAD_DIR points outside the paths below,
+# add a drop-in via `systemctl edit quark-web.service` with matching ReadWritePaths.
+ReadWritePaths=/var/lib/quark-drive-lite-web /var/lib/quark-drive-lite-web/downloads
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

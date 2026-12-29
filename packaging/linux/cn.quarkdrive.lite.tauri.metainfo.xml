@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>cn.quarkdrive.lite.tauri</id>
+  <name>Quark Drive Lite</name>
+  <name xml:lang="zh_CN">夸克网盘极简版</name>
+  <summary>Lightweight native Quark Cloud Drive client built with Tauri 2 and Rust</summary>
+  <summary xml:lang="zh_CN">基于 Tauri 2 + Rust 的轻量原生夸克网盘客户端</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <developer id="io.github.xiaodianshiuwu">
+    <name>xiaodianshiuwu</name>
+  </developer>
+  <description>
+    <p>Quark Drive Lite is a fast, ad-free, low-memory native desktop client for Quark Cloud Drive built with Tauri 2 and Rust.</p>
+    <p xml:lang="zh_CN">夸克网盘极简版是一款基于 Tauri 2 + Rust 构建的轻量、无广告、低内存原生跨平台客户端，内置全开源高速并发下载/上传引擎、零污染快传、在线音视频/图片/文档/文本预览、分享外链免转存直下、隐私空间、离线下载、云解压与 AI 网盘助手。</p>
+  </description>
+  <launchable type="desktop-id">cn.quarkdrive.lite.tauri.desktop</launchable>
+  <url type="homepage">https://github.com/xiaodianshiuwu/QuarkDriveLite</url>
+  <url type="bugtracker">https://github.com/xiaodianshiuwu/QuarkDriveLite/issues</url>
+  <url type="vcs-browser">https://github.com/xiaodianshiuwu/QuarkDriveLite</url>
+  <categories>
+    <category>Utility</category>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+  <provides>
+    <binary>quark-drive-lite-tauri</binary>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.6.0-beta.1" date="2026-12-27" type="development">
+      <url type="details">https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1</url>
+    </release>
+    <release version="1.5.1" date="2026-12-23" type="stable">
+      <url type="details">https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.5.1</url>
+    </release>
+  </releases>
+</component>

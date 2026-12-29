@@ -2291,3 +2291,54 @@ html[data-layout=p1][data-theme=dark] {
 [data-layout=p1] .trow.trow-expanded { background:var(--panel-2); }
 [data-layout=p1] .trow.trow-expanded .tsubdir:not([hidden]),
 [data-layout=p1] .trow.trow-expanded .terror:not([hidden]) { white-space:normal; word-break:break-all; }
+
+/* macOS Overlay 沉浸式无边框标题栏：移除灰色顶栏，让原生红黄绿交通灯融入侧栏顶部，同时保证全屏自适应与拖拽热区不遮挡交互控件 */
+.mac-drag-strip { display: none; }
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .mac-drag-strip {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 78px;
+  right: 0;
+  height: 12px;
+  z-index: 60;
+}
+html[data-macos-overlay="1"] .sidebar,
+html[data-macos-overlay="1"] .topbar {
+  user-select: none;
+  -webkit-user-select: none;
+}
+html[data-macos-overlay="1"] .topbar input {
+  user-select: text;
+  -webkit-user-select: text;
+}
+html[data-macos-overlay="1"] .brand > *,
+html[data-macos-overlay="1"] .view-heading > * {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .sidebar {
+  padding-top: 38px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] .sidebar {
+  padding-top: 40px;
+}
+/* 顶部提示条可见时左侧避让红黄绿交通灯，并回收侧栏重复留白 */
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .banners .banner,
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) #feature-welcome {
+  padding-left: 86px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) body:has(.banners .banner, #feature-welcome:not([hidden])) .sidebar {
+  padding-top: 14px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] body:has(.banners .banner, #feature-welcome:not([hidden])) .sidebar {
+  padding-top: 16px;
+}
+/* 窄窗口（<=740px）折叠侧栏保留顶部安全留白（桌面窗口 minWidth=760px，始终完整容纳交通灯） */
+@media (max-width: 740px) {
+  html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .sidebar,
+  html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] .sidebar {
+    padding-top: 38px;
+  }
+}

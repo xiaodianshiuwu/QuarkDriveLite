@@ -79,16 +79,22 @@ fn is_hot_ui_origin(window: &tauri::WebviewWindow) -> bool {
 }
 
 fn apply_main_window_theme(window: &tauri::WebviewWindow, theme: &str) {
-    let dark = theme == "dark";
-    let _ = window.set_theme(Some(if dark {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
-    }));
+    let resolved_theme = match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    let _ = window.set_theme(resolved_theme);
+    let dark = match resolved_theme {
+        Some(tauri::Theme::Dark) => true,
+        Some(tauri::Theme::Light) => false,
+        None => matches!(window.theme(), Ok(tauri::Theme::Dark)),
+        Some(_) => false,
+    };
     let bg = if dark {
-        tauri::window::Color(0x11, 0x13, 0x18, 0xff)
+        tauri::window::Color(0x10, 0x14, 0x1e, 0xff)
     } else {
-        tauri::window::Color(0xf3, 0xf5, 0xf9, 0xff)
+        tauri::window::Color(0xf3, 0xf5, 0xfa, 0xff)
     };
     let _ = window.set_background_color(Some(bg));
 }
@@ -1416,11 +1422,26 @@ fn main() {
                 .get_webview_window("main")
                 .unwrap_or_else(|| exit_startup_gracefully(app, false, native_text("desktop_init")));
             let close_handle = app.handle().clone();
-            main_window.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            #[cfg(target_os = "macos")]
+            let fs_window = main_window.clone();
+            #[cfg(target_os = "macos")]
+            let last_fullscreen = Arc::new(AtomicBool::new(
+                main_window.is_fullscreen().unwrap_or(false),
+            ));
+            main_window.on_window_event(move |event| match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     close_handle.exit(0);
                 }
+                #[cfg(target_os = "macos")]
+                tauri::WindowEvent::Resized(_) => {
+                    if let Ok(is_full) = fs_window.is_fullscreen() {
+                        if last_fullscreen.swap(is_full, Ordering::SeqCst) != is_full {
+                            let _ = close_handle.emit_to("main", "qk:fullscreen-changed", is_full);
+                        }
+                    }
+                }
+                _ => {}
             });
             let init_settings = state.core.settings();
             if let Some(theme) = init_settings["theme"].as_str() {

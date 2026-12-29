@@ -20,7 +20,7 @@ package() {
     local data_tar
     data_tar=$(find "$srcdir" -maxdepth 1 -type f -name 'data.tar.*' | head -n 1)
     if [[ -z "$data_tar" ]]; then
-        echo "ERROR: data.tar.* not found inside QuarkDriveLite-${_ver}-Linux-x64.deb" >&2
+        echo "ERROR: data.tar.* not found inside QuarkDriveLite-${_ver} release .deb package" >&2
         return 1
     fi
     tar --no-same-owner -xf "$data_tar" -C "$pkgdir"

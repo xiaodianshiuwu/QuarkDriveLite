@@ -12,6 +12,8 @@
       {
         "label": "main",
         "title": "夸克网盘 · 极简版",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
         "width": 1200,
         "height": 780,
         "minWidth": 760,
