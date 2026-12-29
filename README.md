@@ -132,10 +132,45 @@
 | **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | 解压后拖入「应用程序」使用 |
 | **Linux x64（Ubuntu 22.04+ / Debian 12+）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 需系统 `libwebkit2gtk-4.1-0`、`libgtk-3-0`（`glibc ≥ 2.34`）；`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
 | **Linux x64（Fedora 36+ 等）** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | 需系统 `webkit2gtk4.1`、`gtk3`（`glibc ≥ 2.34`）；Rocky/Alma 8–9 无 4.1 库，请改用通用 AppImage 或静态 Web 版 |
+| **Arch Linux / Manjaro (AUR)** | [`packaging/aur/`](packaging/aur/) | 官方维护 `quark-drive-lite-bin`（免编译二进制）与 `quark-drive-lite`（源码编译）`PKGBUILD`：可在对应目录执行 `makepkg -si` 或待同步 AUR 后用 `yay`/`paru` 安装 |
 | **Linux x64（通用智能便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，在 Ubuntu 20.04 和 Debian 10–11 等旧系统上支持内置运行库；`chmod +x` 后运行 |
+| **Docker / NAS (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | 基于静态 musl `quark-web` 的轻量 Alpine 多架构镜像，支持 `PUID`/`PGID`、自定义密钥、反代域名白名单与 `/healthz`；见 [`docker-compose.yml`](docker-compose.yml) |
 | **Linux x64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，已在 Alpine、Debian 10、Rocky 8 等容器启动：`tar -xzf ... && ./quark-web` |
 | **Linux ARM64（静态 Web）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，兼容树莓派 / ARM 服务器 / Alpine：`tar -xzf ... && ./quark-web` |
 | **Android 8.0–16（通用双架构）** | `QuarkDriveLite-<ver>-Android-universal.apk` | 原生 Jetpack Compose + Rust 内核（`arm64-v8a` + `armeabi-v7a`，16KB 页对齐），支持新版 A1 界面、通知栏实时进度与国产 ROM 一键后台保活指引 |
+
+<details>
+<summary>🐳 展开查看 Docker / Docker Compose 与 Arch Linux (AUR) 快速部署命令</summary>
+
+#### Docker Compose（推荐用于 NAS / Linux 服务器，支持 `x86_64` 与 `arm64`）
+```bash
+# 直接使用仓库内置 docker-compose.yml（默认镜像 ghcr.io/xiaodianshiuwu/quark-drive-lite:latest，预览版可用 :beta）
+docker compose up -d
+# 查看首次启动自动生成的 Web 访问密钥（或通过 QDL_WEB_ACCESS_KEY 环境变量自行指定 16–128 位密钥）
+docker compose logs -f quark-drive-lite
+```
+
+```bash
+# 或单行 docker run（本地源码构建：docker build -t quark-drive-lite .）
+docker run -d --name quark-drive-lite --restart unless-stopped \
+  -p 8787:8787 \
+  -e PUID=1000 -e PGID=1000 -e TZ=Asia/Shanghai \
+  -v "$(pwd)/data:/data" \
+  -v "$(pwd)/downloads:/downloads" \
+  ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+```
+> 常用环境变量：`QDL_WEB_BIND`（容器默认 `0.0.0.0`，裸机默认 `127.0.0.1`）、`QDL_WEB_PORT`（默认 `8787`）、`QDL_WEB_ACCESS_KEY`（可选自定义密钥）、`QDL_WEB_ALLOWED_HOSTS`（可选域名/IP 白名单，逗号分隔）、`QDL_WEB_DOWNLOAD_DIR`（默认 `/downloads`）。
+
+#### Arch Linux / Manjaro / EndeavourOS（官方 AUR `PKGBUILD`）
+```bash
+# 免编译二进制版（推荐）
+cd packaging/aur/quark-drive-lite-bin && makepkg -si
+
+# 或从 AGPL-3.0 源码编译（支持 x86_64 & aarch64）
+cd packaging/aur/quark-drive-lite && makepkg -si
+```
+
+</details>
 
 > 💡 **安装与校验提示**：
 > - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内在线更新内置 **Ed25519 数字签名 + SHA-256** 双重校验（支持 Windows / macOS / Linux `.deb`、`.rpm` 与 `.AppImage`）。

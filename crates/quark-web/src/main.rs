@@ -46,6 +46,7 @@ pub(crate) struct State {
     features: Arc<FeatureSettings>,
     key: String,
     session: String,
+    host_policy: HostPolicy,
     pub(crate) uploads: PathBuf,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
     pub(crate) account: tokio::sync::RwLock<()>,
@@ -53,6 +54,73 @@ pub(crate) struct State {
     pub(crate) aborted_upload_batches: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
     _lock: std::fs::File,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum HostPolicy {
+    /// Strict loopback-only mode (default when bound to 127.0.0.1 / ::1 and no allowlist set).
+    LoopbackOnly,
+    /// Explicit host allowlist (plus loopback hosts for healthchecks).
+    AllowList(Vec<String>),
+    /// Allow any syntactically valid Host header (used when bound to 0.0.0.0 / LAN or `QDL_WEB_ALLOWED_HOSTS=*`).
+    /// All POST requests still enforce strict `Origin == http(s)://{Host}` same-origin verification
+    /// and constant-time access-key / HttpOnly SameSite=Strict session authentication.
+    AnyValidHost,
+}
+
+impl HostPolicy {
+    pub(crate) fn from_bind_and_env(bind_ip: std::net::IpAddr, allowed_hosts_env: Option<&str>) -> Self {
+        if let Some(raw) = allowed_hosts_env.map(str::trim).filter(|s| !s.is_empty()) {
+            let entries: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if entries.iter().any(|s| s == "*") {
+                return Self::AnyValidHost;
+            }
+            if !entries.is_empty() {
+                return Self::AllowList(entries);
+            }
+        }
+        if bind_ip.is_loopback() {
+            Self::LoopbackOnly
+        } else {
+            Self::AnyValidHost
+        }
+    }
+
+    pub(crate) fn accepts_host(&self, host: &str) -> bool {
+        let normalized = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1" {
+            return true;
+        }
+        match self {
+            Self::LoopbackOnly => false,
+            Self::AllowList(list) => list.iter().any(|allowed| allowed == &normalized),
+            Self::AnyValidHost => !normalized.is_empty(),
+        }
+    }
+}
+
+pub(crate) fn validate_custom_access_key(raw: &str) -> HostResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 16 || trimmed.len() > 128 {
+        return Err("环境变量 QDL_WEB_ACCESS_KEY 长度须在 16 到 128 个字符之间".into());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("环境变量 QDL_WEB_ACCESS_KEY 仅允许可见 ASCII 字符（不能包含空格或控制字符）".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 pub(crate) fn looks_like_windows_drive_path(raw: &str) -> bool {
@@ -107,8 +175,18 @@ fn is_system_temp_dir_path(raw: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 pub(crate) fn ensure_web_default_download_dir(profile: &Path, core: &Core) -> quark_core::Result<()> {
+    ensure_web_default_download_dir_inner(profile, core, false)
+}
+
+fn ensure_web_default_download_dir_inner(
+    profile: &Path,
+    core: &Core,
+    is_fresh_profile: bool,
+) -> quark_core::Result<()> {
     let explicit = has_explicit_persisted_download_dir(profile);
+    let has_env_download_dir = non_empty_env_os("QDL_WEB_DOWNLOAD_DIR").is_some();
     let current_dl = core
         .settings()
         .get("downloadDir")
@@ -116,17 +194,28 @@ pub(crate) fn ensure_web_default_download_dir(profile: &Path, core: &Core) -> qu
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let needs_default = !is_valid_host_download_dir(&current_dl)
+    let needs_default = (is_fresh_profile && has_env_download_dir)
+        || !is_valid_host_download_dir(&current_dl)
         || (!explicit && is_system_temp_dir_path(&current_dl));
     if needs_default {
-        let preferred = non_empty_env_os("XDG_DOWNLOAD_DIR")
-            .map(PathBuf::from)
-            .or_else(|| non_empty_env_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
-            .filter(|dir| {
-                dir.is_absolute()
-                    && dir.is_dir()
-                    && dir.to_str().is_some_and(|s| !is_system_temp_dir_path(s))
-            });
+        let explicit_env_dl = non_empty_env_os("QDL_WEB_DOWNLOAD_DIR").map(PathBuf::from);
+        let preferred = if let Some(dir) = explicit_env_dl {
+            if dir.is_absolute() && dir.to_str().is_some_and(|s| !is_system_temp_dir_path(s)) {
+                let _ = std::fs::create_dir_all(&dir);
+                dir.is_dir().then_some(dir)
+            } else {
+                None
+            }
+        } else {
+            non_empty_env_os("XDG_DOWNLOAD_DIR")
+                .map(PathBuf::from)
+                .or_else(|| non_empty_env_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+                .filter(|dir| {
+                    dir.is_absolute()
+                        && dir.is_dir()
+                        && dir.to_str().is_some_and(|s| !is_system_temp_dir_path(s))
+                })
+        };
         let fallback_dl = match preferred {
             Some(dir) => dir,
             None => ensure_private_dir_all(profile, &[String::from("downloads")])?,
@@ -169,7 +258,10 @@ fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
 
 #[tokio::main]
 async fn main() -> HostResult<()> {
-    let cli = parse_web_cli()?;
+    let mut cli = parse_web_cli()?;
+    if env_flag_enabled("QDL_WEB_PRINT_KEY") {
+        cli.print_key = true;
+    }
     if cli.show_help {
         print_web_help();
         return Ok(());
@@ -197,6 +289,20 @@ async fn main() -> HostResult<()> {
         })
         .filter(|path| path.is_absolute())
         .ok_or("请通过 --profile 或 QK_PROFILE_DIR 指定绝对资料目录")?;
+    let bind_ip = match cli.bind_override {
+        Some(ip) => ip,
+        None => match std::env::var("QDL_WEB_BIND") {
+            Ok(value) if !value.trim().is_empty() => value
+                .trim()
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| format!("无效的 QDL_WEB_BIND 地址: {}", value.trim()))?,
+            _ => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        },
+    };
+    let host_policy = HostPolicy::from_bind_and_env(
+        bind_ip,
+        std::env::var("QDL_WEB_ALLOWED_HOSTS").ok().as_deref(),
+    );
     let port = match cli.port_override {
         Some(p) => p,
         None => match std::env::var("QDL_WEB_PORT") {
@@ -248,12 +354,17 @@ async fn main() -> HostResult<()> {
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "资料目录正在使用")?;
     quark_core::diagnostics::install_panic_breadcrumb(profile.clone());
     let key_path = profile.join("web-access.key");
-    let key = read_or_create_key(&key_path)?;
+    let key = match std::env::var("QDL_WEB_ACCESS_KEY") {
+        Ok(raw) if !raw.trim().is_empty() => validate_custom_access_key(&raw)?,
+        _ => read_or_create_key(&key_path)?,
+    };
+    let is_fresh_profile =
+        !profile.join("session.bin").exists() && !profile.join("settings.json").exists();
     let core = Core::open(&profile)?;
     // On headless Linux servers/containers without ~/Downloads, settings.downloadDir may
-    // start empty or fall back to /tmp; seed a persistent `<profile>/downloads` folder
-    // (or existing real Downloads dir) unless the user explicitly persisted a valid path.
-    ensure_web_default_download_dir(&profile, &core)?;
+    // start empty or fall back to /tmp; seed `QDL_WEB_DOWNLOAD_DIR` (on fresh profiles) or
+    // a persistent `<profile>/downloads` folder unless the user explicitly persisted a valid path.
+    ensure_web_default_download_dir_inner(&profile, &core, is_fresh_profile)?;
     let transfers = TransferManager::open(core.clone())?;
     let hub = HubClient::new_for_surface(
         core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
@@ -285,6 +396,7 @@ async fn main() -> HostResult<()> {
         agent, features,
         key,
         session: new_secret()?,
+        host_policy,
         uploads,
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
@@ -311,7 +423,7 @@ async fn main() -> HostResult<()> {
             }
         });
     }
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let socket = tokio::net::TcpListener::bind((bind_ip, port)).await?;
     let addr = socket.local_addr()?;
     let init_ms = begun.elapsed().as_millis() as u64;
     state.hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
@@ -450,13 +562,32 @@ async fn input(request: Request<Incoming>, max_bytes: usize) -> Result<Value, St
     serde_json::from_slice(&collected.to_bytes()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-fn allowed_host(request: &Request<Incoming>) -> Option<String> {
-    let host = request.headers().get(header::HOST)?.to_str().ok()?;
-    let parsed = host.parse::<hyper::http::uri::Authority>().ok()?;
-    if parsed.host() != "127.0.0.1" && parsed.host() != "localhost" {
+fn allowed_host(request: &Request<Incoming>, policy: &HostPolicy) -> Option<String> {
+    let host = request.headers().get(header::HOST)?.to_str().ok()?.trim();
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
         return None;
     }
-    Some(format!("http://{host}"))
+    let parsed = host.parse::<hyper::http::uri::Authority>().ok()?;
+    if parsed.as_str() != host || host.contains('@') {
+        return None;
+    }
+    if !policy.accepts_host(parsed.host()) {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+fn origin_matches_host(origin_header: Option<&str>, host: &str) -> bool {
+    let Some(origin) = origin_header.map(str::trim) else {
+        return false;
+    };
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case(host)
 }
 
 fn authorized(request: &Request<Incoming>, session: &str) -> bool {
@@ -481,15 +612,18 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "服务正在安全退出",
         );
     }
-    let Some(origin) = allowed_host(&request) else {
+    let Some(host) = allowed_host(&request, &state.host_policy) else {
         return failure(
             StatusCode::FORBIDDEN,
             "FORBIDDEN",
-            "请使用服务器本地地址访问",
+            "请使用允许的主机地址访问（或在容器/反代场景配置 QDL_WEB_ALLOWED_HOSTS）",
         );
     };
     let path = request.uri().path();
     let method = request.method();
+    if (method == Method::GET || method == Method::HEAD) && path == "/healthz" {
+        return reply(StatusCode::OK, json!({ "ok": true, "version": VERSION }));
+    }
     if method == Method::GET {
         let asset = match path {
             "/" | "/index.html" => return response(
@@ -569,13 +703,12 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             return response(StatusCode::OK, kind, bytes(contents));
         }
     }
-    if method == Method::POST
-        && request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            != Some(&origin)
-    {
+    let request_origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if method == Method::POST && !origin_matches_host(request_origin.as_deref(), &host) {
         return failure(StatusCode::FORBIDDEN, "FORBIDDEN", "仅接受同源请求");
     }
     if method == Method::POST && path == "/api/access" {
@@ -587,10 +720,18 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             return failure(StatusCode::UNAUTHORIZED, "WEB_ACCESS", "访问密钥无效");
         }
         let mut reply = reply(StatusCode::OK, json!({"ok":true}));
+        let secure_attr = if request_origin
+            .as_deref()
+            .is_some_and(|o| o.starts_with("https://"))
+        {
+            "; Secure"
+        } else {
+            ""
+        };
         reply.headers_mut().insert(
             header::SET_COOKIE,
             format!(
-                "{COOKIE}={}; Path=/api; HttpOnly; SameSite=Strict",
+                "{COOKIE}={}; Path=/api; HttpOnly; SameSite=Strict{secure_attr}",
                 state.session
             )
             .parse()
@@ -1120,6 +1261,7 @@ mod tests {
             agent, features,
             key: "0".repeat(64),
             session: "1".repeat(64),
+            host_policy: HostPolicy::LoopbackOnly,
             uploads: dir.join("uploads"),
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
@@ -1384,5 +1526,46 @@ mod tests {
         assert!(state.is_batch_aborted(&batch_id));
         assert_eq!(state.unregister_active_batch(&batch_id), 0);
         assert!(!state.is_batch_active(&batch_id));
+    }
+
+    #[test]
+    fn docker_host_policy_origin_matching_and_custom_access_key_validation() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let loopback = HostPolicy::from_bind_and_env(IpAddr::V4(Ipv4Addr::LOCALHOST), None);
+        assert!(loopback.accepts_host("127.0.0.1"));
+        assert!(loopback.accepts_host("localhost"));
+        assert!(loopback.accepts_host("[::1]"));
+        assert!(!loopback.accepts_host("192.168.1.50"));
+        assert!(!loopback.accepts_host("nas.local"));
+
+        let allow = HostPolicy::from_bind_and_env(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Some("nas.local, 192.168.1.50"),
+        );
+        assert!(allow.accepts_host("nas.local"));
+        assert!(allow.accepts_host("NAS.LOCAL"));
+        assert!(allow.accepts_host("192.168.1.50"));
+        assert!(allow.accepts_host("127.0.0.1"));
+        assert!(!allow.accepts_host("evil.example"));
+
+        let any_v4 = HostPolicy::from_bind_and_env(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None);
+        let any_v6 = HostPolicy::from_bind_and_env(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None);
+        assert!(any_v4.accepts_host("192.168.1.50"));
+        assert!(any_v6.accepts_host("quark.my-nas.com"));
+
+        assert!(origin_matches_host(Some("http://127.0.0.1:8787"), "127.0.0.1:8787"));
+        assert!(origin_matches_host(Some("https://quark.my-nas.com"), "quark.my-nas.com"));
+        assert!(origin_matches_host(Some("http://192.168.1.50:8787"), "192.168.1.50:8787"));
+        assert!(!origin_matches_host(Some("http://localhost:1234"), "127.0.0.1:8787"));
+        assert!(!origin_matches_host(Some("https://evil.com"), "quark.my-nas.com"));
+        assert!(!origin_matches_host(None, "127.0.0.1:8787"));
+
+        assert!(validate_custom_access_key("short").is_err());
+        assert!(validate_custom_access_key("has space in access key 1234").is_err());
+        assert_eq!(
+            validate_custom_access_key("  MyStrongDockerKey_2026!  ").unwrap(),
+            "MyStrongDockerKey_2026!"
+        );
     }
 }

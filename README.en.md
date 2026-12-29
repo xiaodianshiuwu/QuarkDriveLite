@@ -134,10 +134,35 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 | **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Extract and drag into `Applications` |
 | **Linux x64 (Ubuntu 22.04+ / Debian 12+)** | `QuarkDriveLite-<ver>-Linux-x64.deb` | Requires GTK 3 & WebKitGTK 4.1 (`glibc >= 2.34`): `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` |
 | **Linux x64 (Fedora 36+)** | `QuarkDriveLite-<ver>-Linux-x64.rpm` | Requires `gtk3` & `webkit2gtk4.1` (`glibc >= 2.34`); on Rocky/Alma 8–9 use the Universal AppImage or static Web build |
+| **Arch Linux / Manjaro (AUR)** | [`packaging/aur/`](packaging/aur/) | Official `quark-drive-lite-bin` (prebuilt binary) and `quark-drive-lite` (source build) `PKGBUILD` + `.SRCINFO` (`makepkg -si`) |
 | **Linux x64 (Universal Smart AppImage)** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled runtime on older systems such as Ubuntu 20.04 and Debian 10–11 |
+| **Docker / NAS (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | Minimal Alpine multi-arch image wrapping static musl `quark-web` with `PUID`/`PGID`, custom access key, host allowlist & `/healthz`; see [`docker-compose.yml`](docker-compose.yml) |
 | **Linux x64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (tested in Alpine, Debian 10 and Rocky 8 containers): `tar -xzf ... && ./quark-web` |
 | **Linux ARM64 (Static musl Web)** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies (Raspberry Pi / ARM servers / Alpine): `tar -xzf ... && ./quark-web` |
 | **Android 8.0–16 (Universal APK)** | `QuarkDriveLite-<ver>-Android-universal.apk` | Native Jetpack Compose + shared Rust core (`arm64-v8a` + `armeabi-v7a`, 16KB aligned), A1 modern UI, real-time notification progress bar & 1-tap OEM keep-alive guide |
+
+<details>
+<summary>Docker / Docker Compose & Arch Linux (AUR) Quick Start</summary>
+
+#### Docker Compose (`linux/amd64` & `linux/arm64`)
+```bash
+# Use the bundled docker-compose.yml (use :beta for prereleases, or uncomment `build: .` to build from source)
+docker compose up -d
+# Show the auto-generated access key (or set QDL_WEB_ACCESS_KEY to a 16–128 char ASCII secret)
+docker compose logs -f quark-drive-lite
+```
+> Environment variables: `QDL_WEB_BIND` (`0.0.0.0` in Docker, `127.0.0.1` by default on bare metal), `QDL_WEB_PORT` (`8787`), `QDL_WEB_ACCESS_KEY`, `QDL_WEB_ALLOWED_HOSTS`, `QDL_WEB_DOWNLOAD_DIR` (`/downloads`), `PUID`/`PGID`.
+
+#### Arch Linux / Manjaro / EndeavourOS (AUR `PKGBUILD`)
+```bash
+# Prebuilt binary package (recommended)
+cd packaging/aur/quark-drive-lite-bin && makepkg -si
+
+# Or build from AGPL-3.0 source (x86_64 & aarch64)
+cd packaging/aur/quark-drive-lite && makepkg -si
+```
+
+</details>
 
 > **Verification & Platform Notes**:
 > - **Checksums & signed updates**: Every release includes `SHA256SUMS.txt` and `BUILD_INPUTS.sha256`. In-app updates verify **Ed25519 manifest signatures + SHA-256 checksums** before installing.

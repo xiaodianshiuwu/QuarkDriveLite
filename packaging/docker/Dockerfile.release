@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1.7
+# Fast release-only Dockerfile used by GitHub Actions to package pre-built,
+# audited static musl `quark-web` binaries into multi-arch GHCR images.
+
+FROM alpine:3.21
+
+ARG TARGETARCH
+ARG VERSION=dev
+ARG VCS_REF=unknown
+
+LABEL org.opencontainers.image.title="Quark Drive Lite (Web)" \
+      org.opencontainers.image.description="Lightweight native Rust Quark Cloud Drive Web server (AGPL-3.0-only)" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.url="https://github.com/xiaodianshiuwu/QuarkDriveLite" \
+      org.opencontainers.image.source="https://github.com/xiaodianshiuwu/QuarkDriveLite" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+
+RUN apk add --no-cache ca-certificates tzdata su-exec wget \
+    && mkdir -p /data /downloads \
+    && chmod 0700 /data
+
+COPY bin/${TARGETARCH}/quark-web /usr/local/bin/quark-web
+COPY entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/quark-web /usr/local/bin/docker-entrypoint.sh
+
+ENV QDL_WEB_BIND=0.0.0.0 \
+    QDL_WEB_PORT=8787 \
+    QK_PROFILE_DIR=/data \
+    QDL_WEB_DOWNLOAD_DIR=/downloads \
+    PUID=1000 \
+    PGID=1000 \
+    TZ=Asia/Shanghai
+
+EXPOSE 8787
+VOLUME ["/data", "/downloads"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${QDL_WEB_PORT:-8787}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

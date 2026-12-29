@@ -1,0 +1,30 @@
+# Maintainer: xiaodianshiuwu <97322541+xiaodianshiuwu@users.noreply.github.com>
+pkgname=quark-drive-lite-bin
+_ver=1.6.0-beta.1
+_tag=v1.6.0-beta.1
+pkgver=1.6.0beta1
+pkgrel=1
+pkgdesc='Lightweight native Quark Cloud Drive desktop client built with Tauri 2 + Rust (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/xiaodianshiuwu/QuarkDriveLite'
+license=('AGPL-3.0-only')
+depends=('gtk3' 'webkit2gtk-4.1' 'glib2' 'glibc' 'cairo' 'gdk-pixbuf2' 'pango' 'libsoup3' 'hicolor-icon-theme')
+optdepends=('xdg-desktop-portal: native file picker and desktop integration')
+provides=('quark-drive-lite')
+conflicts=('quark-drive-lite' 'quark-drive-lite-git')
+options=('!strip' '!debug')
+source_x86_64=("QuarkDriveLite-${_ver}-Linux-x64.deb::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/${_tag}/QuarkDriveLite-${_ver}-Linux-x64.deb")
+sha256sums_x86_64=('e338675cd57f21bf78735355ef8e9508743080af3dde0c3cddaec0209adf3b85')
+
+package() {
+    local data_tar
+    data_tar=$(find "$srcdir" -maxdepth 1 -type f -name 'data.tar.*' | head -n 1)
+    if [[ -z "$data_tar" ]]; then
+        echo "ERROR: data.tar.* not found inside QuarkDriveLite-${_ver}-Linux-x64.deb" >&2
+        return 1
+    fi
+    tar -xf "$data_tar" -C "$pkgdir"
+    if [[ -x "$pkgdir/usr/bin/quark-drive-lite-tauri" && ! -e "$pkgdir/usr/bin/quark-drive-lite" ]]; then
+        ln -s quark-drive-lite-tauri "$pkgdir/usr/bin/quark-drive-lite"
+    fi
+}

@@ -1,0 +1,28 @@
+services:
+  quark-drive-lite:
+    # 正式版使用 :latest；预览版使用 :beta 或指定版本号如 :1.6.0-beta.1
+    image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+    # 如需本地源码构建，取消下面 build 注释并注释上面的 image：
+    # build: .
+    container_name: quark-drive-lite
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=1000
+      - PGID=1000
+      # 容器内默认绑定 0.0.0.0:8787；如需仅本机回环访问可改为 127.0.0.1
+      - QDL_WEB_BIND=0.0.0.0
+      - QDL_WEB_PORT=8787
+      # 可选：自定义 Web 访问密钥（16–128 位非空白 ASCII）；留空则自动生成于 /data/web-access.key
+      # - QDL_WEB_ACCESS_KEY=ReplaceWithYourStrongAccessKey2026
+      # 可选：限制允许访问的域名或局域网 IP（逗号分隔）；留空则在非回环绑定时允许任意合法同源 Host
+      # - QDL_WEB_ALLOWED_HOSTS=nas.local,192.168.1.100,quark.example.com
+      # 如已设置自定义密钥或不想在 docker logs 中打印自动密钥，设为 0
+      # - QDL_WEB_PRINT_KEY=0
+    volumes:
+      # 持久化加密会话、配置、断点与访问密钥（权限自动收紧为 0700）
+      - ./data:/data
+      # 默认下载目录（映射到宿主机 / NAS 真实存储目录）
+      - ./downloads:/downloads

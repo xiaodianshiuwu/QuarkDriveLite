@@ -850,7 +850,8 @@ jobs:
               ? '- **升级提示**：请先完全退出旧版本。v1.6 起全量默认启用新版 P1（桌面）/ A1（Android）现代界面，可在设置中一键无损切回经典旧版；零污染 L1 快传通道不会在「发给自己」产生消息记录。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
             '- **Android 后台保活**：安装后在「设置 → 后台保活与通知栏实时进度」中按提示一键开启电池无限制、自启动与通知栏权限，大文件息屏不中断。',
-            '- **Linux 无桌面 Web**　解压对应架构的 `-Web.tar.gz`，运行 `./quark-web`，按启动提示在浏览器打开。',
+            '- **Linux 无桌面 Web / Docker**　解压对应架构的 `-Web.tar.gz` 运行 `./quark-web`，或直接拉取多架构容器镜像 `ghcr.io/xiaodianshiuwu/quark-drive-lite:' + ver + '`（支持 `linux/amd64` 与 `linux/arm64`，见仓库 `docker-compose.yml`）。',
+            '- **Arch Linux (AUR)**　官方 `packaging/aur/quark-drive-lite-bin` 与 `quark-drive-lite` 打包配置已随版本同步（支持 `makepkg -si` 或 AUR 助手安装）。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',
             '',
@@ -867,12 +868,24 @@ jobs:
           fs.writeFileSync('release-notes.md', releaseBody, 'utf8');
           fs.writeFileSync('hub-changelog.txt', section.slice(0, 8000), 'utf8');
           EOF
+      - name: Generate audited AUR PKGBUILD & .SRCINFO for this release
+        env:
+          TAG_NAME: ${{ needs.release-source.outputs.tag }}
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          deb_sha=$(sha256sum "all-artifacts/QuarkDriveLite-${ver}-Linux-x64.deb" | awk '{print $1}')
+          node scripts/update-aur-pkgbuild.mjs \
+            --version "$ver" \
+            --tag "$TAG_NAME" \
+            --deb-sha256 "$deb_sha" \
+            --out-dir aur-release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: audited-release
           retention-days: 3
           path: |
             all-artifacts/
+            aur-release/
             BUILD_INPUTS.sha256
             release-notes.md
             hub-changelog.txt
@@ -962,3 +975,104 @@ jobs:
           CHANNEL: ${{ needs.release-source.outputs.channel }}
           MIN_VERSION: ${{ inputs.min_version }}
         run: node scripts/publish-hub-release.mjs activate
+
+  publish-docker:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    environment: official-release
+    needs: [release-source, audit-artifacts]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.release-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: audited-release
+      - name: Verify audited Web archives and stage Docker build context
+        run: |
+          cd all-artifacts
+          sha256sum --check --strict SHA256SUMS.txt
+          cd ..
+          ver=$(node -p "require('./package.json').version")
+          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64
+          tar -xzf "all-artifacts/QuarkDriveLite-${ver}-Linux-x64-Web.tar.gz" -C docker-ctx/bin/amd64 quark-web
+          tar -xzf "all-artifacts/QuarkDriveLite-${ver}-Linux-arm64-Web.tar.gz" -C docker-ctx/bin/arm64 quark-web
+          cp packaging/docker/Dockerfile.release docker-ctx/Dockerfile
+          cp packaging/docker/entrypoint.sh docker-ctx/entrypoint.sh
+          chmod 0755 docker-ctx/bin/amd64/quark-web docker-ctx/bin/arm64/quark-web docker-ctx/entrypoint.sh
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute Docker image tags
+        id: docker_tags
+        env:
+          CHANNEL: ${{ needs.release-source.outputs.channel }}
+        run: |
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${repo}"
+          if [ "$CHANNEL" = "beta" ]; then
+            tags="${image}:${VERSION},${image}:beta"
+          else
+            tags="${image}:${VERSION},${image}:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            VCS_REF=${{ needs.release-source.outputs.sha }}
+
+  publish-aur:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    environment: official-release
+    needs: [release-source, audit-artifacts, publish]
+    permissions:
+      contents: read
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: audited-release
+      - name: Push audited quark-drive-lite-bin to AUR (when AUR_SSH_PRIVATE_KEY is configured)
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME || 'xiaodianshiuwu' }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL || '97322541+xiaodianshiuwu@users.noreply.github.com' }}
+          TAG_NAME: ${{ needs.release-source.outputs.tag }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping automatic AUR push. Audited PKGBUILD/.SRCINFO are attached in the audited-release artifact."
+            exit 0
+          fi
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
+          ssh-keyscan -H aur.archlinux.org >> "$HOME/.ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o StrictHostKeyChecking=yes"
+          git clone ssh://aur@aur.archlinux.org/quark-drive-lite-bin.git aur-repo
+          cp aur-release/quark-drive-lite-bin/PKGBUILD aur-repo/PKGBUILD
+          cp aur-release/quark-drive-lite-bin/.SRCINFO aur-repo/.SRCINFO
+          cd aur-repo
+          git config user.name "$AUR_GIT_NAME"
+          git config user.email "$AUR_GIT_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR quark-drive-lite-bin is already up to date."
+          else
+            git commit -m "chore(aur): update quark-drive-lite-bin to ${TAG_NAME}"
+            git push origin master
+          fi

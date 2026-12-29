@@ -1,7 +1,9 @@
 use crate::{HostResult, VERSION};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct WebCliOptions {
+    pub(crate) bind_override: Option<IpAddr>,
     pub(crate) port_override: Option<u16>,
     pub(crate) profile_override: Option<PathBuf>,
     pub(crate) print_key: bool,
@@ -12,6 +14,7 @@ pub(crate) struct WebCliOptions {
 
 pub(crate) fn parse_web_cli() -> HostResult<WebCliOptions> {
     let mut opts = WebCliOptions {
+        bind_override: None,
         port_override: None,
         profile_override: None,
         print_key: false,
@@ -26,6 +29,16 @@ pub(crate) fn parse_web_cli() -> HostResult<WebCliOptions> {
             "-V" | "--version" => opts.show_version = true,
             "--print-key" => opts.print_key = true,
             "-q" | "--quiet" => opts.quiet = true,
+            "-b" | "--bind" => {
+                let raw = args
+                    .next()
+                    .ok_or("参数 --bind 需要指定监听 IP 地址（例如 127.0.0.1 或 0.0.0.0）")?;
+                let parsed = raw
+                    .trim()
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("无效监听地址: {raw}（请输入合法 IPv4/IPv6 地址）"))?;
+                opts.bind_override = Some(parsed);
+            }
             "-p" | "--port" => {
                 let raw = args
                     .next()
@@ -44,6 +57,13 @@ pub(crate) fn parse_web_cli() -> HostResult<WebCliOptions> {
                     return Err("参数 --profile 必须是绝对路径（例如 /var/lib/quark-drive-lite）".into());
                 }
                 opts.profile_override = Some(path);
+            }
+            other if other.starts_with("--bind=") => {
+                let raw = other["--bind=".len()..].trim();
+                let parsed = raw
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("无效监听地址: {raw}（请输入合法 IPv4/IPv6 地址）"))?;
+                opts.bind_override = Some(parsed);
             }
             other if other.starts_with("--port=") => {
                 let raw = &other["--port=".len()..];
@@ -102,15 +122,21 @@ pub(crate) fn print_web_help() {
   quark-web [选项]
 
 常用选项:
+  -b, --bind <IP>        指定监听地址（默认 127.0.0.1；Docker/NAS 可设为 0.0.0.0；也可通过 QDL_WEB_BIND 设置）
   -p, --port <PORT>      指定监听端口（默认 8787；设为 0 自动分配空闲端口；也可通过 QDL_WEB_PORT 设置）
       --profile <DIR>    指定独立资料目录的绝对路径（也可通过 QK_PROFILE_DIR 设置）
-      --print-key        启动时在终端显式打印 64 位访问密钥（默认隐藏以防日志泄露）
+      --print-key        启动时在终端显式打印访问密钥（默认隐藏以防日志泄露；也可通过 QDL_WEB_PRINT_KEY=1 开启）
   -q, --quiet            精简模式：仅输出地址与密钥文件路径（适合脚本解析）
   -V, --version          显示版本、架构与编译环境信息
   -h, --help             显示本帮助文档与快速部署教程
 
 环境变量:
+  QDL_WEB_BIND           监听 IP 地址（默认 127.0.0.1；容器内可设为 0.0.0.0）
   QDL_WEB_PORT           默认监听端口（命令行 --port 优先级更高）
+  QDL_WEB_ALLOWED_HOSTS  允许访问的 Host 白名单（逗号分隔，或 * 允许局域网/反代；默认仅 127.0.0.1/localhost）
+  QDL_WEB_ACCESS_KEY     自定义访问密钥（16–128 位非空白 ASCII；不设则自动生成 0600 权限 web-access.key）
+  QDL_WEB_PRINT_KEY      设为 1/true 时在启动日志打印访问密钥
+  QDL_WEB_DOWNLOAD_DIR   默认下载目录绝对路径（优先级高于 XDG_DOWNLOAD_DIR，适合 Docker 挂载 /downloads）
   QK_PROFILE_DIR         独立资料与加密会话目录（默认: $XDG_DATA_HOME/quark-drive-lite-web 或 ~/.local/share/quark-drive-lite-web）
 
 快速上手教程:
@@ -160,7 +186,13 @@ pub(crate) fn print_web_startup_banner(info: &StartupBannerInfo<'_>) {
         key,
         cli,
     } = *info;
-    let url = format!("http://{addr}/");
+    let url = if addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}/", addr.port())
+    } else if addr.is_ipv6() {
+        format!("http://[{}]:{}/", addr.ip(), addr.port())
+    } else {
+        format!("http://{addr}/")
+    };
     if cli.quiet {
         println!("URL: {url}");
         println!("KEY_FILE: {}", key_path.display());
@@ -172,6 +204,7 @@ pub(crate) fn print_web_startup_banner(info: &StartupBannerInfo<'_>) {
     println!("============================================================");
     println!(" 夸克网盘极简版 · 无桌面 Web 服务端 (quark-web v{VERSION})");
     println!("============================================================");
+    println!(" 监听地址   : {addr}");
     println!(" 访问地址   : {url}");
     println!(" 密钥文件   : {} (权限 0600)", key_path.display());
     if cli.print_key {

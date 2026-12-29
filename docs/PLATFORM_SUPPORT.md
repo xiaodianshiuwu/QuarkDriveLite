@@ -32,11 +32,15 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `x86_64` | Linux 内核 ≥ 3.2；**`glibc ≥ 2.28`**（无需系统 `libwebkit2gtk-4.1` 或 `GLIBCXX_3.4.30`） | **通用双模式智能加载器**（约 123.8 MiB）：现代系统（`glibc ≥ 2.35`、`GLIBCXX_3.4.30` 且具备 `libwayland-client.so.0`）走原生 GPU 加速；旧系统自动切换内置隔离兼容运行时（Ubuntu 22.04 `libc`/`libstdc++`、Mesa `llvmpipe`/`swrast` 软件渲染、并保留 `bwrap` WebKitGTK 沙箱），银河麒麟 V10 SP1 与统信 UOS 20 的结果仅来自同代 glibc 环境，仍待真机复核 |
 | `QuarkDriveLite-<ver>-Linux-x64.deb` | `x86_64` | **`glibc ≥ 2.34`**；`libwebkit2gtk-4.1-0`、`libgtk-3-0` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Ubuntu 22.04+、Debian 12/13。旧系统（Ubuntu 20.04 / Debian 10–11 / 麒麟 V10 SP1 / UOS 20）请使用通用 AppImage 或静态 musl Web |
 | `QuarkDriveLite-<ver>-Linux-x64.rpm` | `x86_64` | **`glibc ≥ 2.34`**；`webkit2gtk4.1`、`gtk3` | 仅声明真实 ABI 依赖（无 `GLIBCXX` 依赖）；适用于 Fedora 36+/41。**Rocky Linux / AlmaLinux / RHEL 8–9 官方及 CRB+EPEL 均未提供 `webkit2gtk4.1`（仅有 4.0），请改用通用 AppImage 或静态 musl Web** |
+| AUR (`quark-drive-lite-bin` / `quark-drive-lite`) | `x86_64`（源码包另支持 `aarch64`） | `gtk3`、`webkit2gtk-4.1` | 仓库内置官方 [`packaging/aur/`](../packaging/aur/) `PKGBUILD` 与 `.SRCINFO`（由 `scripts/update-aur-pkgbuild.mjs` 自动同步并随 `release.yml` 校验/发布）；二进制包复用官方 `.deb` 免编译安装 |
+| Docker (`ghcr.io/xiaodianshiuwu/quark-drive-lite`) | `linux/amd64`、`linux/arm64` | Docker / Docker Compose / NAS 容器环境 | 基于 Alpine + 静态 `musl` `quark-web`，内置 `PUID`/`PGID` 权限降权、`/data`（0700 持久化配置与密钥）与 `/downloads` 分卷挂载、`/healthz` 健康检查、`QDL_WEB_ALLOWED_HOSTS` 反代白名单与 `QDL_WEB_ACCESS_KEY` 自定义密钥；配置见 [`Dockerfile`](../Dockerfile) 与 [`docker-compose.yml`](../docker-compose.yml) |
 
 ### 常用安装与排障参数
 
 - DEB：`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb`（旧版覆盖可加 `--reinstall`）。
 - RPM：`sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm`。
+- Arch Linux (AUR)：进入 `packaging/aur/quark-drive-lite-bin`（免编译）或 `packaging/aur/quark-drive-lite`（源码）执行 `makepkg -si`。
+- Docker / NAS：运行 `docker compose up -d`（默认映射 `8787:8787`、`./data:/data`、`./downloads:/downloads`）；若裸机运行 `quark-web` 需局域网/反代访问，可显式设置 `QDL_WEB_BIND=0.0.0.0` 与 `QDL_WEB_ALLOWED_HOSTS=nas.local,192.168.1.100`。
 - AppImage：`chmod +x ./QuarkDriveLite-<ver>-Linux-x64.AppImage` 后直接运行；缺少 FUSE 2 时可追加 `--appimage-extract-and-run`；需要强制启用内置隔离兼容运行时排查显卡/渲染问题时可设置 `QDL_FORCE_COMPAT_LOADER=1`。
 - AppImage 启动外部浏览器、文件管理器、`notify-send` 或更新脚本时会自动剥离所有 `APPDIR` / `LD_LIBRARY_PATH` / `GTK_*` / `GIO_*` / `MESA` / `WEBKIT_*` 兼容环境变量，避免污染宿主进程。
 - 原生 Wayland 与 X11 由 GTK 自动选择；如遇特殊驱动问题可使用 `--linux-software-rendering` 或 `--linux-x11` 参数；执行 `--help` / `--version` / `--linux-diagnostics`（AppImage 另支持 `--qdl-compat-info`）可查看本机发行版、显示后端、兼容模式状态与排障教程。
