@@ -150,11 +150,16 @@ docker compose logs -f quark-drive-lite
 ```
 > 群晖 Synology / 威联通 QNAP / 飞牛 fnOS / Unraid（`packaging/docker/unraid/quark-drive-lite.xml`）/ Podman（`packaging/docker/podman-compose.yml`）以及 Nginx / Caddy / Traefik 大文件零缓冲反代模板，请直接查阅 [**Docker 与 NAS 全平台部署手册**](docs/DOCKER_AND_NAS.md)。
 
-#### 2. 裸机 Linux / VPS / 树莓派（无 Docker 一键 Systemd 安装）
+#### 2. 裸机 Linux 桌面与服务器（一条命令智能安装）
 ```bash
-# 自动识别 x86_64 / aarch64，校验 SHA256SUMS.txt 并注册安全加固 systemd 服务
+# Linux 桌面端（自动识别 Ubuntu/Debian/Fedora/Rocky/Arch/麒麟/统信/SteamOS 与 x64/ARM64，校验 SHA-256 并自动创建开始菜单图标）
+bash packaging/linux/install-linux-desktop.sh --doctor   # 先只读体检推荐最佳包
+bash packaging/linux/install-linux-desktop.sh            # 一键自动安装
+
+# 无桌面 Linux 服务器 / VPS / 树莓派（无 Docker 一键安装加固 Systemd 服务）
 sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787
 ```
+> 完整全系列发行版手把手教程（含 NVIDIA/Wayland 白屏、Fcitx5/IBus 中文输入法、FUSE2、桌面门户、HiDPI 排障）见 [**Linux 全系列上手配置与排障手册**](docs/LINUX_GUIDE.md)，应用内「设置 → 诊断与帮助」亦内置交互式 **Linux 配置向导**。
 
 #### 3. 桌面包管理器（macOS / Windows / Arch Linux / NixOS / Flatpak / Android）
 ```bash
@@ -275,7 +280,7 @@ node scripts/build-android.mjs --abi arm64-v8a --release --test  # 构建 Androi
 
 ## 📚 文档与许可
 
-- **文档导航**：[English README](README.en.md) · [Android 原生客户端指南](docs/ANDROID.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [第三方组件清单](THIRD_PARTY_LICENSES.md)
+- **文档导航**：[English README](README.en.md) · [**Linux 全系列配置教程**](docs/LINUX_GUIDE.md) · [**Docker 与 NAS 部署手册**](docs/DOCKER_AND_NAS.md) · [Android 原生客户端指南](docs/ANDROID.md) · [产品说明](docs/PRODUCT.md) · [更新日志](CHANGELOG.md) · [平台支持与 Web 部署](docs/PLATFORM_SUPPORT.md) · [Tauri + Rust 架构](docs/TAURI_ARCHITECTURE.md) · [开发说明](docs/DEVELOPMENT.md) · [IPC 桥接契约](docs/IPC_CONTRACT.md) · [接口实测笔记](docs/API_NOTES.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [第三方组件清单](THIRD_PARTY_LICENSES.md)
 - **开源许可**：本项目全部客户端源码（含桌面端、无桌面 Web 端、Android 原生端与完整高速传输引擎）统一采用 **[GNU AGPL-3.0-only](LICENSE)** 开源发布。
 
 如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持！感谢 `@JingYu520626`、`@HuskeyDev` 等社区贡献者的提交与建议。

@@ -19,6 +19,7 @@ use tauri::{Emitter, Manager};
 
 mod desktop_locale;
 mod clipboard;
+mod linux_guide;
 mod profile_location;
 mod updater;
 mod update_receipt;

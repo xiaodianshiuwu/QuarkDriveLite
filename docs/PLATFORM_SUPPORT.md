@@ -39,6 +39,10 @@ M1、M2、M3、M4、M5、M6 等 Apple Silicon Mac 使用同一个 arm64 安装�
 
 ### 常用安装与排障参数
 
+> 💡 新手与全系列 Linux 发行版（Ubuntu/Debian/Mint、Fedora/Rocky/openSUSE、Arch/AUR、麒麟/统信/Deepin、SteamOS/Flatpak、NixOS、树莓派/服务器）的 30 秒选包表、一键智能安装脚本与 8 大高频问题排障详见 [**Linux 全系列配置教程 (`docs/LINUX_GUIDE.md`)**](LINUX_GUIDE.md)；Docker / NAS / 反代部署详见 [**Docker 与 NAS 手册 (`docs/DOCKER_AND_NAS.md`)**](DOCKER_AND_NAS.md)。
+
+- **一键智能安装（推荐）**：`bash packaging/linux/install-linux-desktop.sh --doctor` 先体检，直接运行即可自动选包、校验 `SHA256SUMS.txt` 并创建桌面菜单图标。
+- **AppImage 一键写入菜单图标**：`./QuarkDriveLite-<ver>-Linux-<arch>.AppImage --linux-install-desktop`（可与 `--linux-software-rendering` / `--linux-x11` 组合持久化）。
 - DEB：`sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb`（旧版覆盖可加 `--reinstall`）。
 - RPM：`sudo dnf install ./QuarkDriveLite-<ver>-Linux-x64.rpm`。
 - Arch Linux (AUR)：进入 `packaging/aur/quark-drive-lite-bin`（免编译）或 `packaging/aur/quark-drive-lite`（源码）执行 `makepkg -si`。

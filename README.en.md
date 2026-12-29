@@ -144,6 +144,9 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 <summary>Package Managers, Docker / NAS & Systemd Quick Start</summary>
 
 ```bash
+# Smart Linux desktop installer (auto-detects distro, arch, glibc, FUSE2 & creates app menu shortcut)
+bash packaging/linux/install-linux-desktop.sh --doctor
+
 # Docker Compose (linux/amd64 & linux/arm64; full NAS & reverse-proxy guide in docs/DOCKER_AND_NAS.md)
 docker compose up -d && docker compose logs -f quark-drive-lite
 
@@ -165,7 +168,7 @@ nix run .#quark-web
 > - **macOS** builds are not notarized by Apple. Check the download source and SHA-256 digest, then follow the system prompts.
 > - **Kylin V10 SP1 and UOS 20** still need hardware testing. Container checks cover comparable glibc versions.
 > - **Headless Linux remote access**: Forward port `8787` over SSH (`ssh -N -L 8787:127.0.0.1:8787 user@linux-host`), open `http://127.0.0.1:8787/`, and authenticate with the generated `web-access.key` in your profile directory.
-> - Detailed platform test evidence and Linux flags (`--linux-x11`, `--linux-software-rendering`) are documented in [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
+> - Detailed Linux distro guides (Ubuntu/Debian/Fedora/Arch/Kylin/UOS/SteamOS/NixOS, NVIDIA/Wayland/IME/FUSE2 troubleshooting) are in [`docs/LINUX_GUIDE.md`](docs/LINUX_GUIDE.md); Docker/NAS deployment is in [`docs/DOCKER_AND_NAS.md`](docs/DOCKER_AND_NAS.md); platform test evidence is in [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md).
 
 <details>
 <summary>Keyboard Shortcuts (10 built-in bindings)</summary>

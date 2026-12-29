@@ -3790,6 +3790,256 @@
       if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }
     renderAppVersion();
+    renderLinuxGuide();
+  }
+
+  var LINUX_GUIDE_TABS = [
+    {
+      key: 'local',
+      label: '本机建议',
+      match: function () { return false; },
+      intro: '根据当前检测到的 Linux 运行环境自动生成的专属建议；以下每条命令均可一键复制。',
+      items: []
+    },
+    {
+      key: 'debian_ubuntu',
+      label: 'Ubuntu / Debian',
+      match: function (f) { return f === 'debian_ubuntu'; },
+      intro: 'Ubuntu 22.04+ / Debian 12+ / Mint 21+ / Pop!_OS 优先使用原生 .deb（支持应用内一键更新）；Ubuntu 20.04 / Debian 10–11 请使用通用双模式 AppImage。',
+      items: [
+        { title: '一条命令智能体检并安装（自动选 .deb 或 AppImage）', cmd: 'bash packaging/linux/install-linux-desktop.sh --doctor' },
+        { title: '手动安装 .deb（Ubuntu 22.04+ / Debian 12+）', cmd: 'sudo apt install ./QuarkDriveLite-*-Linux-x64.deb' },
+        { title: '补齐原生文件选择框与在线视频解码支持', cmd: 'sudo apt install -y xdg-desktop-portal-gtk gstreamer1.0-plugins-good gstreamer1.0-libav' },
+        { title: 'NVIDIA / 虚拟机白屏或闪烁排障', cmd: 'quark-drive-lite-tauri --linux-software-rendering' }
+      ]
+    },
+    {
+      key: 'fedora_rhel',
+      label: 'Fedora / Rocky',
+      match: function (f) { return f === 'fedora_rhel' || f === 'opensuse'; },
+      intro: 'Fedora 36+ / Nobara 推荐原生 .rpm；Rocky Linux / AlmaLinux / RHEL 8–9 缺少 webkit2gtk4.1，请改用通用双模式 AppImage 或静态 Web 版。',
+      items: [
+        { title: 'Fedora 安装 .rpm（x64 或 arm64）', cmd: 'sudo dnf install ./QuarkDriveLite-*-Linux-x64.rpm' },
+        { title: 'Rocky / Alma 8–9 使用通用双模式 AppImage（自动切换隔离运行时）', cmd: 'chmod +x ./QuarkDriveLite-*-Linux-x64.AppImage && ./QuarkDriveLite-*-Linux-x64.AppImage --linux-install-desktop' },
+        { title: '补齐文件选择门户（GNOME / KDE）', cmd: 'sudo dnf install -y xdg-desktop-portal-gtk xdg-desktop-portal-kde' },
+        { title: 'Wayland 下输入法或窗口异常切 X11', cmd: 'quark-drive-lite-tauri --linux-x11' }
+      ]
+    },
+    {
+      key: 'arch',
+      label: 'Arch / AUR',
+      match: function (f) { return f === 'arch'; },
+      intro: '官方提供 3 套 AUR 包：quark-drive-lite-bin（免编译桌面）、quark-drive-lite（源码编译）与 quark-drive-lite-web-bin（无头服务端 + systemd）。',
+      items: [
+        { title: '通过 AUR 助手或仓库目录本地安装桌面二进制版', cmd: 'cd packaging/aur/quark-drive-lite-bin && makepkg -si' },
+        { title: '安装在线视频解码器与桌面门户（推荐 Hyprland / Sway / 极简桌面）', cmd: 'sudo pacman -S --needed gst-plugins-good gst-libav xdg-desktop-portal-gtk' },
+        { title: 'Hyprland / Wayland 配置 Fcitx5 中文输入法', cmd: 'GTK_IM_MODULE=fcitx XMODIFIERS=@im=fcitx quark-drive-lite-tauri' },
+        { title: '无头 Arch / 树莓派安装服务端包并开机自启', cmd: 'cd packaging/aur/quark-drive-lite-web-bin && makepkg -si && sudo systemctl enable --now quark-web' }
+      ]
+    },
+    {
+      key: 'kylin_uos',
+      label: '麒麟 / 统信 / Deepin',
+      match: function (f) { return f === 'kylin_uos'; },
+      intro: '银河麒麟 V10 SP1 / 统信 UOS 20 / Deepin 20 推荐使用通用双模式 AppImage（自动切换内置 glibc/Mesa 隔离运行时）；飞腾/鲲鹏 ARM64 请选 Linux-arm64.AppImage。',
+      items: [
+        { title: '运行通用 AppImage 并一键写入开始菜单图标（缺 FUSE2 自动解压运行）', cmd: './QuarkDriveLite-*-Linux-x64.AppImage --appimage-extract-and-run --linux-install-desktop' },
+        { title: '查看兼容模式诊断信息', cmd: './QuarkDriveLite-*-Linux-x64.AppImage --qdl-compat-info' },
+        { title: '强制开启软件兼容渲染并写入菜单快捷方式', cmd: './QuarkDriveLite-*-Linux-x64.AppImage --appimage-extract-and-run --linux-install-desktop --linux-software-rendering' },
+        { title: '旧版无桌面 / 兼容兜底方案（全静态零依赖 Web 版）', cmd: 'tar -xzf QuarkDriveLite-*-Linux-x64-Web.tar.gz && ./quark-web' }
+      ]
+    },
+    {
+      key: 'flatpak_nix',
+      label: 'Flatpak / Nix / SteamOS',
+      match: function (f) { return f === 'nixos' || f === 'steamos'; },
+      intro: 'Steam Deck (SteamOS)、Fedora Silverblue 等不可变桌面与 NixOS 可直接使用 AppImage、Flatpak 清单或仓库根 flake.nix。',
+      items: [
+        { title: 'NixOS / Nix Flake 直接运行无头 Web 或构建 Linux 桌面', cmd: 'nix run .#quark-web' },
+        { title: 'SteamOS / 不可变桌面一键安装 AppImage 到用户目录（无需 root）', cmd: 'bash packaging/linux/install-linux-desktop.sh --method appimage' },
+        { title: '查看应用完整 CLI 环境体检报告', cmd: 'quark-drive-lite-tauri --linux-diagnostics' }
+      ]
+    },
+    {
+      key: 'server_docker',
+      label: '树莓派 / Docker / 服务器',
+      match: function (f) { return f === 'alpine'; },
+      intro: '支持 x86_64 与 ARM64 静态 musl 零依赖服务端（100% 还原桌面版全部功能），支持 Docker / NAS / 反代与裸机 Systemd。',
+      items: [
+        { title: 'Docker Compose 一键启动（支持群晖 / 威联通 / 飞牛 / Unraid / 树莓派）', cmd: 'docker compose up -d && docker compose logs -f quark-drive-lite' },
+        { title: '无 Docker 裸机 Linux 一键安装加固 Systemd 服务（自动校验 SHA-256）', cmd: 'sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787' },
+        { title: 'SSH 安全加密转发访问远程服务器默认回环端口', cmd: 'ssh -N -L 8787:127.0.0.1:8787 user@your-linux-host' },
+        { title: '查看静态 Web 全部部署参数与教程', cmd: './quark-web --help' }
+      ]
+    }
+  ];
+
+  function buildLinuxLocalHints(info) {
+    var runtime = (info && info.linuxRuntime && typeof info.linuxRuntime === 'object') ? info.linuxRuntime : null;
+    if (runtime && Array.isArray(runtime.hints) && runtime.hints.length) {
+      return runtime.hints;
+    }
+    if (isWebRuntime()) {
+      return [
+        {
+          level: 'info',
+          title: '当前运行于 Linux 无头 Web / 容器模式',
+          detail: '通过反向代理（Nginx/Caddy/Traefik）暴露时，请关闭请求缓冲并设置 QDL_WEB_ALLOWED_HOSTS 白名单，详见 docs/DOCKER_AND_NAS.md。',
+          command: 'docker compose pull && docker compose up -d'
+        },
+        {
+          level: 'info',
+          title: 'SSH 加密隧道免暴露公网端口访问',
+          detail: '在你的本地电脑终端建立回环转发后，直接访问 http://127.0.0.1:8787/ 即可获得完整剪贴板探测与 HTTPS 同级安全保护。',
+          command: 'ssh -N -L 8787:127.0.0.1:8787 user@your-linux-host'
+        }
+      ];
+    }
+    return [
+      {
+        level: 'info',
+        title: 'Linux 图形环境已就绪',
+        detail: '如遇 NVIDIA/Wayland 白屏、输入法或 FUSE2 问题，可点击右侧「Linux 配置向导」按发行版一键复制排障命令。',
+        command: 'quark-drive-lite-tauri --linux-diagnostics'
+      }
+    ];
+  }
+
+  function renderLinuxGuide() {
+    var row = $('set-linux-guide-row');
+    if (!row) return;
+    var info = state.appInfo || {};
+    var runtime = info.linuxRuntime && typeof info.linuxRuntime === 'object' ? info.linuxRuntime : null;
+    var isLinux = info.platform === 'linux' || !!runtime;
+    row.hidden = !isLinux;
+    if (!isLinux) return;
+
+    var badge = $('linux-env-badge');
+    var summary = $('linux-env-summary');
+    var list = $('linux-hints-list');
+    var arch = info.arch || (runtime && runtime.arch) || '';
+    var parts = [];
+    if (runtime && runtime.distro) parts.push(runtime.distro);
+    if (arch) parts.push(arch);
+    if (runtime && runtime.installKind) parts.push(runtime.installKind.toUpperCase());
+    else if (isWebRuntime()) parts.push('Web / Docker');
+    if (runtime && runtime.display) parts.push(runtime.display);
+    if (runtime && runtime.compatLoader) parts.push('AppImage 隔离兼容模式');
+    if (runtime && runtime.softwareRendering) parts.push('软件兼容渲染');
+    if (badge) {
+      badge.textContent = (runtime && runtime.installKind)
+        ? ('Linux · ' + runtime.installKind)
+        : (isWebRuntime() ? 'Linux Web' : 'Linux');
+    }
+    if (summary) {
+      summary.textContent = parts.length
+        ? ('当前环境：' + parts.join(' · '))
+        : 'Linux 运行环境已就绪，点击右侧向导查看各发行版安装、输入法与排障速查。';
+    }
+    if (list) {
+      list.innerHTML = '';
+      var hints = buildLinuxLocalHints(info).slice(0, 3);
+      hints.forEach(function (item) {
+        var card = h('div', 'linux-hint-item' + (item.level === 'warn' ? ' is-warn' : ''));
+        var copyWrap = h('div', 'linux-hint-copy');
+        copyWrap.appendChild(h('strong', null, item.title || '环境建议'));
+        if (item.detail) copyWrap.appendChild(h('span', null, item.detail));
+        card.appendChild(copyWrap);
+        if (item.command) {
+          var cmdBtn = h('button', 'btn btn-xs btn-ghost', '复制命令');
+          cmdBtn.type = 'button';
+          cmdBtn.title = item.command;
+          cmdBtn.addEventListener('click', function () { copyText(item.command, '终端命令'); });
+          card.appendChild(cmdBtn);
+        }
+        list.appendChild(card);
+      });
+    }
+  }
+
+  function openLinuxGuideWizard() {
+    var info = state.appInfo || {};
+    var runtime = info.linuxRuntime && typeof info.linuxRuntime === 'object' ? info.linuxRuntime : null;
+    var family = (runtime && runtime.distroFamily) || '';
+    var defaultTab = 'local';
+    if (isWebRuntime()) {
+      defaultTab = 'server_docker';
+    } else if (family) {
+      var matched = LINUX_GUIDE_TABS.find(function (t) { return t.match(family); });
+      if (matched && (!runtime || !Array.isArray(runtime.hints) || !runtime.hints.length)) {
+        defaultTab = matched.key;
+      }
+    }
+
+    openOverlay(function (ui) {
+      ui.panel.classList.add('dlg-linux-guide');
+      var head = h('div', 'dlg-head');
+      head.appendChild(h('h3', 'dlg-title', 'Linux 全系列配置与排障向导'));
+      var closeX = h('button', 'btn btn-icon btn-ghost', '');
+      closeX.type = 'button';
+      closeX.setAttribute('aria-label', '关闭');
+      closeX.appendChild(icon('close', 'ic'));
+      closeX.addEventListener('click', function () { ui.close(); });
+      head.appendChild(closeX);
+      ui.panel.appendChild(head);
+
+      var tabsBar = h('div', 'linux-guide-tabs');
+      tabsBar.setAttribute('role', 'tablist');
+      var body = h('div', 'dlg-body linux-guide-body');
+      var activeKey = defaultTab;
+
+      function renderTab(key) {
+        activeKey = key;
+        Array.prototype.forEach.call(tabsBar.querySelectorAll('button'), function (b) {
+          var on = b.dataset.tab === key;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        body.innerHTML = '';
+        var tab = LINUX_GUIDE_TABS.find(function (t) { return t.key === key; }) || LINUX_GUIDE_TABS[0];
+        body.appendChild(h('p', 'linux-guide-intro', tab.intro));
+        var rows = key === 'local'
+          ? buildLinuxLocalHints(info).map(function (item) {
+              return { title: item.title, detail: item.detail, cmd: item.command || '' };
+            })
+          : tab.items;
+        rows.forEach(function (entry) {
+          var block = h('div', 'linux-cmd-card');
+          var top = h('div', 'linux-cmd-head');
+          top.appendChild(h('strong', null, entry.title));
+          if (entry.cmd) {
+            var btn = h('button', 'btn btn-xs', '复制命令');
+            btn.type = 'button';
+            btn.addEventListener('click', function () { copyText(entry.cmd, '终端命令'); });
+            top.appendChild(btn);
+          }
+          block.appendChild(top);
+          if (entry.detail) block.appendChild(h('p', 'linux-cmd-detail', entry.detail));
+          if (entry.cmd) block.appendChild(h('pre', 'linux-cmd-code', entry.cmd));
+          body.appendChild(block);
+        });
+      }
+
+      LINUX_GUIDE_TABS.forEach(function (t) {
+        var b = h('button', 'pill', t.label);
+        b.type = 'button';
+        b.dataset.tab = t.key;
+        b.setAttribute('role', 'tab');
+        b.addEventListener('click', function () { renderTab(t.key); });
+        tabsBar.appendChild(b);
+      });
+
+      ui.panel.appendChild(tabsBar);
+      ui.panel.appendChild(body);
+      var foot = h('div', 'dlg-foot');
+      foot.appendChild(h('span', 'muted linux-guide-foot-note', '完整图文教程见仓库 docs/LINUX_GUIDE.md 与 docs/DOCKER_AND_NAS.md'));
+      var okBtn = h('button', 'btn btn-primary', '完成');
+      okBtn.type = 'button';
+      okBtn.addEventListener('click', function () { ui.close(); });
+      foot.appendChild(okBtn);
+      ui.panel.appendChild(foot);
+      renderTab(activeKey);
+    });
   }
 
   var profileLocation = null;
@@ -4978,6 +5228,8 @@
     el.btnLogin2.addEventListener('click', function () { doLogin(); });
     el.btnLogout2.addEventListener('click', doLogout);
     if (el.btnOpenTutorial) el.btnOpenTutorial.addEventListener('click', function () { showOnboardingTutorial({ manual: true }); });
+    var btnLinuxWizard = $('btn-linux-wizard');
+    if (btnLinuxWizard) btnLinuxWizard.addEventListener('click', function () { openLinuxGuideWizard(); });
     el.btnEnvCheck.addEventListener('click', function () { location.reload(); });
 
     // 全局点击 & 鼠标侧键（后退 / 前进）
@@ -5811,6 +6063,8 @@
     openArchiveModal: openArchiveModal,
     openStorageDetailModal: openStorageDetailModal,
     openShareImportModal: openShareImportModal,
+    renderLinuxGuide: renderLinuxGuide,
+    openLinuxGuideWizard: openLinuxGuideWizard,
     extractQuarkShareLinks: extractQuarkShareLinks,
     checkClipboardForShareLink: checkClipboardForShareLink,
     loadRecycle: loadRecycle,

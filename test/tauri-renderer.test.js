@@ -2648,4 +2648,66 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(metrics.fullDragDisplay, 'none', 'fullscreen must hide top drag strip');
   });
 
+  await t.test('Linux runtime guide card and interactive distro configuration wizard work end-to-end', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'linux guide fixture ready');
+
+    // Inject a realistic Linux Arch + Wayland + NVIDIA runtime payload and trigger renderLinuxGuide()
+    await evaluate(`(() => {
+      QKUI.state.appInfo = Object.assign({}, QKUI.state.appInfo || {}, {
+        version: '1.6.0-beta.1',
+        runtime: 'Tauri 2 + Rust',
+        platform: 'linux',
+        arch: 'x86_64',
+        linuxRuntime: {
+          distro: 'Arch Linux',
+          distroId: 'arch',
+          distroFamily: 'arch',
+          arch: 'x86_64',
+          desktop: 'Hyprland',
+          display: 'Wayland',
+          installKind: 'appimage',
+          compatLoader: false,
+          softwareRendering: false,
+          hasNvidia: true,
+          hasPortal: false,
+          hasFuse2: false,
+          hints: [
+            { level: 'warn', title: '检测到 NVIDIA 显卡 + Wayland 会话', detail: '建议使用兼容软件渲染', command: './QuarkDriveLite.AppImage --linux-software-rendering' },
+            { level: 'info', title: '系统缺少 FUSE 2', detail: '可附加解压运行参数', command: './QuarkDriveLite.AppImage --appimage-extract-and-run --linux-install-desktop' }
+          ]
+        }
+      });
+      QKUI.setView('settings');
+      QKUI.renderLinuxGuide();
+    })()`);
+    const rowState = await evaluate(`(() => {
+      const row = document.getElementById('set-linux-guide-row');
+      return {
+        visible: !!row && !row.hidden,
+        badge: document.getElementById('linux-env-badge')?.textContent || '',
+        summary: document.getElementById('linux-env-summary')?.textContent || '',
+        hintCount: document.querySelectorAll('#linux-hints-list .linux-hint-item').length,
+        hasNvidiaWarn: !!document.querySelector('#linux-hints-list .linux-hint-item.is-warn'),
+      };
+    })()`);
+    assert.equal(rowState.visible, true, 'Linux guide row must auto-unhide on Linux runtime');
+    assert.equal(rowState.badge, 'Linux · appimage');
+    assert.ok(rowState.summary.includes('Arch Linux') && rowState.summary.includes('Wayland'));
+    assert.equal(rowState.hintCount, 2);
+    assert.equal(rowState.hasNvidiaWarn, true);
+
+    // Open the Linux wizard directly via button click
+    await click('#btn-linux-wizard');
+    await until('!!document.querySelector(".dlg.dlg-linux-guide")', 'linux guide wizard opened');
+    const tabsCount = await evaluate('document.querySelectorAll(".dlg-linux-guide .linux-guide-tabs button").length');
+    assert.equal(tabsCount, 7, 'Linux wizard should provide all 7 distro/deployment tabs');
+    await click('.dlg-linux-guide .linux-guide-tabs button[data-tab="kylin_uos"]');
+    await until('document.querySelector(".dlg-linux-guide .linux-cmd-code")?.textContent.includes("--linux-install-desktop")', 'Kylin/UOS tab renders desktop install command');
+    await click('.dlg-linux-guide .linux-guide-tabs button[data-tab="arch"]');
+    await until('document.querySelector(".dlg-linux-guide .linux-cmd-code")?.textContent.includes("packaging/aur/quark-drive-lite-bin")', 'Arch tab renders AUR command');
+    await click('.dlg-linux-guide .dlg-foot .btn-primary');
+    await until('!document.querySelector(".dlg.dlg-linux-guide")', 'linux guide wizard closed');
+  });
+
 });

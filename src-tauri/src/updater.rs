@@ -490,7 +490,7 @@ pub(crate) fn validate_linux_package_version(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_package_owner(exe: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn linux_package_owner(exe: &std::path::Path) -> Option<&'static str> {
     for rpm_bin in ["/usr/bin/rpm", "/bin/rpm"] {
         if std::path::Path::new(rpm_bin).is_file() {
             if let Ok(out) = std::process::Command::new(rpm_bin)
