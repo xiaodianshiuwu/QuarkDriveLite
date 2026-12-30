@@ -2588,10 +2588,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
   await t.test('macOS Overlay borderless titlebar: traffic-light clearance, banner avoidance, fullscreen collapse, narrow sidebar', async () => {
     await cdp('Page.navigate', { url: new URL('?macOverlay=1', rendererUrl).href });
-    await until('location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
+    await until('document.readyState === "complete" && location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
 
     // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1')
-    const metrics = await evaluate(`(() => {
+    const metrics = await evaluate(`(async () => {
+      const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const root = document.documentElement;
       const prevOverlay = root.dataset.macosOverlay;
       const prevFull = root.dataset.fullscreen;
@@ -2608,26 +2609,48 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       // Ensure baseline measurement has no top banner visible (a fresh fixture may show #feature-welcome)
       const prevBannersHtml = banners ? banners.innerHTML : '';
       const wasHidden = welcome.hidden;
+      const prevFeaturesConfigured = window.QKUI?.state?.settings?.featuresConfigured;
+      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = true;
       if (banners) banners.innerHTML = '';
       welcome.hidden = true;
+      void sidebar.offsetHeight;
+      await nextFrame();
 
       const normalSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const dragDisplay = getComputedStyle(dragStrip).display;
       const topbarHasDrag = topbar.hasAttribute('data-tauri-drag-region');
       const brandHasDrag = brand.hasAttribute('data-tauri-drag-region');
+      const diag = {
+        layout: root.dataset.layout,
+        overlay: root.dataset.macosOverlay,
+        fullscreen: root.dataset.fullscreen,
+        innerWidth: window.innerWidth,
+        bannersLen: banners ? banners.childNodes.length : -1,
+        welcomeHidden: welcome.hidden,
+        sheetCount: document.styleSheets.length,
+        hasOverlayRule: Array.from(document.styleSheets).some((s) => {
+          try { return Array.from(s.cssRules || []).some((r) => (r.selectorText || '').includes('data-macos-overlay')); }
+          catch { return false; }
+        }),
+      };
 
       // Showing top banner must push banner text right of traffic lights (>= 80px) and collapse duplicate sidebar pad
       welcome.hidden = false;
+      void sidebar.offsetHeight;
+      await nextFrame();
       const bannerPadLeft = parseFloat(getComputedStyle(welcome).paddingLeft);
       const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
       welcome.hidden = true;
 
       // Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
+      void sidebar.offsetHeight;
+      await nextFrame();
       const fullSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const fullDragDisplay = getComputedStyle(dragStrip).display;
 
       welcome.hidden = wasHidden;
+      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = prevFeaturesConfigured;
       if (banners) banners.innerHTML = prevBannersHtml;
       if (prevOverlay === undefined) delete root.dataset.macosOverlay;
       else root.dataset.macosOverlay = prevOverlay;
@@ -2643,16 +2666,17 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         sidebarPadWithBanner,
         fullSidebarPadTop,
         fullDragDisplay,
+        diag,
       };
     })()`);
 
-    assert.ok(metrics.normalSidebarPadTop >= 38, `macOS overlay sidebar must clear traffic lights (got ${metrics.normalSidebarPadTop})`);
+    assert.ok(metrics.normalSidebarPadTop >= 38, `macOS overlay sidebar must clear traffic lights (got ${metrics.normalSidebarPadTop}, diag=${JSON.stringify(metrics.diag)})`);
     assert.equal(metrics.dragDisplay, 'block', 'macOS overlay top drag strip must be active in windowed mode');
     assert.equal(metrics.topbarHasDrag, true, 'topbar must carry data-tauri-drag-region');
     assert.equal(metrics.brandHasDrag, true, 'brand must carry data-tauri-drag-region');
     assert.ok(metrics.bannerPadLeft >= 80, `top banner must clear traffic lights on left (got ${metrics.bannerPadLeft})`);
-    assert.ok(metrics.sidebarPadWithBanner < metrics.normalSidebarPadTop, 'sidebar must not double-pad when banner is visible');
-    assert.ok(metrics.fullSidebarPadTop < metrics.normalSidebarPadTop, 'fullscreen must collapse traffic-light top padding');
+    assert.ok(metrics.sidebarPadWithBanner < metrics.normalSidebarPadTop, `sidebar must not double-pad when banner is visible (withBanner=${metrics.sidebarPadWithBanner}, normal=${metrics.normalSidebarPadTop})`);
+    assert.ok(metrics.fullSidebarPadTop < metrics.normalSidebarPadTop, `fullscreen must collapse traffic-light top padding (full=${metrics.fullSidebarPadTop}, normal=${metrics.normalSidebarPadTop})`);
     assert.equal(metrics.fullDragDisplay, 'none', 'fullscreen must hide top drag strip');
   });
 
