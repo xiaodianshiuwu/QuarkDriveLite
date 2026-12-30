@@ -316,7 +316,7 @@ function hasCommand(cmd, args = ['--version']) {
   return !res.error && res.status === 0;
 }
 
-const HAS_RUBY = process.platform !== 'win32' && hasCommand('ruby');
+const HAS_RUBY = process.env.QDL_NO_RUBY !== '1' && process.platform !== 'win32' && hasCommand('ruby');
 
 function validateRubySyntax(filePath) {
   if (!HAS_RUBY) return;
@@ -337,8 +337,8 @@ function parseSimpleYamlFallback(filePath) {
       currentItem = null;
       continue;
     }
-    if (inInstallers && /^\s+/.test(line)) {
-      const mStart = line.match(/^\s+-\s+([A-Za-z0-9_]+):\s*(.*)$/);
+    if (inInstallers && (/^\s*-\s+/.test(line) || /^\s+/.test(line))) {
+      const mStart = line.match(/^\s*-\s+([A-Za-z0-9_]+):\s*(.*)$/);
       if (mStart) {
         currentItem = { [mStart[1]]: mStart[2].replace(/^['"]|['"]$/g, '') };
         installers.push(currentItem);
