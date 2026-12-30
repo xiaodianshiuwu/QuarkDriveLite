@@ -194,8 +194,6 @@ use clipboard::{read_clipboard_text_native, write_clipboard_text_native};
 use updater::create_private_update_stage;
 #[cfg(target_os = "linux")]
 use updater::{open_with_clean_env, strip_linux_compat_env};
-#[cfg(target_os = "windows")]
-use updater::prune_windows_update_stages;
 use updater::{
     exit_for_update, install_verified_update, prune_all_package_dirs, prune_stale_package_dirs,
     record_update_phase, report_update_ready, take_update_status,
@@ -270,6 +268,7 @@ async fn qk_call_inner(
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "engineKind": state.transfers.engine_kind(),
+            "fullscreen": window.is_fullscreen().unwrap_or(false),
             "linuxRuntime": linux_runtime,
         }));
     }

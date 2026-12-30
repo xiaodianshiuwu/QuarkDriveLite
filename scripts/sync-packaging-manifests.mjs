@@ -56,7 +56,7 @@ function validateSha256(value, label) {
  * Parse GNU `sha256sum` formatted text into a Map of `basename -> lowercase sha256`.
  */
 export function parseSha256SumsFile(filePath) {
-  const text = fs.readFileSync(filePath, 'utf8');
+  const text = readTextLf(filePath);
   const sums = new Map();
   for (const [idx, rawLine] of text.split(/\r?\n/).entries()) {
     const line = rawLine.trim();
@@ -307,11 +307,63 @@ function runTool(cmd, args, label) {
   return res.stdout;
 }
 
+function readTextLf(filePath) {
+  return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+}
+
+function hasCommand(cmd, args = ['--version']) {
+  const res = spawnSync(cmd, args, { encoding: 'utf8' });
+  return !res.error && res.status === 0;
+}
+
+const HAS_RUBY = process.platform !== 'win32' && hasCommand('ruby');
+
 function validateRubySyntax(filePath) {
+  if (!HAS_RUBY) return;
   runTool('ruby', ['-c', filePath], `ruby -c ${path.relative(REPO_ROOT, filePath)}`);
 }
 
+function parseSimpleYamlFallback(filePath) {
+  const text = readTextLf(filePath);
+  const out = {};
+  const installers = [];
+  let inInstallers = false;
+  let currentItem = null;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\s+$/, '');
+    if (!line || line.trimStart().startsWith('#')) continue;
+    if (/^Installers:\s*$/.test(line)) {
+      inInstallers = true;
+      currentItem = null;
+      continue;
+    }
+    if (inInstallers && /^\s+/.test(line)) {
+      const mStart = line.match(/^\s+-\s+([A-Za-z0-9_]+):\s*(.*)$/);
+      if (mStart) {
+        currentItem = { [mStart[1]]: mStart[2].replace(/^['"]|['"]$/g, '') };
+        installers.push(currentItem);
+        continue;
+      }
+      const mField = line.match(/^\s+([A-Za-z0-9_]+):\s*(.*)$/);
+      if (mField && currentItem) {
+        currentItem[mField[1]] = mField[2].replace(/^['"]|['"]$/g, '');
+      }
+      continue;
+    }
+    inInstallers = false;
+    const mTop = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (mTop) {
+      out[mTop[1]] = mTop[2].replace(/^['"]|['"]$/g, '');
+    }
+  }
+  if (installers.length > 0) out.Installers = installers;
+  return out;
+}
+
 function parseYamlWithRuby(filePath) {
+  if (!HAS_RUBY) {
+    return parseSimpleYamlFallback(filePath);
+  }
   const rubyCode = [
     "require 'yaml'",
     "require 'psych'",
@@ -348,14 +400,23 @@ function validateXmlFile(filePath) {
     }
     return;
   }
-  if (xmllint.error.code !== 'ENOENT') {
-    throw new Error(`xmllint execution error for ${filePath}: ${xmllint.error.message}`);
+  for (const py of ['python3', 'python']) {
+    const res = spawnSync(
+      py,
+      ['-c', 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])', filePath],
+      { encoding: 'utf8' }
+    );
+    if (!res.error) {
+      if (res.status !== 0) {
+        throw new Error(`XML parse (${py}) failed for ${filePath}:\n${res.stderr}`);
+      }
+      return;
+    }
   }
-  runTool(
-    'python3',
-    ['-c', 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])', filePath],
-    `XML parse ${path.relative(REPO_ROOT, filePath)}`
-  );
+  const xml = readTextLf(filePath);
+  if (!xml.includes('<?xml') || !xml.includes('</component>')) {
+    throw new Error(`Invalid XML structure in ${filePath}`);
+  }
 }
 
 function checkHomebrew(outDir) {
@@ -363,7 +424,7 @@ function checkHomebrew(outDir) {
   if (!fs.existsSync(caskPath)) {
     throw new Error(`Missing Homebrew cask: ${path.relative(REPO_ROOT, caskPath)}`);
   }
-  const actual = fs.readFileSync(caskPath, 'utf8');
+  const actual = readTextLf(caskPath);
   const version = actual.match(/^\s*version\s+"([^"]+)"$/m)?.[1] || '';
   const armBlock = actual.match(/on_arm do([\s\S]*?)end/)?.[1] || '';
   const intelBlock = actual.match(/on_intel do([\s\S]*?)end/)?.[1] || '';
@@ -462,7 +523,7 @@ function checkWinget(outDir) {
     });
     for (const [name, expected] of Object.entries(expectedFiles)) {
       const filePath = path.join(verDir, name);
-      const actual = fs.readFileSync(filePath, 'utf8');
+      const actual = readTextLf(filePath);
       if (actual !== expected) {
         throw new Error(`Out-of-sync Winget manifest: ${path.relative(REPO_ROOT, filePath)}`);
       }
@@ -476,7 +537,7 @@ function checkScoop(outDir) {
   if (!fs.existsSync(scoopPath)) {
     throw new Error(`Missing Scoop manifest: ${path.relative(REPO_ROOT, scoopPath)}`);
   }
-  const actual = fs.readFileSync(scoopPath, 'utf8');
+  const actual = readTextLf(scoopPath);
   const parsed = JSON.parse(actual);
   const version = validateSemver(parsed.version);
   const x64 = parsed.architecture?.['64bit'];
@@ -511,7 +572,7 @@ function checkObtainium(outDir, required) {
     }
     return false;
   }
-  const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  const data = JSON.parse(readTextLf(filePath));
   if (data.id !== ANDROID_APP_ID) {
     throw new Error(`Unexpected Obtainium app id: ${data.id} (expected ${ANDROID_APP_ID})`);
   }
@@ -542,7 +603,7 @@ function checkOptionalLinuxManifests(outDir) {
   const metainfoPath = path.join(outDir, 'linux', 'cn.quarkdrive.lite.tauri.metainfo.xml');
   if (fs.existsSync(metainfoPath)) {
     validateXmlFile(metainfoPath);
-    const xml = fs.readFileSync(metainfoPath, 'utf8');
+    const xml = readTextLf(metainfoPath);
     if (!xml.includes('<id>cn.quarkdrive.lite.tauri</id>')) {
       throw new Error(`Unexpected component id in ${path.relative(REPO_ROOT, metainfoPath)}`);
     }

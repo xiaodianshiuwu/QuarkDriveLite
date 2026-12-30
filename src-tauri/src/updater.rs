@@ -406,6 +406,8 @@ fn detect_windows_install_type_for_exe(exe: &std::path::Path) -> &'static str {
             ));
         }
     }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut reg_dirs = Vec::new();
     for root in [
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -416,6 +418,7 @@ fn detect_windows_install_type_for_exe(exe: &std::path::Path) -> &'static str {
             let full = format!(r"{root}\{sub}");
             if let Ok(out) = std::process::Command::new("reg")
                 .args(["query", &full, "/v", "InstallLocation"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
             {
                 if out.status.success() {
@@ -926,7 +929,7 @@ pub(crate) async fn install_verified_update(
     }))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const MACOS_PRIVILEGED_HELPER: &str = r##"#!/bin/sh
 pid=$1
 pkg_path=$2
@@ -1094,7 +1097,7 @@ esac
 exit 1
 "##;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const MACOS_PRIVILEGED_WRAPPER: &str = r#"
 stage=$1; helper=$2; pid=$3; pkg=$4; app=$5; status_file=$6; orig_uid=$7; cleanup=${8:-}
 osascript_bin=${QDL_OSASCRIPT_BIN:-/usr/bin/osascript}
@@ -1252,8 +1255,9 @@ fn install_deb_package(
                 succeeded = true;
             }
         }
-        if !succeeded && std::path::Path::new("/usr/bin/dpkg").is_file() {
-            if std::process::Command::new("/usr/bin/pkexec")
+        if !succeeded
+            && std::path::Path::new("/usr/bin/dpkg").is_file()
+            && std::process::Command::new("/usr/bin/pkexec")
                 .args(["/usr/bin/dpkg", "-i"])
                 .arg(path)
                 .stdin(std::process::Stdio::null())
@@ -1261,9 +1265,8 @@ fn install_deb_package(
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
-            {
-                succeeded = true;
-            }
+        {
+            succeeded = true;
         }
     }
     if !succeeded {
@@ -1345,8 +1348,9 @@ fn install_rpm_package(
                 succeeded = true;
             }
         }
-        if !succeeded && std::path::Path::new("/usr/bin/zypper").is_file() {
-            if std::process::Command::new("/usr/bin/pkexec")
+        if !succeeded
+            && std::path::Path::new("/usr/bin/zypper").is_file()
+            && std::process::Command::new("/usr/bin/pkexec")
                 .args([
                     "/usr/bin/zypper",
                     "--non-interactive",
@@ -1360,9 +1364,8 @@ fn install_rpm_package(
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
-            {
-                succeeded = true;
-            }
+        {
+            succeeded = true;
         }
         if !succeeded {
             let mut command = std::process::Command::new("/usr/bin/pkexec");

@@ -3785,7 +3785,14 @@
     if (!API.has('app', 'info')) { renderAppVersion(); return; }
     try {
       var info = await API.app.info();
-      if (info && typeof info === 'object') { state.appInfo = info; renderDownloadChannel(); renderModulePanel(); }
+      if (info && typeof info === 'object') {
+        state.appInfo = info;
+        if (typeof info.fullscreen === 'boolean') {
+          document.documentElement.dataset.fullscreen = info.fullscreen ? '1' : '0';
+        }
+        renderDownloadChannel();
+        renderModulePanel();
+      }
       if (info && info.updateRestored) toast('warn', '新版未能启动，已恢复上一版本。');
       if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }

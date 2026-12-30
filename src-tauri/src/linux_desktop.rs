@@ -315,9 +315,9 @@ fn install_user_desktop_entry(persist_x11: bool, persist_sw: bool) -> std::io::R
     let desktop_path = apps_dir.join("quark-drive-lite.desktop");
     let content = linux_guide::render_user_desktop_entry(&exec_str, &extra, &icon_value);
     std::fs::write(&desktop_path, content)?;
-    let _ = std::process::Command::new("update-desktop-database")
-        .arg(&apps_dir)
-        .status();
+    let mut udb = std::process::Command::new("update-desktop-database");
+    crate::updater::strip_linux_compat_env(&mut udb);
+    let _ = udb.arg(&apps_dir).status();
     Ok(desktop_path)
 }
 

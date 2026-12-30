@@ -1,5 +1,33 @@
 # 更新日志 · Changelog
 
+## 1.6.0-beta.4 · 2026-12-30
+
+**全平台百项深度审计修复 + macOS 沉浸式无边框 + 多架构扩展 + Docker / AUR / 全包管理器生态 + Linux 全系列上手引导**。本版统一对齐 Windows / macOS / Linux / 静态 Web / Docker / Android 全端版本号为 `1.6.0-beta.4`（`v1.6.0-beta.1` 桌面与 `v1.6.0-beta.3` Android 均可直接无缝向上升级），落地 98+ 项跨平台深度审计与线上遥测缺陷修复，并补齐 Docker 多架构镜像、官方 AUR 三包、Linux ARM64 桌面、macOS Intel DMG、Android 三架构（含 `x86_64`）与全系列 Linux 一键引导体验。
+
+### ✨ 界面与新平台/新架构扩展
+- **macOS 沉浸式无边框窗口设计**：启用原生 `TitleBarStyle::Overlay` + `hiddenTitle`，彻底移除顶部灰色标题栏与文字条，原生红黄绿交通灯无缝融入左侧边栏顶部，支持顶栏/侧栏空白区流畅拖拽、双击缩放、全屏自动收起留白、顶部横幅智能避让交通灯，并修复全屏状态下热更/重载后状态同步与 `"system"` 主题原生跟随。
+- **多架构原生发行版大幅扩展**：
+  - **Linux ARM64 桌面全套原生包**（`.deb` / `.rpm` / 双模式通用 `.AppImage`）：完整覆盖树莓派 5、飞腾/鲲鹏 ARM64 桌面与 Asahi Linux，并接入在线更新资产链路；
+  - **macOS Intel `.dmg` 磁盘镜像**：与 Apple Silicon 对齐拖拽安装体验（同时保留 `.zip` 支持应用内原位升级）；
+  - **Android 三架构通用 APK（`arm64-v8a` + `armeabi-v7a` + `x86_64`）**：原生兼容真机、Windows WSA、ChromeOS、Linux Waydroid 与 x86 平板/模拟器，并打通 Hub Ed25519 验签 APK 更新链路。
+- **官方多架构 Docker 镜像 & NAS / 反代全家桶（回应 Issue #13）**：
+  - `quark-web` 保持裸机默认 `127.0.0.1` 严格回环安全基线，同时新增 `--bind` / `QDL_WEB_BIND`、`QDL_WEB_ALLOWED_HOSTS`（域名/局域网白名单）、`QDL_WEB_ACCESS_KEY`（自定义密钥）、`QDL_WEB_DOWNLOAD_DIR`、`GET /healthz` 健康检查与 HTTPS 反向代理同源校验 + `Secure` Cookie；Web/Docker 端补齐非 HTTPS 局域网剪贴板写回降级，100% 还原桌面端全部 29 项业务功能；
+  - 新增 `Dockerfile`、`docker-compose.yml`、GHCR 双架构镜像（`linux/amd64` + `linux/arm64`）、支持 `PUID`/`PGID` 降权的 `entrypoint.sh`、Unraid 社区应用模板、Podman Rootless 配置、Nginx / Caddy / Traefik 大文件零缓冲反代模板，以及专题手册 [`docs/DOCKER_AND_NAS.md`](docs/DOCKER_AND_NAS.md)。
+- **全平台原生包管理器生态（回应 Issue #12）**：
+  - **Arch Linux / AUR**：新增官方 3 包清单（`quark-drive-lite-bin`、`quark-drive-lite`、`quark-drive-lite-web-bin` + systemd 硬化服务），补齐 `glib-networking` 与 GStreamer 解码可选依赖、修复 `umask 0077` 解包权限并在更新器中识别 `pacman` 归属（`aur`）；
+  - **macOS Homebrew Cask**、**Windows Winget & Scoop**、**Flatpak + AppStream 2.0 元数据**、**Nix Flake & NixOS 服务模块**、**Android Obtainium 导入配置**，由 `scripts/sync-packaging-manifests.mjs` 统一生成并纳入 `npm run check` 防漂移校验。
+- **Linux 全系列上手配置与可视化引导**：
+  - 新增跨发行版智能一键安装与体检脚本 `packaging/linux/install-linux-desktop.sh`（`--doctor` 体检、自动选 `.deb`/`.rpm`/`.AppImage`、校验 `SHA256SUMS.txt`、缺 FUSE2 自动附加解压参数并创建菜单图标）与裸机无头一键安装脚本 `packaging/systemd/install-quark-web.sh`；
+  - 桌面端新增 `--linux-install-desktop` 一键写入开始菜单快捷方式、升级 `--linux-diagnostics` 覆盖 9 大发行版家族与 NVIDIA/Wayland/Portal/输入法检测，并在应用内「设置 → 诊断与帮助」新增 **Linux 运行环境与配置助手卡片 + 7 标签页交互式配置向导**（命令一键复制）；配套全新 800 行新手手册 [`docs/LINUX_GUIDE.md`](docs/LINUX_GUIDE.md)。
+
+### 🛡️ 全平台 98+ 项深度审计与遥测实证修复
+- **核心与云盘协议（Core / Session / Library / Agent）**：放行验证过的 `/2/clouddrive/file/advanced_sort`（彻底修复星标文件列表本地 `FORBIDDEN`）；批量操作超 500 项自动分片并轮询聚合全部 `taskIds`；补齐 `fs.library` 等写操作 `_expectedSessionGeneration` 切号守卫；修复服务端收缩页长提前止步与 `share.detail` 缺 `data.list` 误判空目录；修复深度回收站 `sort` 参数（`V01`）与「移回回收站」语义对齐；修复直链 MP4 过期刷新误走原文件下载而非 `v2/play`；修复隐私空间内联预览吊销与扫码切号未清 `secret_token`；修复 `downloadDir` 宿主路径校验与 Linux 无头默认不落 `/tmp`；支持 `"system"` 跟随系统主题；`Core::call` / `TransferManager::call` 堆分配消除大状态机栈溢出。
+- **传输引擎（Transfer）**：严禁未知大小（`sizeKnown=false`）误走 0 字节直出；下载/上传重名冲突目录确定性消歧防合并；上传目录查找完整分页（突破 500 项限制）并严查异步 `fs.mkdir` 失败；拦截 Windows 保留设备名上标变体（`COM¹`/`LPT²`）；`WatermarkHasher` 改为非阻塞条件变量唤醒并补齐落盘 `sync_all()` 与 fallback CRC64 校验；`< 4 MiB` 小文件关键提交阶段强制落盘 checkpoint 保障 `COMMIT_UNCERTAIN`；修复 `std` 单分片续传与过期防死锁重置、32–64 MiB 防二次哈希及 `FallbackToLegacy` 恢复原始分片大小；新增 `ReadOnlyFilesystem`（`EROFS`）与 `PermissionDenied` 致命磁盘错误自动暂停同账号剩余排队下载队列保护（消除遥测观察到的级联刷屏报错）。
+- **桌面端 / Web / 更新器**：修复扫码后后台 `getUserInfo` 误触发切号重置视图（`D01` / `G04`）、预览失败路径 `ReferenceError`/`TypeError`（`G01`）、Web 流式上传长持读锁致全站饿死（`G02`）、Web 下载截断文件仍返 200（`W02`）、追更跳转外链被丢弃（`G03`）、P1 传输方向筛选「清空筛选」失效（`G07`）；修复资料目录迁移重写加密 `session.bin` 内 `downloadDir` 与任务断点（`X06`）；修复 Windows `reg query` 闪黑框与便携版误判（`N01`）、macOS 提权更新恢复与残留清理（`M01`/`G08`）、Linux RPM/DEB/AUR 识别与授权回退（`L03`/`L04`）及 Hub 误触发回退推荐（`D07`/`G05`）。
+- **Android 端（整合 beta.2 / beta.3 并补全 43 项修复）**：修复 HLS `source:"hls"` 缺失 `/play.m3u8` 致全线 502（`G24`）、画质字段解析与不可用拦截（`G25`）、前台服务 600ms 反复重启覆盖进度条（`G26`）、Android 15 `onTimeout` 异步暂停被提前取消（`G27`）、杀进程后通知栏动作失效（`G28`）、冷启动外部 Intent 抢跑 `boot()` 与重建重复上传（`G29`）、AOSP `optString` 字面 `"null"`（`G30`）、`FileProvider` 越界崩溃（`G31`）、`system` 主题与运行中任务取消（`G32`/`G33`）、无 APK 桌面版本误弹 Android 更新（`G34`）、点文件 `.env` 被剥点（`A25`）、导出前文件完整性校验（`A19`）、注销完整清理 WebView Cookie 与账号态（`G37`）及嵌套暂存清理（`G40`）。
+
+---
+
 ## 1.6.0-beta.1 · 2026-12-27
 
 **重大架构升级 + AGPL-3.0 全量开源 + 全新 P1 / A1 现代界面 + Android 原生全功能 Beta**。完整高速下载/上传与零污染快传引擎正式纳入公开仓库并采用 **GNU AGPL-3.0-only** 开源；桌面端（P1）与 Android 端（A1）默认升级为全新现代工作台（支持在设置中一键无损切回经典旧版）；同步完成全平台深度安全审计、服务端全面防爆破/防探测加固以及 Android 8.0–16 兼容与后台保活实时通知栏体验升级。

@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "quark-android"
-version = "1.6.0-beta.3"
+version = "1.6.0-beta.4"
 dependencies = [
  "fs2",
  "getrandom 0.4.3",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "quark-core"
-version = "1.6.0-beta.1"
+version = "1.6.0-beta.4"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "quark-drive-lite-tauri"
-version = "1.6.0-beta.1"
+version = "1.6.0-beta.4"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "quark-web"
-version = "1.6.0-beta.1"
+version = "1.6.0-beta.4"
 dependencies = [
  "fs2",
  "futures-util",

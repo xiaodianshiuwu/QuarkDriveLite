@@ -352,7 +352,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           APPIMAGE_EXTRACT_AND_RUN: '1'
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-          ARCH: ${{ matrix.arch }}
+          QDL_ARCH: ${{ matrix.arch }}
         run: |
           npm run build -- -- --locked --features proprietary-engine
           mkdir -p dist-release
@@ -364,25 +364,25 @@ jobs:
           test "${#deb[@]}" -eq 1
           test "${#rpm[@]}" -eq 1
           test "${#appimage[@]}" -eq 1
-          cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.deb"
-          cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.rpm"
-          bash scripts/build-compat-appimage.sh "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
-          chmod +x "dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
+          cp "${deb[0]}" "dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.deb"
+          cp "${rpm[0]}" "dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.rpm"
+          bash scripts/build-compat-appimage.sh "${appimage[0]}" "dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.AppImage"
+          chmod +x "dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.AppImage"
       - name: Verify ELF ABI, symbol versions, recursive closure and Linux container matrix (${{ matrix.arch }})
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          ARCH: ${{ matrix.arch }}
+          QDL_ARCH: ${{ matrix.arch }}
           DEB_ARCH: ${{ matrix.deb_arch }}
           RPM_ARCH: ${{ matrix.rpm_arch }}
           DOCKER_PLATFORM: ${{ matrix.docker_platform }}
         run: |
           version=$(node -p "require('./package.json').version")
-          deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.deb"
-          rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.rpm"
-          image="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH.AppImage"
-          node scripts/verify-linux-compat.mjs --mode deb --arch "$ARCH" --package "$deb" --max-glibc 2.34 --max-glibcxx none
-          node scripts/verify-linux-compat.mjs --mode rpm --arch "$ARCH" --package "$rpm" --max-glibc 2.34 --max-glibcxx none
-          node scripts/verify-linux-compat.mjs --mode appimage --arch "$ARCH" --package "$image"
+          deb="$PWD/dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.deb"
+          rpm="$PWD/dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.rpm"
+          image="$PWD/dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH.AppImage"
+          node scripts/verify-linux-compat.mjs --mode deb --arch "$QDL_ARCH" --package "$deb" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode rpm --arch "$QDL_ARCH" --package "$rpm" --max-glibc 2.34 --max-glibcxx none
+          node scripts/verify-linux-compat.mjs --mode appimage --arch "$QDL_ARCH" --package "$image"
           test "$(dpkg-deb -f "$deb" Architecture)" = "$DEB_ARCH"
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           package=$(dpkg-deb -f "$deb" Package)
@@ -405,7 +405,7 @@ jobs:
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
           bash scripts/linux-compat-container-test.sh appimage ubuntu:20.04 "$DOCKER_PLATFORM" "$image" 0
           bash scripts/linux-compat-container-test.sh appimage debian:11 "$DOCKER_PLATFORM" "$image" 0
-          if [ "$ARCH" = x64 ]; then
+          if [ "$QDL_ARCH" = x64 ]; then
             bash scripts/linux-compat-container-test.sh appimage debian:10 "$DOCKER_PLATFORM" "$image" 0
             bash scripts/linux-compat-container-test.sh appimage rockylinux:9 "$DOCKER_PLATFORM" "$image" 0
           fi
@@ -596,7 +596,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-          ARCH: ${{ matrix.arch }}
+          QDL_ARCH: ${{ matrix.arch }}
           MUSL_TARGET: ${{ matrix.musl_target }}
           RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
@@ -604,16 +604,16 @@ jobs:
           export "$cc_var=musl-gcc"
           node scripts/tauri.js build-web --target "$MUSL_TARGET" --features proprietary-engine
           version=$(node -p "require('./package.json').version")
-          asset="$PWD/dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
+          asset="$PWD/dist-release/QuarkDriveLite-$version-Linux-$QDL_ARCH-Web.tar.gz"
           work=$(mktemp -d)
           install -m 755 "target/$MUSL_TARGET/release/quark-web" "$work/quark-web"
           printf '%s\n' './quark-web' 'http://127.0.0.1:8787/' \
             'Static musl binary (zero glibc/GTK dependency). See docs/PLATFORM_SUPPORT.md.' > "$work/README.txt"
           tar -C "$work" -czf "$asset" quark-web README.txt
-          node scripts/verify-linux-compat.mjs --mode web --arch "$ARCH" --archive "$asset"
+          node scripts/verify-linux-compat.mjs --mode web --arch "$QDL_ARCH" --archive "$asset"
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
-          if [ "$ARCH" = x64 ]; then
+          if [ "$QDL_ARCH" = x64 ]; then
             web_browser=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
             test -n "$web_browser" && test -x "$web_browser"
             env HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY" \
@@ -977,7 +977,7 @@ jobs:
           TAG_NAME: ${{ needs.release-source.outputs.tag }}
         run: |
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME")
-          for suffix in Linux-x64.rpm Linux-x64.AppImage Linux-arm64.rpm Linux-arm64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz; do
+          for suffix in Linux-x64.rpm Linux-x64.AppImage Linux-arm64.rpm Linux-arm64.AppImage Linux-x64-Web.tar.gz Linux-arm64-Web.tar.gz Android-universal.apk; do
             asset="QuarkDriveLite-${TAG_NAME#v}-$suffix"
             digest="sha256:$(sha256sum "all-artifacts/$asset" | cut -d ' ' -f 1)"
             size=$(stat -c %s "all-artifacts/$asset")
@@ -1000,7 +1000,7 @@ jobs:
   publish-docker:
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     environment: official-release
-    needs: [release-source, audit-artifacts]
+    needs: [release-source, audit-artifacts, publish]
     permissions:
       contents: read
       packages: write

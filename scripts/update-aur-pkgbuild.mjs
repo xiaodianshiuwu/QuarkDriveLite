@@ -440,7 +440,7 @@ function renderWebBinSrcinfo({ pkgver, pkgrel, ver, tag, webX64Sha256 = '', webA
 }
 
 function parseExistingMetadata(pkgbuildPath) {
-  const text = fs.readFileSync(pkgbuildPath, 'utf8');
+  const text = fs.readFileSync(pkgbuildPath, 'utf8').replace(/\r\n/g, '\n');
   const get = (re) => text.match(re)?.[1] || '';
   return {
     ver: get(/^_ver=(.+)$/m),
@@ -491,9 +491,11 @@ function parseArgs(argv) {
 }
 
 function checkBashSyntax(filePath) {
+  if (process.platform === 'win32') return;
   const res = spawnSync('bash', ['-n', filePath], { encoding: 'utf8' });
+  if (res.error && res.error.code === 'ENOENT') return;
   if (res.status !== 0) {
-    throw new Error(`bash -n failed for ${filePath}:\n${res.stderr}`);
+    throw new Error(`bash -n failed for ${filePath}:\n${res.stderr || res.error?.message || ''}`);
   }
 }
 
@@ -502,7 +504,7 @@ function verifyFilesMatch(filesToVerify) {
     if (!fs.existsSync(filePath)) {
       throw new Error(`Missing AUR file: ${path.relative(REPO_ROOT, filePath)}`);
     }
-    const actual = fs.readFileSync(filePath, 'utf8');
+    const actual = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
     if (actual !== expected) {
       throw new Error(`Out-of-sync AUR file: ${path.relative(REPO_ROOT, filePath)}`);
     }

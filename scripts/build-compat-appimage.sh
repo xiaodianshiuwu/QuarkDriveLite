@@ -532,7 +532,7 @@ if [ "$is_cli_only" -eq 0 ] && [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] &
     cache_tmp="$cache_file.$$"
     if "$APPDIR/usr/lib-compat/__LD_LINUX_NAME__" \
       --inhibit-rpath "" \
-      --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib-compat" \
+      --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__:$APPDIR/usr/lib-compat" \
       "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders"/*.so \
       > "$cache_tmp" 2>/dev/null && mv -f "$cache_tmp" "$cache_file" 2>/dev/null; then
       export GDK_PIXBUF_MODULE_FILE="$cache_file"

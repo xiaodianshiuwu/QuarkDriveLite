@@ -34,6 +34,7 @@ const auditedPackages = [
   ['linux-arm64-appimage-github', 'Linux-arm64.AppImage'],
   ['linux-x64-web-github', 'Linux-x64-Web.tar.gz'],
   ['linux-arm64-web-github', 'Linux-arm64-Web.tar.gz'],
+  ['android-universal-apk-github', 'Android-universal.apk'],
 ].map(([key, suffix]) => {
   const filename = prefix + suffix;
   const contents = readFileSync(resolve('all-artifacts', filename));

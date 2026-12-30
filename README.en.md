@@ -7,9 +7,9 @@
 [**简体中文**](README.md) · **English**
 
 **A lightweight, ad-free, fully open-source (AGPL-3.0-only) cross-platform Quark Cloud Drive client**  
-Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS, Linux (DEB · RPM · AppImage), Headless Static Linux Web (`x64` / `ARM64`), and Native Android 8.0–16**
+Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS (Borderless), Linux `x64`/`ARM64` (DEB · RPM · AppImage · AUR · Flatpak · Nix), Docker / NAS / Static Web, and Native Android 8.0–16 (3-ABI)**
 
-[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.1-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1)
+[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.4-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4)
 [![Release](https://img.shields.io/badge/stable-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -18,7 +18,7 @@ Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS, Linux (DEB
 [![Privacy](https://img.shields.io/badge/stable%20default-zero%20telemetry-10b981?style=flat-square)](#architecture--security)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**Try v1.6.0-beta.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
+[**Try v1.6.0-beta.4**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Linux Guide**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
 
 </div>
 
@@ -29,7 +29,7 @@ Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS, Linux (DEB
 Official cloud-drive desktop clients often ship heavy Electron runtimes, splash ads, background daemons, and limited Linux support. Quark Drive Lite replaces that with a focused **Tauri 2 + Rust** workspace designed around three principles:
 
 - **Small native footprint, zero Electron**: Uses the OS native WebView and a compiled Rust core. Official `v1.5.0` native installers range from **3.39 MB** (Windows Setup) to **6.06 MB** (macOS DMG), with headless Linux Web tarballs under **3 MB**.
-- **Minimal by default, modular on demand**: Starts clean with core file management and transfers. **23 modular feature switches** in **Feature Manager** (Minimal / Standard / Advanced / Custom presets + extension search) let you opt into only what you need.
+- **Minimal by default, modular on demand**: Starts clean with core file management and transfers. **29 modular feature switches** in **Feature Manager** (Minimal / Standard / Advanced / Custom presets + extension search) let you opt into only what you need.
 - **Desktop + headless server parity**: Runs identically on Windows, macOS, Linux desktops, and headless Linux servers / NAS / Raspberry Pi via `quark-web` over SSH port forwarding — without X11, Wayland, GTK, WebKitGTK, or Node.js.
 
 ### Who It's Built For
@@ -44,7 +44,7 @@ Official cloud-drive desktop clients often ship heavy Electron runtimes, splash 
 
 | Area | Capabilities |
 |---|---|
-| **Modular Feature Manager & Previews** | 23 opt-in switches. Double-click on-demand previews for video, audio, images, UTF-8 text, PDF, and Office files; video playback supports immersive fullscreen, keyboard seek, progress resume, sequential folder playback, speed control, SRT/VTT subtitles, adaptive quality, and automatic direct-link renewal. |
+| **Modular Feature Manager & Previews** | 29 opt-in switches. Double-click on-demand previews for video, audio, images, UTF-8 text, PDF, and Office files; video playback supports immersive fullscreen, keyboard seek, progress resume, sequential folder playback, speed control, SRT/VTT subtitles, adaptive quality, and automatic direct-link renewal. |
 | **Unified QR Login & Optional Fast Transfer** | Offline vector SVG QR login authorizes both standard cloud drive access and Fast Transfer in one scan (with web/SMS login and manual cookie fallback). Standard high-speed download is the default; users can opt into **Fast Transfer Priority** in Feature Manager (`<= 2 MiB` files stay on standard channel automatically, with seamless fallback if unavailable). |
 | **Share Link Import & Direct Download** | Top-bar share importer (`Ctrl+Shift+V` / `⌘⇧V`) with strictly local clipboard detection (never uploads clipboard text). Browse shared subfolders, save to your drive, or download directly without saving first; `41020/41060` direct-download restrictions offer a one-click "Save to Drive" action persisted across restarts. |
 | **Open-Source High-Speed Transfers & Folder Uploads** | Fully open-source `AGPL-3.0-only` transfer engine featuring **4-regime adaptive download concurrency**, **multi-IPv4 round-robin + per-IP EWMA slow-IP deprioritization**, **hard `< 384 MiB` chunking**, **tail-only speculative hedging**, and **pipelined pre-auth uploads**. Also includes recursive streaming folder upload, dedicated `< 2 MiB` small-file lane, local zero-byte publishing, true single-stream/chunked resume (`Range` + `If-Range`), checksum validation (`CONTENT_MISMATCH` protection without overwriting existing files), and virtualized queues for thousands of tasks. |
@@ -155,7 +155,7 @@ sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787
 
 # macOS Homebrew Cask / Windows Winget & Scoop / Arch AUR / Nix Flake
 brew install --cask --no-quarantine ./packaging/homebrew/Casks/quark-drive-lite.rb
-winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/1.6.0-beta.1
+winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/<ver>
 scoop install packaging/scoop/quark-drive-lite.json
 (cd packaging/aur/quark-drive-lite-bin && makepkg -si)
 nix run .#quark-web

@@ -7,9 +7,9 @@
 **简体中文** · [**English**](README.en.md)
 
 **极致轻量、高速直连、干净克制的夸克网盘全平台开源客户端（AGPL-3.0-only）**  
-**Tauri 2 + Rust + Jetpack Compose** 原生内核 · 覆盖 **Windows / macOS / Linux (DEB · RPM · AppImage) / Linux 静态 Web 端 / Android 8.0–16 原生客户端**
+**Tauri 2 + Rust + Jetpack Compose** 原生内核 · 覆盖 **Windows / macOS (无边框) / Linux x64·ARM64 (DEB · RPM · AppImage · AUR · Flatpak · Nix) / Docker·NAS·静态 Web / Android 8.0–16 (三架构)**
 
-[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.1-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1)
+[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.4-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4)
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -19,7 +19,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**体验 v1.6.0-beta.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.1) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
+[**体验 v1.6.0-beta.4**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Linux 教程**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -33,7 +33,8 @@
 - **🪶 默认极简，29 项能力按需开启**：首次打开仅保留核心文件管理与传输；侧栏「功能管理」提供 **极简 / 标准 / 高级 / 自定义** 预设，包含在线预览、私密空间、离线下载、深度回收站、系列合集与设备备份，需要什么开什么。
 - **⚡ 一步扫码登录 & L1 零污染快传加速**：离线矢量二维码一次手机扫码即可同时打通网盘与快传授权；v1.6 升级 **L1 零污染直签快传（不刷屏「发给自己」）**，免费用户一键开启即可显著提速，不可用时无缝回退普通下载。
 - **🚀 AGPL-3.0 全量开源的新一代高速引擎**：内置 **5 工况自适应下载 + 全局防限速熔断（`AntiThrottleGuard`）**、**双栈 Happy Eyeballs（IPv6/IPv4）+ EWMA 慢 IP 降权**、**HTTP/2 双客户端**、**`pds_version="std"` 3-RPC 小文件直传与大文件批量签名上传**、**硬件加速双线程 SHA-1/MD5**、**零重扫水位线流式校验（`WatermarkHasher`）+ CRC64** 与可选 **强校验 HTTP/80 加速**。
-- **📱 Android 8.0–16 原生客户端（Jetpack Compose + 共享 Rust 内核）**：支持 16KB 页对齐与 `arm64-v8a`/`armeabi-v7a` 通用包；内置 **通知栏实时上传/下载进度条（速度、ETA、展开多任务明细、一键暂停/续传）** 与 **12 大国产/原生 ROM（小米/华为/荣耀/OPPO/一加/真我/vivo/三星/魅族等）一键跳转电池无限制、自启动与锁定后台指引**。
+- **🖥️ macOS 沉浸式无边框 & 全生态覆盖**：macOS 采用原生 `Overlay` 无边框透明标题栏；覆盖 Linux x64/ARM64（DEB/RPM/AppImage/AUR/Flatpak/Nix + 一键安装脚本与向导）、Docker/NAS/反代、Homebrew/Winget/Scoop。
+- **📱 Android 8.0–16 原生客户端（Jetpack Compose + 共享 Rust 内核）**：支持 16KB 页对齐与 `arm64-v8a`/`armeabi-v7a`/`x86_64` 三架构通用包（兼容真机/WSA/ChromeOS/Waydroid）；内置 **通知栏实时上传/下载进度条（速度、ETA、展开多任务明细、一键暂停/续传）** 与 **12 大国产/原生 ROM（小米/华为/荣耀/OPPO/一加/真我/vivo/三星/魅族等）一键跳转电池无限制、自启动与锁定后台指引**。
 - **🛡️ 正式版默认严格零外传**：默认完全关闭作者服务器连接，本地凭据采用 **QCK2 AES-256-GCM** 加密存储，全部网盘请求由 Rust 内核直连官方 HTTPS 接口。
 
 ---
@@ -42,7 +43,7 @@
 
 | 模块 | 能力与实际体验 |
 |---|---|
-| **功能管理与在线预览** | 23 个模块化开关；支持视频 / 音频 / 图片 / UTF-8 文本 / PDF / Office 按需在线预览、全屏沉浸播放与外挂字幕。 |
+| **功能管理与在线预览** | 29 个模块化开关；支持视频 / 音频 / 图片 / UTF-8 文本 / PDF / Office（含隐私空间内音视频）按需在线预览、全屏沉浸播放与外挂字幕。 |
 | **开源高速下载与可选快传** | 默认走普通高速通道（4 工况自适应并发、多 IPv4 轮询 + EWMA 慢 IP 降权、`< 384 MiB` 硬分片上限、尾部投机对冲）；可在「功能管理」开启「快传优先」（新下载发给自己提速，`≤ 2 MiB` 小文件直走普通通道）；单流/分片真断点续传、校验失败保护与批量暂停/恢复/重试。 |
 | **外链导入与免转存直下** | 顶栏一键导入与本地剪贴板探测（绝不上传原文）；支持面包屑钻取子目录、保存到网盘或免转存直下整目录，失败任务跨重启保留一键转存入口。 |
 | **整文件夹直传与流水线上传** | 流水线预授权上传与整文件夹递归直传（同层并发建树、逐层流式开传）；`<2 MiB` 小文件独立并发快车道、`0 字节` 本地直出与千级队列流畅虚拟滚动。 |
@@ -167,7 +168,7 @@ sudo bash packaging/systemd/install-quark-web.sh --bind 0.0.0.0 --port 8787
 brew install --cask --no-quarantine ./packaging/homebrew/Casks/quark-drive-lite.rb
 
 # Windows Winget（安装版） / Scoop（便携版）
-winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/1.6.0-beta.1
+winget install -m packaging/winget/manifests/x/xiaodianshiuwu/QuarkDriveLite/<ver>
 scoop install packaging/scoop/quark-drive-lite.json
 
 # Arch Linux / Manjaro / EndeavourOS（AUR 官方 3 包）
