@@ -1,8 +1,8 @@
 # Maintainer: xiaodianshiuwu <97322541+xiaodianshiuwu@users.noreply.github.com>
 pkgname=quark-drive-lite
-_ver=1.6.0-beta.1
-_tag=v1.6.0-beta.1
-pkgver=1.6.0beta1
+_ver=1.6.0-beta.4
+_tag=v1.6.0-beta.4
+pkgver=1.6.0beta4
 pkgrel=1
 pkgdesc='Lightweight native Quark Cloud Drive desktop client built with Tauri 2 + Rust'
 arch=('x86_64' 'aarch64')
@@ -15,7 +15,7 @@ provides=('quark-drive-lite')
 conflicts=('quark-drive-lite-bin' 'quark-drive-lite-git')
 options=('!lto')
 source=("QuarkDriveLite-${_ver}.tar.gz::https://github.com/xiaodianshiuwu/QuarkDriveLite/archive/refs/tags/${_tag}.tar.gz")
-sha256sums=('b906987b8d305ad6e9faaf90eecb4198a36951af152c8543a8a1d71273b6b9bc')
+sha256sums=('994945a035a810302582e21d1e7819e4eaae5496022ae5ac254dfdfbaf8041eb')
 
 prepare() {
     cd "$srcdir/QuarkDriveLite-${_ver}"

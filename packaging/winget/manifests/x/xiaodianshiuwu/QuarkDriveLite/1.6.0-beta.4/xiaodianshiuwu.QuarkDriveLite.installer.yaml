@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: xiaodianshiuwu.QuarkDriveLite
+PackageVersion: 1.6.0-beta.4
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /S
+UpgradeBehavior: install
+ReleaseDate: 2026-12-30
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.4/QuarkDriveLite-1.6.0-beta.4-Windows-x64-Setup.exe
+  InstallerSha256: 01D24FF5917360F1DBE301805B9631CD80D39BE9529BBCB2F707F85876629EFE
+ManifestType: installer
+ManifestVersion: 1.6.0

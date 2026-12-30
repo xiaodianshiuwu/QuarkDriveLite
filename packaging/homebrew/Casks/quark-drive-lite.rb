@@ -1,15 +1,15 @@
 cask "quark-drive-lite" do
-  version "1.6.0-beta.1"
+  version "1.6.0-beta.4"
 
   on_arm do
-    sha256 "14754a08ed6a80ad14c141ca149ab5e39471338edb330b20bcf13787410ddf66"
+    sha256 "35ebdfec090d741de933d605c6d15914555b9d26ec112856d06830adeec40adc"
 
     url "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v#{version}/QuarkDriveLite-#{version}-macOS-arm64.dmg"
   end
   on_intel do
-    sha256 "b29e3395fef9ab7a218fdc4f8144930041aeaae4d6defbd322d2a921ed678bca"
+    sha256 "6ee4454ff7f11a9351882b99b31b928c1c593953207347ce776ef807176d938a"
 
-    url "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v#{version}/QuarkDriveLite-#{version}-macOS-x64.zip"
+    url "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v#{version}/QuarkDriveLite-#{version}-macOS-x64.dmg"
   end
 
   name "Quark Drive Lite"

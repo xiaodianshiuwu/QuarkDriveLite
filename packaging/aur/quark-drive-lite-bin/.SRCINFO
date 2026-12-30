@@ -1,9 +1,10 @@
 pkgbase = quark-drive-lite-bin
 	pkgdesc = Lightweight native Quark Cloud Drive desktop client built with Tauri 2 + Rust (prebuilt binary)
-	pkgver = 1.6.0beta1
+	pkgver = 1.6.0beta4
 	pkgrel = 1
 	url = https://github.com/xiaodianshiuwu/QuarkDriveLite
 	arch = x86_64
+	arch = aarch64
 	license = AGPL-3.0-only
 	depends = gtk3
 	depends = webkit2gtk-4.1
@@ -23,7 +24,9 @@ pkgbase = quark-drive-lite-bin
 	conflicts = quark-drive-lite-git
 	options = !strip
 	options = !debug
-	source_x86_64 = QuarkDriveLite-1.6.0-beta.1-Linux-x64.deb::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.1/QuarkDriveLite-1.6.0-beta.1-Linux-x64.deb
-	sha256sums_x86_64 = e338675cd57f21bf78735355ef8e9508743080af3dde0c3cddaec0209adf3b85
+	source_x86_64 = QuarkDriveLite-1.6.0-beta.4-Linux-x64.deb::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.4/QuarkDriveLite-1.6.0-beta.4-Linux-x64.deb
+	sha256sums_x86_64 = 960f51e0d648f88f15deee9efe099bb2fc697876e7f7946586afbcd8563b60ff
+	source_aarch64 = QuarkDriveLite-1.6.0-beta.4-Linux-arm64.deb::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.4/QuarkDriveLite-1.6.0-beta.4-Linux-arm64.deb
+	sha256sums_aarch64 = cda563a12896273cb5493a4366a0ed6654b4c93ce8f0ba0635a7298a9ca3280f
 
 pkgname = quark-drive-lite-bin
