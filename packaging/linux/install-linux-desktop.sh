@@ -426,8 +426,13 @@ main() {
 
   local tag ver asset_name
   if [[ "$DRY_RUN" -eq 1 && -z "$VERSION" ]]; then
-    tag="v<latest>"
-    ver="<latest>"
+    if [[ "$PRERELEASE" -eq 1 ]]; then
+      tag="v<latest-prerelease>"
+      ver="<latest-prerelease>"
+    else
+      tag="v<latest>"
+      ver="<latest>"
+    fi
   else
     tag=$(resolve_release_tag)
     ver="${tag#v}"
@@ -505,7 +510,8 @@ main() {
   esac
 }
 
-# Allow unit testing helper functions without running main when sourced.
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# Allow unit testing helper functions without running main when sourced,
+# while still executing main when piped via `curl ... | bash -s -- ...`.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   main "$@"
 fi
