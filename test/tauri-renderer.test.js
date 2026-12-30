@@ -2587,8 +2587,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   });
 
   await t.test('macOS Overlay borderless titlebar: traffic-light clearance, banner avoidance, fullscreen collapse, narrow sidebar', async () => {
-    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
-    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
+    await cdp('Page.navigate', { url: new URL('?macOverlay=1', rendererUrl).href });
+    await until('location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
 
     // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1')
     const metrics = await evaluate(`(() => {
@@ -2602,7 +2602,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       const dragStrip = document.querySelector('.mac-drag-strip');
       const topbar = document.querySelector('.topbar');
       const brand = document.querySelector('.brand');
+      const banners = document.getElementById('banners');
       const welcome = document.getElementById('feature-welcome');
+
+      // Ensure baseline measurement has no top banner visible (a fresh fixture may show #feature-welcome)
+      const prevBannersHtml = banners ? banners.innerHTML : '';
+      const wasHidden = welcome.hidden;
+      if (banners) banners.innerHTML = '';
+      welcome.hidden = true;
 
       const normalSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const dragDisplay = getComputedStyle(dragStrip).display;
@@ -2610,17 +2617,18 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       const brandHasDrag = brand.hasAttribute('data-tauri-drag-region');
 
       // Showing top banner must push banner text right of traffic lights (>= 80px) and collapse duplicate sidebar pad
-      const wasHidden = welcome.hidden;
       welcome.hidden = false;
       const bannerPadLeft = parseFloat(getComputedStyle(welcome).paddingLeft);
       const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
-      welcome.hidden = wasHidden;
+      welcome.hidden = true;
 
       // Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
       const fullSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const fullDragDisplay = getComputedStyle(dragStrip).display;
 
+      welcome.hidden = wasHidden;
+      if (banners) banners.innerHTML = prevBannersHtml;
       if (prevOverlay === undefined) delete root.dataset.macosOverlay;
       else root.dataset.macosOverlay = prevOverlay;
       if (prevFull === undefined) delete root.dataset.fullscreen;
@@ -2649,8 +2657,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   });
 
   await t.test('Linux runtime guide card and interactive distro configuration wizard work end-to-end', async () => {
-    await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
-    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'linux guide fixture ready');
+    await cdp('Page.navigate', { url: new URL('?linuxGuide=1', rendererUrl).href });
+    await until('location.search.includes("linuxGuide=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'linux guide fixture ready');
 
     // Inject a realistic Linux Arch + Wayland + NVIDIA runtime payload and trigger renderLinuxGuide()
     await evaluate(`(() => {

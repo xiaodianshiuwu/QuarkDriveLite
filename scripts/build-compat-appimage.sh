@@ -198,6 +198,7 @@ HERE=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
 APPDIR=\$(cd "\$HERE/../.." && pwd)
 if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
   exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
+    --inhibit-cache \\
     --inhibit-rpath "" \\
     --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib-compat" \\
     "\$HERE/$sandbox_tool.real" "\$@"
@@ -208,6 +209,7 @@ for sys_bin in "/usr/bin/$sandbox_tool" "/bin/$sandbox_tool"; do
   fi
 done
 exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
+  --inhibit-cache \\
   --inhibit-rpath "" \\
   --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib-compat" \\
   "\$HERE/$sandbox_tool.real" "\$@"
@@ -364,6 +366,7 @@ while [ "\$APPDIR" != "/" ] && [ ! -d "\$APPDIR/usr/lib-compat" ]; do
 done
 if [ "\${QDL_COMPAT_LOADER:-0}" = "1" ]; then
   exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
+    --inhibit-cache \\
     --inhibit-rpath "" \\
     --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
     "\$HERE/$base.real" "\$@"
@@ -377,6 +380,7 @@ INPLACE
 HERE=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
 APPDIR=\$(cd "\$HERE/../../.." && pwd)
 exec "\$APPDIR/usr/lib-compat/${LD_LINUX_NAME}" \\
+  --inhibit-cache \\
   --inhibit-rpath "" \\
   --library-path "\$APPDIR/usr/lib:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}:\$APPDIR/usr/lib/webkit2gtk-4.1:\$APPDIR/usr/lib/${MULTIARCH_TRIPLET}/webkit2gtk-4.1:\$APPDIR/usr/lib-compat" \\
   "\$APPDIR/$REL_WEBKIT_DIR/$base.real" "\$@"
@@ -531,6 +535,7 @@ if [ "$is_cli_only" -eq 0 ] && [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders" ] &
     cache_file="$cache_dir/loaders_${mount_tag}.cache"
     cache_tmp="$cache_file.$$"
     if "$APPDIR/usr/lib-compat/__LD_LINUX_NAME__" \
+      --inhibit-cache \
       --inhibit-rpath "" \
       --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__:$APPDIR/usr/lib-compat" \
       "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" "$APPDIR/usr/lib/gdk-pixbuf-2.0/loaders"/*.so \
@@ -550,7 +555,11 @@ fi
 export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export GTK_PATH="$APPDIR/usr/lib/gtk-3.0"
 
+# Pass --inhibit-cache to block legacy host /etc/ld.so.cache lookup AND keep the
+# direct ld-linux skip_args count even (6), working around glibc 2.35 aarch64
+# RTLD_START odd-skip_args auxv misalignment that causes GLib getauxval(AT_SECURE) ENOENT.
 exec "$APPDIR/usr/lib-compat/__LD_LINUX_NAME__" \
+  --inhibit-cache \
   --inhibit-rpath "" \
   --library-path "$APPDIR/usr/lib:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__:$APPDIR/usr/lib/webkit2gtk-4.1:$APPDIR/usr/lib/__MULTIARCH_TRIPLET__/webkit2gtk-4.1:$APPDIR/usr/lib-compat" \
   "$APPDIR/usr/bin/quark-drive-lite-tauri" "$@"
