@@ -42,7 +42,7 @@
 | **Steam Deck (SteamOS)、Fedora Silverblue / Kinoite 等不可变系统** | **通用智能 AppImage**（或本地构建 Flatpak） | `QuarkDriveLite-<版本>-Linux-x64.AppImage` | 不改动只读系统分区、不重启即用，且自带应用内原位自更新 |
 | **NixOS / Home Manager** | **官方 Nix Flake** | [`flake.nix`](../flake.nix)（桌面或 `nixosModules.quark-web`） | 声明式配置，桌面端与 Web 端开箱即用 |
 | **树莓派 4/5、ARM64 单板机、无桌面 VPS、SSH 服务器** | **全静态 Web 版（Systemd）** | [`install-quark-web.sh`](../packaging/systemd/install-quark-web.sh) / `*-Web.tar.gz` | 零桌面/零 glibc 依赖，在任意电脑/手机浏览器里操作网盘 |
-| **群晖、威联通、飞牛 fnOS、Unraid、绿联等 NAS** | **Docker Compose** | `ghcr.io/xiaodianshiuwu/quark-drive-lite:latest` | 一键容器化运行，详见 [DOCKER_AND_NAS.md](DOCKER_AND_NAS.md) |
+| **群晖、威联通、飞牛 fnOS、Unraid、绿联等 NAS** | **Docker Compose** | `ghcr.io/xiaodianshiuwu/quarkdrivelite:beta` | 一键容器化运行（`v1.6.0` 正式版发布后提供 `:latest`），详见 [DOCKER_AND_NAS.md](DOCKER_AND_NAS.md) |
 
 ---
 
@@ -94,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/main/
   | sudo bash
 ```
 
-如果机器上已经装好 Docker（例如群晖、威联通、飞牛 fnOS、Unraid 或普通云服务器），直接拉取多架构官方镜像 `ghcr.io/xiaodianshiuwu/quark-drive-lite:latest` 会更省心，完整步骤见 [Docker / NAS 部署指南](DOCKER_AND_NAS.md)。
+如果机器上已经装好 Docker（例如群晖、威联通、飞牛 fnOS、Unraid 或普通云服务器），直接拉取多架构官方镜像 `ghcr.io/xiaodianshiuwu/quarkdrivelite:beta`（`v1.6.0` 正式版发布后提供 `:latest`）会更省心，完整步骤见 [Docker / NAS 部署指南](DOCKER_AND_NAS.md)。
 
 ---
 

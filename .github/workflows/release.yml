@@ -903,7 +903,7 @@ jobs:
               ? '- **升级提示**：请先完全退出旧版本。v1.6 起全量默认启用新版 P1（桌面）/ A1（Android）现代界面，可在设置中一键无损切回经典旧版；零污染 L1 快传通道不会在「发给自己」产生消息记录。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
             '- **Android 后台保活**：安装后在「设置 → 后台保活与通知栏实时进度」中按提示一键开启电池无限制、自启动与通知栏权限，大文件息屏不中断。',
-            '- **Linux 无桌面 Web / Docker**　解压对应架构的 `-Web.tar.gz` 运行 `./quark-web`，或直接拉取多架构容器镜像 `ghcr.io/xiaodianshiuwu/quark-drive-lite:' + ver + '`（支持 `linux/amd64` 与 `linux/arm64`，见仓库 `docker-compose.yml`）。',
+            '- **Linux 无桌面 Web / Docker**　解压对应架构的 `-Web.tar.gz` 运行 `./quark-web`，或直接拉取多架构容器镜像 `ghcr.io/xiaodianshiuwu/quarkdrivelite:' + ver + '`（Beta 追踪标签 `:beta`，支持 `linux/amd64` 与 `linux/arm64`，见仓库 `docker-compose.yml`）。',
             '- **Arch Linux (AUR)**　官方 `packaging/aur/quark-drive-lite-bin` 与 `quark-drive-lite` 打包配置已随版本同步（支持 `makepkg -si` 或 AUR 助手安装）。',
             '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',

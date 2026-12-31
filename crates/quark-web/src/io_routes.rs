@@ -118,6 +118,16 @@ pub(crate) fn new_secret() -> HostResult<String> {
     Ok(hex::encode(bytes))
 }
 
+/// Derive a stable session token bound to both the profile's 0600 secret salt and
+/// the active access key so Docker restarts keep valid browser sessions alive while
+/// rotating `web-access.key` or `QDL_WEB_ACCESS_KEY` immediately invalidates old sessions.
+pub(crate) fn derive_web_session(profile: &Path, access_key: &str) -> HostResult<String> {
+    let salt = read_or_create_key(&profile.join("web-session.secret"))?;
+    Ok(quark_core::sha256_hex(
+        format!("qdl-web-session-v1:{salt}:{access_key}").as_bytes(),
+    ))
+}
+
 
 fn dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok();

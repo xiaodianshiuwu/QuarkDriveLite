@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>quark-drive-lite</Name>
-  <Repository>ghcr.io/xiaodianshiuwu/quark-drive-lite:latest</Repository>
-  <Registry>https://github.com/xiaodianshiuwu/QuarkDriveLite/pkgs/container/quark-drive-lite</Registry>
+  <Repository>ghcr.io/xiaodianshiuwu/quarkdrivelite:beta</Repository>
+  <Registry>https://github.com/xiaodianshiuwu/QuarkDriveLite/pkgs/container/quarkdrivelite</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>sh</Shell>

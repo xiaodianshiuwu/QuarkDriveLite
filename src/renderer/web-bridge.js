@@ -4,6 +4,7 @@
   var listeners = new Map();
   var access = null;
   var unlocked = false;
+  var sessionToken = null;
   var cursor = null;
   var transferRevision = null;
   var activeChatSends = 0;
@@ -57,12 +58,37 @@
     });
   }
 
+  function withSessionOptions(options) {
+    var opts = Object.assign({ credentials: 'same-origin' }, options || {});
+    if (sessionToken) {
+      var headers = Object.assign({}, opts.headers || {});
+      headers['X-QDL-Session'] = sessionToken;
+      opts.headers = headers;
+    }
+    return opts;
+  }
+
   async function promptWebAccessUnlock() {
     unlocked = false;
     if (!access) {
       var waitStarted = performance.now();
       access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取（Docker 部署可查看容器日志或 QDL_WEB_ACCESS_KEY 环境变量），切勿分享给他人。', async function (key) {
-        await request('/api/access', json({ key: key }), false);
+        var auth = await request('/api/access', json({ key: key }), false);
+        if (auth && typeof auth.session === 'string' && auth.session) {
+          sessionToken = auth.session;
+        }
+        try {
+          await request('/api/events?init=1&transfers=revision', undefined, false);
+        } catch (verifyErr) {
+          sessionToken = null;
+          if (verifyErr && (verifyErr.code === 'WEB_ACCESS' || verifyErr.httpStatus === 401)) {
+            throw {
+              code: 'WEB_ACCESS',
+              message: '密钥已校验通过，但浏览器未保存或未回传会话凭证（请检查浏览器 Cookie 设置，或反向代理是否正确透传 Cookie / Host 头）。'
+            };
+          }
+          throw verifyErr;
+        }
         return true;
       }).finally(function () {
         window.__qdlInteractiveWaitMs = (Number(window.__qdlInteractiveWaitMs) || 0) + Math.max(0, performance.now() - waitStarted);
@@ -77,7 +103,7 @@
   async function request(route, options, retry) {
     var response;
     try {
-      response = await fetch(route, options);
+      response = await fetch(route, withSessionOptions(options));
     } catch (_) {
       throw { code: 'NETWORK', message: '无法连接本地 Web 服务' };
     }
@@ -95,6 +121,7 @@
       };
     }
     if (response.status === 401 && retry !== false) {
+      sessionToken = null;
       if (await promptWebAccessUnlock()) return request(route, options, false);
     }
     if (!response.ok && (!data || !data.error)) {
@@ -229,12 +256,12 @@
         if (navigator.sendBeacon('/api/upload/abort', new Blob([payload], { type: 'application/json' }))) return;
       } catch (_) {}
     }
-    fetch('/api/upload/abort', {
+    fetch('/api/upload/abort', withSessionOptions({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true
-    }).catch(function () {});
+    })).catch(function () {});
   }
 
   window.addEventListener('pagehide', function () {
@@ -254,6 +281,8 @@
         if (signal && onAbortSignal) signal.removeEventListener('abort', onAbortSignal);
       }
       upload.open('POST', '/api/upload');
+      upload.withCredentials = true;
+      if (sessionToken) upload.setRequestHeader('X-QDL-Session', sessionToken);
       upload.setRequestHeader('X-QDL-Filename', encodeURIComponent(file.name));
       if (batchId) upload.setRequestHeader('X-QDL-Batch', batchId);
       if (relPath) upload.setRequestHeader('X-QDL-Relpath', encodeURIComponent(relPath));
@@ -304,7 +333,7 @@
     if (batchId) headers['X-QDL-Batch'] = batchId;
     var response;
     try {
-      response = await fetch('/api/upload/mkdir', { method: 'POST', headers: headers, signal: signal });
+      response = await fetch('/api/upload/mkdir', withSessionOptions({ method: 'POST', headers: headers, signal: signal }));
     } catch (err) {
       if ((signal && signal.aborted) || (err && err.name === 'AbortError')) {
         throw { code: 'ABORTED', message: '已取消发送' };
@@ -552,10 +581,11 @@
     }
     if (method === 'transfer.openItem') {
       var fileUrl = '/api/file?task=' + encodeURIComponent(params.id);
-      var check = await fetch(fileUrl, { method: 'HEAD' });
+      var check = await fetch(fileUrl, withSessionOptions({ method: 'HEAD' }));
       if (check.status === 401) {
+        sessionToken = null;
         if (await promptWebAccessUnlock()) {
-          check = await fetch(fileUrl, { method: 'HEAD' });
+          check = await fetch(fileUrl, withSessionOptions({ method: 'HEAD' }));
         }
       }
       if (!check.ok) {
@@ -780,6 +810,7 @@
     } catch (error) {
       if (error.code === 'WEB_ACCESS') {
         unlocked = false;
+        sessionToken = null;
         cursor = null;
         transferRevision = null;
         featureRevision = null;

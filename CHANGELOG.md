@@ -1,5 +1,23 @@
 # 更新日志 · Changelog
 
+## 1.6.0-beta.6 · 2026-12-31
+
+> **重要提醒 · Beta 强制遥测不可关闭**：官方 Beta 测试版用于快速定位跨平台兼容性与传输异常，**强制启用脱敏运行、错误与传输性能遥测且应用内无法关闭**（绝不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP）。如不希望启用任何数据上报，请安装默认零外传的**正式版（Stable）**，或从公开源码自行编译。
+
+**Docker / Web 访问密钥认证修复与镜像标签对齐**。本版针对社区反馈的 Docker / NAS 部署痛点完成了完整修复：
+
+### 🐳 Web / Docker 认证与反向代理修复
+- **彻底修复输入 Web 访问密钥后反复弹窗的问题**：
+  - 服务端 `Cookie` 鉴权改为遍历全部 `Cookie` 请求头，修复 HTTP/2 反向代理或同 IP 多 NAS 服务拆分请求头导致鉴权失效的问题；
+  - `Set-Cookie` 调整为 `Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`，兼容子路径反代、NAS 门户访问并持久保存 7 天；
+  - 会话令牌改为基于 `/data/web-session.secret` 与当前访问密钥联合派生，容器重启不再掉会话，更换密钥后旧会话立即失效；
+  - 新增前端内存闭包内的 `X-QDL-Session` 双轨兜底头与 `credentials: 'same-origin'`，并在 `/api/access` 成功后立即验证会话生效；若代理或浏览器同时拦截 Cookie 与会话头，将在弹窗内给出明确诊断提示，不再静默循环弹窗；
+  - 同源校验兼容反向代理通过 `X-Forwarded-Host` / `X-Forwarded-Port` 透传的非 443 外部端口（常见于家宽 NAS 反代），同时保持跨源请求严格拦截。
+- **修正 GHCR 官方镜像地址与 Beta 默认标签**：
+  - 统一将 `docker-compose.yml`、Unraid 模板、Podman/Traefik 示例与全部文档中的镜像名修正为实际推送地址 **`ghcr.io/xiaodianshiuwu/quarkdrivelite:beta`**（支持 `linux/amd64` 与 `linux/arm64`；`v1.6.0` 正式版发布后提供 `:latest`）。
+
+---
+
 ## 1.6.0-beta.5 · 2026-12-31
 
 > **重要提醒 · Beta 强制遥测不可关闭**：官方 Beta 测试版用于快速定位跨平台兼容性与传输异常，**强制启用脱敏运行、错误与传输性能遥测且应用内无法关闭**（绝不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP）。如不希望启用任何数据上报，请安装默认零外传的**正式版（Stable）**，或从公开源码自行编译。

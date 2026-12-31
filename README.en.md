@@ -9,7 +9,7 @@
 **A lightweight, ad-free, fully open-source (AGPL-3.0-only) cross-platform Quark Cloud Drive client**  
 Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS (Borderless), Linux `x64`/`ARM64` (DEB · RPM · AppImage · AUR · Flatpak · Nix), Docker / NAS / Static Web, and Native Android 8.0–16 (3-ABI)**
 
-[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.5-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5)
+[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.6-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.6)
 [![Release](https://img.shields.io/badge/stable-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -18,7 +18,7 @@ Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS (Borderless
 [![Privacy](https://img.shields.io/badge/stable%20default-zero%20telemetry-10b981?style=flat-square)](#architecture--security)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**Try v1.6.0-beta.5**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Linux Guide**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
+[**Try v1.6.0-beta.6**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.6) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Linux Guide**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
 
 </div>
 
@@ -139,7 +139,7 @@ Grab the package for your platform from [**GitHub Releases (`v1.5.1`)**](https:/
 | **Linux x64 / ARM64 (Fedora / RHEL)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.rpm` | Native x86_64 & ARM64 RPM (`gtk3` & `webkit2gtk4.1`); on Rocky/Alma 8–9 use the Universal AppImage or static Web build |
 | **Linux x64 / ARM64 (Universal AppImage)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.AppImage` | Dual-mode loader (`glibc >= 2.28`): native GPU acceleration on modern distros, bundled isolated runtime on legacy systems |
 | **Arch Linux / Flatpak / NixOS** | [`packaging/aur/`](packaging/aur/) · [`packaging/flatpak/`](packaging/flatpak/) · [`flake.nix`](flake.nix) | Official AUR packages (`quark-drive-lite-bin`, `quark-drive-lite`, `quark-drive-lite-web-bin`), Flatpak + AppStream, Nix Flake & NixOS module |
-| **Docker / NAS / Reverse Proxy (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | Multi-arch Alpine image with [`docker-compose.yml`](docker-compose.yml), Unraid template, Podman & Nginx/Caddy/Traefik templates; see [`docs/DOCKER_AND_NAS.md`](docs/DOCKER_AND_NAS.md) |
+| **Docker / NAS / Reverse Proxy (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quarkdrivelite:beta` | Multi-arch Alpine image (`:latest` published with `v1.6.0` stable), with [`docker-compose.yml`](docker-compose.yml), Unraid template, Podman & Nginx/Caddy/Traefik templates; see [`docs/DOCKER_AND_NAS.md`](docs/DOCKER_AND_NAS.md) |
 | **Linux x64 / ARM64 (Static musl Web & Systemd)** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}-Web.tar.gz` | Fully static `musl` binary, zero glibc/GTK dependencies; includes [`install-quark-web.sh`](packaging/systemd/install-quark-web.sh) hardened systemd installer |
 | **Android 8.0–16 (Universal 3-ABI APK)** | `QuarkDriveLite-<ver>-Android-universal.apk` | Native Jetpack Compose + shared Rust core (`arm64-v8a` + `armeabi-v7a` + `x86_64`, 16KB aligned, supports phones, WSA, ChromeOS & Waydroid) + [**Obtainium**](packaging/android/) config |
 

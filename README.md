@@ -9,7 +9,7 @@
 **极致轻量、高速直连、干净克制的夸克网盘全平台开源客户端（AGPL-3.0-only）**  
 **Tauri 2 + Rust + Jetpack Compose** 原生内核 · 覆盖 **Windows / macOS (无边框) / Linux x64·ARM64 (DEB · RPM · AppImage · AUR · Flatpak · Nix) / Docker·NAS·静态 Web / Android 8.0–16 (三架构)**
 
-[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.5-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5)
+[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.6-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.6)
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -19,7 +19,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**体验 v1.6.0-beta.5**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Linux 教程**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
+[**体验 v1.6.0-beta.6**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.6) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Linux 教程**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
@@ -138,7 +138,7 @@
 | **Linux x64 / ARM64（Fedora / RHEL 等）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.rpm` | 覆盖 x86_64 与 ARM64 桌面（需 `webkit2gtk4.1`、`gtk3`）；Rocky/Alma 8–9 请改用通用 AppImage 或静态 Web 版 |
 | **Linux x64 / ARM64（通用智能 AppImage）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}.AppImage` | 双模式加载器（`glibc ≥ 2.28`）：现代系统原生 GPU 加速，Ubuntu 20.04 / Debian 10–11 等旧系统自动切换内置隔离运行时 |
 | **Arch Linux / Flatpak / NixOS** | [`packaging/aur/`](packaging/aur/) · [`packaging/flatpak/`](packaging/flatpak/) · [`flake.nix`](flake.nix) | 官方 AUR 3 包（`quark-drive-lite-bin` / `quark-drive-lite` / `quark-drive-lite-web-bin`）、Flatpak + AppStream 元数据、Nix Flake & NixOS 模块 |
-| **Docker / NAS / 反向代理 (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quark-drive-lite` | 多架构轻量 Alpine 镜像，含 [`docker-compose.yml`](docker-compose.yml)、Unraid 模板、Podman、Nginx/Caddy/Traefik 零缓冲反代；详见 [**Docker 与 NAS 部署手册**](docs/DOCKER_AND_NAS.md) |
+| **Docker / NAS / 反向代理 (`amd64` / `arm64`)** | `ghcr.io/xiaodianshiuwu/quarkdrivelite:beta` | 多架构轻量 Alpine 镜像（`v1.6.0` 正式版发布后提供 `:latest`），含 [`docker-compose.yml`](docker-compose.yml)、Unraid 模板、Podman、Nginx/Caddy/Traefik 零缓冲反代；详见 [**Docker 与 NAS 部署手册**](docs/DOCKER_AND_NAS.md) |
 | **Linux x64 / ARM64（静态 Web & Systemd）** | `QuarkDriveLite-<ver>-Linux-{x64,arm64}-Web.tar.gz` | `musl` 全静态链接，零 glibc/GTK 依赖，支持 [`install-quark-web.sh`](packaging/systemd/install-quark-web.sh) 跨发行版一键安装 Systemd 加固服务 |
 | **Android 8.0–16（三架构通用版）** | `QuarkDriveLite-<ver>-Android-universal.apk` | 原生 Jetpack Compose + Rust 内核（`arm64-v8a` + `armeabi-v7a` + `x86_64`，兼容真机 / WSA / ChromeOS / Waydroid，16KB 页对齐），另提供 [**Obtainium**](packaging/android/) 一键追踪配置 |
 

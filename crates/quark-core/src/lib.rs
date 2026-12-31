@@ -2084,5 +2084,10 @@ pub fn device_model() -> String {
 }
 
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data))
+}
+
 #[cfg(test)]
 mod tests;

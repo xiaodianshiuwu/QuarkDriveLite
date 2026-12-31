@@ -26,7 +26,8 @@
 
 services:
   quark-drive-lite:
-    image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+    # Beta preview uses :beta; switch to :latest once v1.6.0 stable is published
+    image: ghcr.io/xiaodianshiuwu/quarkdrivelite:beta
     container_name: quark-drive-lite
     restart: unless-stopped
     # Gives quark-web up to 25s on SIGTERM to pause active transfers and flush checkpoints

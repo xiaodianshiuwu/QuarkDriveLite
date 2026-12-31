@@ -69,9 +69,21 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.equal((await post('/api/access', { key }, { Origin: 'http://localhost:1234' })).status, 403);
   const login = await post('/api/access', { key });
   assert.equal(login.status, 200);
+  const loginBody = await login.json();
+  assert.equal(loginBody.ok, true);
+  assert.equal(typeof loginBody.session, 'string');
+  assert.equal(loginBody.session.length, 64);
   const cookieHeader = login.headers.get('Set-Cookie');
-  assert.ok(cookieHeader?.includes('HttpOnly') && cookieHeader?.includes('SameSite=Strict'));
+  assert.ok(
+    cookieHeader?.includes('Path=/') &&
+    cookieHeader?.includes('HttpOnly') &&
+    cookieHeader?.includes('SameSite=Lax') &&
+    cookieHeader?.includes('Max-Age=')
+  );
   const Cookie = cookieHeader.split(';')[0];
+  // Fallback X-QDL-Session header works even if a proxy or browser blocks cookies.
+  const viaHeader = await (await post('/api/rpc', { method: 'app.info', params: {} }, { 'X-QDL-Session': loginBody.session })).json();
+  assert.equal(viaHeader.result.runtime, 'Web + Rust');
   const rpc = async (method, params = {}) => (await post('/api/rpc', { method, params }, { Cookie })).json();
   assert.equal((await rpc('app.info')).result.runtime, 'Web + Rust');
   assert.equal((await rpc('auth.status')).result.loggedIn, false);

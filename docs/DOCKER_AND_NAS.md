@@ -2,7 +2,7 @@
 
 本文档面向使用 **Quark Drive Lite 无桌面 Web 服务端（`quark-web`）** 在 Docker、主流 NAS（群晖、威联通、飞牛 fnOS、Unraid、绿联、极空间、CasaOS、1Panel）、Podman / Rootless Docker、HTTPS 反向代理及裸机 Linux / VPS / 树莓派上部署的用户。
 
-- 官方多架构容器镜像：`ghcr.io/xiaodianshiuwu/quark-drive-lite`（原生支持 `linux/amd64` 与 `linux/arm64`，基于 `alpine:3.21` + 全静态 `musl` `quark-web`，零 glibc / GTK 依赖）
+- 官方多架构容器镜像：`ghcr.io/xiaodianshiuwu/quarkdrivelite`（原生支持 `linux/amd64` 与 `linux/arm64`，基于 `alpine:3.21` + 全静态 `musl` `quark-web`，零 glibc / GTK 依赖）
 - 仓库内即用模板：
   - Docker Compose：[`docker-compose.yml`](../docker-compose.yml)
   - Podman / Rootless Compose：[`packaging/docker/podman-compose.yml`](../packaging/docker/podman-compose.yml)
@@ -20,7 +20,7 @@
 |---|---|---|
 | `:latest` | 正式稳定版 | 指向最新正式发布版本（推荐生产与 NAS 日常使用） |
 | `:beta` | 预览 / 测试版 | 指向最新预发布版本，适合尝鲜新特性 |
-| `:<版本号>` | 固定版本（如 `:1.6.0`、`:1.6.0-beta.5`） | 锁定具体版本，便于灰度验证与回滚 |
+| `:<版本号>` | 固定版本（如 `:1.6.0`、`:1.6.0-beta.6`） | 锁定具体版本，便于灰度验证与回滚 |
 
 ### 1.2 三步启动（正式版 / Beta / 本地构建）
 
@@ -32,8 +32,8 @@ cd quark-drive-lite
 curl -fsSLO https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/main/docker-compose.yml
 ```
 
-- **正式版（默认）**：直接使用 `image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest`。
-- **Beta 预览版**：将 `image:` 改为 `ghcr.io/xiaodianshiuwu/quark-drive-lite:beta`（或具体版本如 `:1.6.0-beta.5`）。
+- **Beta 预览版（当前可用）**：使用 `image: ghcr.io/xiaodianshiuwu/quarkdrivelite:beta`（或具体版本如 `:1.6.0-beta.6`）。
+- **正式版**：待 `v1.6.0` 正式版发布后提供 `image: ghcr.io/xiaodianshiuwu/quarkdrivelite:latest`。
 - **本地源码构建**：克隆仓库后，在仓库根目录 [`docker-compose.yml`](../docker-compose.yml) 中注释 `image:`、取消 `build: .` 注释，执行 `docker compose up -d --build`（多阶段 `Dockerfile` 基于 `rust:1.98-alpine` 静态编译 `quark-web`）。
 
 2. **启动容器并查看首次访问密钥**
@@ -111,7 +111,7 @@ docker compose up -d
 ```yaml
 services:
   quark-drive-lite:
-    image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+    image: ghcr.io/xiaodianshiuwu/quarkdrivelite:beta
     container_name: quark-drive-lite
     restart: unless-stopped
     stop_grace_period: 25s
@@ -156,7 +156,7 @@ services:
 
 仓库已提供标准 Unraid v2 容器模板：[`packaging/docker/unraid/quark-drive-lite.xml`](../packaging/docker/unraid/quark-drive-lite.xml)，预置了：
 
-- 镜像：`ghcr.io/xiaodianshiuwu/quark-drive-lite:latest`
+- 镜像：`ghcr.io/xiaodianshiuwu/quarkdrivelite:beta`（`v1.6.0` 正式版发布后可用 `:latest`）
 - WebUI：`http://[IP]:[PORT:8787]/`
 - 优雅停机参数：`--stop-timeout 25`
 - 标准 Unraid 权限：**`PUID=99`（`nobody`）、`PGID=100`（`users`）**
@@ -180,7 +180,7 @@ curl -fsSL \
 | 平台 | 推荐部署方式 | 关键配置要点 |
 |---|---|---|
 | **绿联 UGOS Pro** | Docker → 项目（Compose） | 映射本地路径到 `/data` 与 `/downloads`，端口 `8787:8787`，SSH 确认当前用户 `PUID`/`PGID`（常见 `1000:1000`），添加 `stop_grace_period: 25s` |
-| **极空间** | Docker → 镜像仓库拉取 `ghcr.io/xiaodianshiuwu/quark-drive-lite:latest`（或导入 Compose） | 文件夹路径中将**本地独立空目录**挂到 `/data`、下载目录挂到 `/downloads`；端口 `8787` 映射到 `8787`；在环境变量中设置 `TZ=Asia/Shanghai` 与可选 `QDL_WEB_ACCESS_KEY` |
+| **极空间** | Docker → 镜像仓库拉取 `ghcr.io/xiaodianshiuwu/quarkdrivelite:beta`（或导入 Compose） | 文件夹路径中将**本地独立空目录**挂到 `/data`、下载目录挂到 `/downloads`；端口 `8787` 映射到 `8787`；在环境变量中设置 `TZ=Asia/Shanghai` 与可选 `QDL_WEB_ACCESS_KEY` |
 | **CasaOS** | App Store →右上角 **Custom Install → Import** | 直接导入仓库根目录 [`docker-compose.yml`](../docker-compose.yml)，将 `/data` 指向 `/DATA/AppData/quark-drive-lite/data`、`/downloads` 指向 `/DATA/Downloads/quark`，WebUI 端口 `8787` |
 | **1Panel** | 容器 → 编排 → 创建编排 | 粘贴 [`docker-compose.yml`](../docker-compose.yml) 并设置 `stop_grace_period: 25s`；若使用 1Panel 内置 OpenResty 建站反代，**务必**在网站「配置文件」中加入第 5 节的 `client_max_body_size 0;`、`proxy_request_buffering off;`、`proxy_buffering off;` 与长超时，并在容器环境变量设置 `QDL_WEB_ALLOWED_HOSTS=<域名>` |
 
@@ -351,7 +351,7 @@ sudo bash packaging/systemd/install-quark-web.sh --no-systemd
    > 备份归档内含加密会话 `session.bin` 与访问密钥 `web-access.key`，请妥善加密保管并保持恢复后的权限（目录 `0700`、密钥 `0600`）。
 
 2. **版本回滚**：
-   - **Docker**：将 `docker-compose.yml` 中的镜像标签改为目标旧版本（例如 `ghcr.io/xiaodianshiuwu/quark-drive-lite:1.5.1`），执行 `docker compose up -d`。
+   - **Docker**：将 `docker-compose.yml` 中的镜像标签改为目标旧版本（例如 `ghcr.io/xiaodianshiuwu/quarkdrivelite:1.6.0-beta.4`），执行 `docker compose up -d`。
    - **裸机 Systemd**：直接用安装脚本指定旧版本号原位回滚（同样会严格校验该版本的 `SHA256SUMS.txt` 并保留现有配置与资料目录）：
      ```bash
      sudo bash packaging/systemd/install-quark-web.sh --version 1.5.1

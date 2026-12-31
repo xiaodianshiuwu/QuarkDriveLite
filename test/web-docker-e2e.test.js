@@ -134,9 +134,69 @@ test('Docker/NAS Web E2E: real Chrome unlock, LAN clipboard, concurrent upload, 
     'Content-Length': loginPayload.length,
   }, loginPayload);
   assert.equal(okHttpsProxy.status, 200);
+  const proxyBody = JSON.parse(okHttpsProxy.body.toString());
+  assert.equal(proxyBody.ok, true);
+  assert.equal(typeof proxyBody.session, 'string');
   const proxyCookieHeader = String(okHttpsProxy.headers['set-cookie'] || '');
-  assert.ok(proxyCookieHeader.includes('HttpOnly') && proxyCookieHeader.includes('SameSite=Strict') && proxyCookieHeader.includes('Secure'));
+  assert.ok(
+    proxyCookieHeader.includes('Path=/') &&
+    proxyCookieHeader.includes('HttpOnly') &&
+    proxyCookieHeader.includes('SameSite=Lax') &&
+    proxyCookieHeader.includes('Max-Age=') &&
+    proxyCookieHeader.includes('Secure')
+  );
   const proxyCookie = proxyCookieHeader.split(';')[0];
+
+  // Non-443 NAS reverse proxy (Host stripped port, external authority in X-Forwarded-Host / X-Forwarded-Port)
+  const okForwardedHost = await httpReq(srv1.port, 'POST', '/api/access', {
+    Host: 'nas.local',
+    'X-Forwarded-Host': 'nas.local:8443',
+    Origin: 'https://nas.local:8443',
+    'Content-Type': 'application/json',
+    'Content-Length': loginPayload.length,
+  }, loginPayload);
+  assert.equal(okForwardedHost.status, 200);
+
+  const okForwardedPort = await httpReq(srv1.port, 'POST', '/api/access', {
+    Host: 'nas.local',
+    'X-Forwarded-Port': '8443',
+    Origin: 'https://nas.local:8443',
+    'Content-Type': 'application/json',
+    'Content-Length': loginPayload.length,
+  }, loginPayload);
+  assert.equal(okForwardedPort.status, 200);
+
+  // Cross-origin with forged X-Forwarded-Host not in allowlist must remain blocked
+  const badForwardedHost = await httpReq(srv1.port, 'POST', '/api/access', {
+    Host: 'nas.local',
+    'X-Forwarded-Host': 'evil.invalid:8443',
+    Origin: 'https://evil.invalid:8443',
+    'Content-Type': 'application/json',
+    'Content-Length': loginPayload.length,
+  }, loginPayload);
+  assert.equal(badForwardedHost.status, 403);
+
+  // Multiple Cookie headers (HTTP/2 proxies / multi-app NAS IPs) and X-QDL-Session fallback
+  const infoBody = Buffer.from(JSON.stringify({ method: 'app.info', params: {} }));
+  const multiCookieRes = await httpReq(srv1.port, 'POST', '/api/rpc', {
+    Host: 'nas.local',
+    Origin: 'https://nas.local',
+    Cookie: ['other_nas_app=abc123', proxyCookie],
+    'Content-Type': 'application/json',
+    'Content-Length': infoBody.length,
+  }, infoBody);
+  assert.equal(multiCookieRes.status, 200);
+  assert.equal(JSON.parse(multiCookieRes.body.toString()).result.runtime, 'Web + Rust');
+
+  const headerOnlyRes = await httpReq(srv1.port, 'POST', '/api/rpc', {
+    Host: 'nas.local',
+    Origin: 'https://nas.local',
+    'X-QDL-Session': proxyBody.session,
+    'Content-Type': 'application/json',
+    'Content-Length': infoBody.length,
+  }, infoBody);
+  assert.equal(headerOnlyRes.status, 200);
+  assert.equal(JSON.parse(headerOnlyRes.body.toString()).result.runtime, 'Web + Rust');
 
   // Verify QDL_WEB_ALLOWED_HOSTS with :port (nas.local:8787) and reverse proxy Host: nas.local:443 + Origin: https://nas.local
   const okWithPort = await httpReq(srv1.port, 'GET', '/', { Host: 'nas.local:8787' });
@@ -319,23 +379,16 @@ test('Docker/NAS Web E2E: real Chrome unlock, LAN clipboard, concurrent upload, 
   assert.equal(dataMode, 0o700, '/data profile directory must enforce 0700 permissions');
 
   const srv2 = await startWebServer(t, executable, baseEnv);
-  const login2 = await httpReq(srv2.port, 'POST', '/api/access', {
-    Host: `127.0.0.1:${srv2.port}`,
-    Origin: `http://127.0.0.1:${srv2.port}`,
-    'Content-Type': 'application/json',
-    'Content-Length': loginPayload.length,
-  }, loginPayload);
-  assert.equal(login2.status, 200);
-  const cookie2 = String(login2.headers['set-cookie'] || '').split(';')[0];
-
+  // Existing cookie from before container restart must remain valid while access key is unchanged
   const getBody = Buffer.from(JSON.stringify({ method: 'settings.get', params: {} }));
   const afterRestart = await httpReq(srv2.port, 'POST', '/api/rpc', {
     Host: `127.0.0.1:${srv2.port}`,
     Origin: `http://127.0.0.1:${srv2.port}`,
-    Cookie: cookie2,
+    Cookie: proxyCookie,
     'Content-Type': 'application/json',
     'Content-Length': getBody.length,
   }, getBody);
+  assert.equal(afterRestart.status, 200, 'existing browser session cookie should survive clean container restart');
   const persisted = JSON.parse(afterRestart.body.toString()).result;
   assert.equal(persisted.theme, 'system');
   assert.equal(persisted.downloadDir, dlDir);

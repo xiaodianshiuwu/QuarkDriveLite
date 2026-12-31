@@ -1,7 +1,7 @@
 services:
   quark-drive-lite:
-    # 正式版使用 :latest；预览版使用 :beta 或指定版本号如 :1.6.0-beta.1
-    image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest
+    # 当前 Docker 镜像处于 v1.6.0 Beta 阶段，请使用 :beta（或指定版本号如 :1.6.0-beta.6）；v1.6.0 正式版发布后提供 :latest
+    image: ghcr.io/xiaodianshiuwu/quarkdrivelite:beta
     # 如需本地源码构建，取消下面 build 注释并注释上面的 image：
     # build: .
     container_name: quark-drive-lite

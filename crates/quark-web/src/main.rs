@@ -34,6 +34,8 @@ use subtle::ConstantTimeEq;
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX: &str = include_str!("../../../src/renderer/index.html");
 const COOKIE: &str = "qdl_web";
+const SESSION_HEADER: &str = "x-qdl-session";
+const COOKIE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 const ACCESS_RATE_LIMIT_MAX_FAILURES: usize = 10;
 const ACCESS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -382,7 +384,7 @@ use cli::{parse_web_cli, print_web_help, print_web_startup_banner, web_abi_label
 #[cfg(unix)]
 use io_routes::enforce_dir_0700;
 use io_routes::{
-    cleanup_orphan_web_uploads_sync, download, ensure_private_dir_all, new_secret,
+    cleanup_orphan_web_uploads_sync, derive_web_session, download, ensure_private_dir_all,
     private_options, read_or_create_key, upload, upload_mkdir,
 };
 
@@ -545,8 +547,8 @@ async fn main() -> HostResult<()> {
         transfers,
         hub,
         agent, features,
+        session: derive_web_session(&profile, &key)?,
         key,
-        session: new_secret()?,
         host_policy,
         uploads,
         max_upload_bytes,
@@ -786,18 +788,82 @@ fn origin_matches_host(origin_header: Option<&str>, host: &str) -> bool {
     origin_port == host_port
 }
 
-fn authorized(request: &Request<Incoming>, session: &str) -> bool {
-    request
+fn origin_matches_request(
+    request: &Request<Incoming>,
+    origin_header: Option<&str>,
+    host: &str,
+    policy: &HostPolicy,
+) -> bool {
+    if origin_matches_host(origin_header, host) {
+        return true;
+    }
+    // Reverse proxies on non-standard ports (common on home NAS setups where 80/443
+    // are blocked) often strip the external port in `Host` while forwarding the
+    // external authority via `X-Forwarded-Host` or `X-Forwarded-Port`.
+    if let Some(xfh_raw) = request
         .headers()
-        .get(header::COOKIE)
+        .get("x-forwarded-host")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
+    {
+        if let Some(first) = xfh_raw.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            if !first.contains('@') {
+                if let Ok(parsed) = first.parse::<hyper::http::uri::Authority>() {
+                    if parsed.as_str() == first
+                        && policy.accepts_host(parsed.host())
+                        && origin_matches_host(origin_header, first)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(xfp_raw) = request
+        .headers()
+        .get("x-forwarded-port")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(port) = xfp_raw
+            .split(',')
+            .next()
+            .map(str::trim)
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            if let Ok(host_auth) = host.trim().parse::<hyper::http::uri::Authority>() {
+                if host_auth.port_u16().is_none() {
+                    let combined = format!("{}:{}", host_auth.host(), port);
+                    if origin_matches_host(origin_header, &combined) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn authorized(request: &Request<Incoming>, session: &str) -> bool {
+    let cookie_ok = request
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             v.split(';').any(|part| {
                 part.trim().split_once('=').is_some_and(|(name, token)| {
                     name == COOKIE && bool::from(token.as_bytes().ct_eq(session.as_bytes()))
                 })
             })
-        })
+        });
+    if cookie_ok {
+        return true;
+    }
+    request
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(session.as_bytes())))
 }
 
 async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
@@ -904,7 +970,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    if method == Method::POST && !origin_matches_host(request_origin.as_deref(), &host) {
+    if method == Method::POST
+        && !origin_matches_request(&request, request_origin.as_deref(), &host, &state.host_policy)
+    {
         return failure(StatusCode::FORBIDDEN, "FORBIDDEN", "仅接受同源请求");
     }
     if method == Method::POST && path == "/api/access" {
@@ -925,7 +993,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             return failure(StatusCode::UNAUTHORIZED, "WEB_ACCESS", "访问密钥无效");
         }
         state.clear_access_failures();
-        let mut reply = reply(StatusCode::OK, json!({"ok":true}));
+        let mut reply = reply(StatusCode::OK, json!({"ok":true,"session":state.session}));
         let secure_attr = if request_origin
             .as_deref()
             .is_some_and(|o| o.starts_with("https://"))
@@ -937,7 +1005,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
         reply.headers_mut().insert(
             header::SET_COOKIE,
             format!(
-                "{COOKIE}={}; Path=/api; HttpOnly; SameSite=Strict{secure_attr}",
+                "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_MAX_AGE_SECS}{secure_attr}",
                 state.session
             )
             .parse()
@@ -1982,5 +2050,16 @@ mod tests {
         assert_eq!(parse_max_upload_bytes(None), DEFAULT_MAX_UPLOAD_BYTES);
         assert_eq!(parse_max_upload_bytes(Some("0")), DEFAULT_MAX_UPLOAD_BYTES);
         assert_eq!(parse_max_upload_bytes(Some("1048576")), 1_048_576);
+    }
+
+    #[test]
+    fn web_session_persistence_and_key_rotation_invalidation() {
+        let dir = TempDir::new();
+        let s1 = derive_web_session(dir.path(), "AccessKey_One_123456").unwrap();
+        let s2 = derive_web_session(dir.path(), "AccessKey_One_123456").unwrap();
+        let s3 = derive_web_session(dir.path(), "AccessKey_Two_654321").unwrap();
+        assert_eq!(s1.len(), 64);
+        assert_eq!(s1, s2, "same profile and access key must keep session stable across restarts");
+        assert_ne!(s1, s3, "rotating access key must immediately invalidate previous session");
     }
 }
