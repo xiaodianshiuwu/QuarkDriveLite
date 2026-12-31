@@ -782,15 +782,19 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     .build()
     .map_err(shell_error)?;
     let closed_notify = Arc::new(tokio::sync::Notify::new());
+    let close_requested = Arc::new(AtomicBool::new(false));
     {
         let notify = closed_notify.clone();
+        let closed_flag = close_requested.clone();
         let win_for_close = window.clone();
         window.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { .. } => {
+                closed_flag.store(true, Ordering::SeqCst);
                 let _ = win_for_close.clear_all_browsing_data();
                 notify.notify_waiters();
             }
             tauri::WindowEvent::Destroyed => {
+                closed_flag.store(true, Ordering::SeqCst);
                 notify.notify_waiters();
             }
             _ => {}
@@ -798,6 +802,7 @@ async fn login(app: tauri::AppHandle, state: State) -> Result<Value> {
     }
     drop(guard);
     let is_current_login = || lease.current()
+        && !close_requested.load(Ordering::SeqCst)
         && state.logging_out.load(Ordering::SeqCst) == 0
         && !state.shutting_down.load(Ordering::SeqCst)
         && app.get_webview_window(&label).is_some();
