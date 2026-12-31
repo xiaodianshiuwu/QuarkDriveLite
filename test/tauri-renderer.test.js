@@ -3104,17 +3104,18 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         sheetCount: document.styleSheets.length,
       };
 
-      // 2. Banner visible: keep both fixture and state featuresConfigured=false so applySettings() never re-hides #feature-welcome
-      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = false;
-      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = false;
-      welcome.hidden = false;
+      // 2. Banner visible: mount an actual .banner inside #banners (immune to async acceptSettings() toggling #feature-welcome)
+      const testBanner = document.createElement('div');
+      testBanner.className = 'banner banner-info';
+      testBanner.textContent = 'overlay banner check';
+      banners.appendChild(testBanner);
       void sidebar.offsetHeight;
       await nextFrame();
-      const bannerPadLeft = parseFloat(getComputedStyle(welcome).paddingLeft);
+      const bannerPadLeft = parseFloat(getComputedStyle(testBanner).paddingLeft);
       const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
-      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = true;
-      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = true;
-      welcome.hidden = true;
+      testBanner.remove();
+      void sidebar.offsetHeight;
+      await nextFrame();
 
       // 3. Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
