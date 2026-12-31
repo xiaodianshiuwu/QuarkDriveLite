@@ -3059,11 +3059,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await cdp('Page.navigate', { url: new URL('?macOverlay=1', rendererUrl).href });
     await until('document.readyState === "complete" && location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && window.QKUI && QKUI.state.loadedOnce && !QKUI.state.loading', 'macos overlay fixture ready');
 
-    // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1') synchronously
-    // after stylesheets have settled so async post-boot banner refreshes cannot race
-    // between toggling #feature-welcome and reading computed styles.
+    // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1') and keep
+    // QKUI.state.settings.featuresConfigured aligned with each phase so async
+    // post-boot applySettings() refreshes can never flip #feature-welcome back
+    // while waiting animation frames for Windows/macOS Chromium style recalc.
     const metrics = await evaluate(`(async () => {
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const root = document.documentElement;
       const prevOverlay = root.dataset.macosOverlay;
       const prevFull = root.dataset.fullscreen;
@@ -3077,14 +3078,17 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       const banners = document.getElementById('banners');
       const welcome = document.getElementById('feature-welcome');
 
-      // Ensure baseline measurement has no top banner visible (a fresh fixture may show #feature-welcome)
+      // 1. Baseline measurement: no top banner visible
       const prevBannersHtml = banners ? banners.innerHTML : '';
       const wasHidden = welcome.hidden;
       const prevFeaturesConfigured = window.QKUI?.state?.settings?.featuresConfigured;
+      const prevFixtureFeaturesConfigured = window.__fixture?.settings?.featuresConfigured;
+      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = true;
       if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = true;
       if (banners) banners.innerHTML = '';
       welcome.hidden = true;
       void sidebar.offsetHeight;
+      await nextFrame();
 
       const normalSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const dragDisplay = getComputedStyle(dragStrip).display;
@@ -3098,26 +3102,29 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         bannersLen: banners ? banners.childNodes.length : -1,
         welcomeHidden: welcome.hidden,
         sheetCount: document.styleSheets.length,
-        hasOverlayRule: Array.from(document.styleSheets).some((s) => {
-          try { return Array.from(s.cssRules || []).some((r) => (r.selectorText || '').includes('data-macos-overlay')); }
-          catch { return false; }
-        }),
       };
 
-      // Showing top banner must push banner text right of traffic lights (>= 80px) and collapse duplicate sidebar pad
+      // 2. Banner visible: keep both fixture and state featuresConfigured=false so applySettings() never re-hides #feature-welcome
+      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = false;
+      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = false;
       welcome.hidden = false;
       void sidebar.offsetHeight;
+      await nextFrame();
       const bannerPadLeft = parseFloat(getComputedStyle(welcome).paddingLeft);
       const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
+      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = true;
+      if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = true;
       welcome.hidden = true;
 
-      // Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
+      // 3. Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
       void sidebar.offsetHeight;
+      await nextFrame();
       const fullSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const fullDragDisplay = getComputedStyle(dragStrip).display;
 
       welcome.hidden = wasHidden;
+      if (window.__fixture?.settings) window.__fixture.settings.featuresConfigured = prevFixtureFeaturesConfigured;
       if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = prevFeaturesConfigured;
       if (banners) banners.innerHTML = prevBannersHtml;
       if (prevOverlay === undefined) delete root.dataset.macosOverlay;
