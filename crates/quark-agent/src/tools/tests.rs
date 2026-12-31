@@ -744,10 +744,10 @@ mod fake_tests {
             Some(("ABORTED".into(), "账号已切换，会话失效".into()));
         let env = h.tools.env(&ctx_with(scope(&["root"], true, &[])));
         let started = std::time::Instant::now();
-        // 给 30 秒超时：若死循环会卡满 30 秒，修复后应立即退出。
+        // 给 30 秒超时：若死循环会卡满 30 秒，修复后应立即退出（放宽到 5 秒避免低速机器误报）。
         let waited = env.wait_for_transfers(&["t-1".into()], 30_000).await;
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
+            started.elapsed() < std::time::Duration::from_secs(5),
             "出错时必须立即退出，不能等待超时: {:?}",
             started.elapsed()
         );

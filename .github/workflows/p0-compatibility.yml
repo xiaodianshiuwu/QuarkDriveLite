@@ -34,7 +34,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
+        # macOS x86_64 release DMG/ZIP is still natively built, signed and startup-verified
+        # in release.yml (build-macos), so omit slow macos-15-intel from compatibility matrix.
+        os: [ubuntu-22.04, ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

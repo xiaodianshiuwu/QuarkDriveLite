@@ -675,13 +675,14 @@ async fn checkpoint_and_group_persist_scale_linearly_with_1500_tasks() {
         let mut tasks = manager.inner.tasks.lock().unwrap();
         let account = manager.inner.core.account_key();
         for i in 0..1500 {
+            let status = if i < 20 { "paused" } else { "done" };
             let mut t: Task = serde_json::from_value(json!({
                 "id": format!("scale-{i:04}"),
                 "kind": "upload",
                 "name": format!("f-{i}.txt"),
                 "size": 1024,
-                "transferred": 1024,
-                "status": "done",
+                "transferred": if i < 20 { 512 } else { 1024 },
+                "status": status,
                 "attempts": 1,
                 "createdAt": 1,
                 "updatedAt": 1,
@@ -693,13 +694,16 @@ async fn checkpoint_and_group_persist_scale_linearly_with_1500_tasks() {
         }
     }
     manager.persist().unwrap();
-    let json_len = std::fs::metadata(&manager.inner.path).unwrap().len();
+    let queue_before = std::fs::read(&manager.inner.path).unwrap();
+    let json_len = queue_before.len() as u64;
     assert!(
         json_len < 750_000,
         "compacted 1500-task queue JSON should stay compact (<750 KB), got {json_len} bytes"
     );
 
-    let started = std::time::Instant::now();
+    // Assert hardware-independent O(1) sidecar persistence invariants rather than
+    // wall-clock disk speed: 20 checkpoints must write tiny per-task sidecar files
+    // without rewriting the 1500-task queue.json, and reopen must recover them.
     for i in 0..20 {
         let id = format!("scale-{i:04}");
         manager
@@ -709,11 +713,25 @@ async fn checkpoint_and_group_persist_scale_linearly_with_1500_tasks() {
             )
             .unwrap();
     }
-    let cp_elapsed = started.elapsed();
-    assert!(
-        cp_elapsed < std::time::Duration::from_secs(2),
-        "20 sidecar checkpoints on 1500-task queue took {cp_elapsed:?}"
+    let queue_after = std::fs::read(&manager.inner.path).unwrap();
+    assert_eq!(
+        queue_after, queue_before,
+        "sidecar checkpoints must not rewrite the 1500-task queue.json"
     );
+    for i in 0..20 {
+        let sidecar = manager.inner.checkpoint_dir.join(format!("scale-{i:04}.json"));
+        let sidecar_len = std::fs::metadata(&sidecar)
+            .unwrap_or_else(|e| panic!("missing sidecar {}: {e}", sidecar.display()))
+            .len();
+        assert!(
+            sidecar_len > 0 && sidecar_len < 4096,
+            "sidecar {} should stay tiny O(1) JSON, got {sidecar_len} bytes",
+            sidecar.display()
+        );
+    }
+    let reopened = TransferManager::open(manager.inner.core.clone()).unwrap();
+    assert_eq!(reopened.task("scale-0000").unwrap().checkpoint["phase"], "parts");
+    assert_eq!(reopened.task("scale-0019").unwrap().checkpoint["phase"], "parts");
 }
 
 #[tokio::test]

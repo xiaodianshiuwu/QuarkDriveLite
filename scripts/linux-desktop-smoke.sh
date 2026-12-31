@@ -112,8 +112,17 @@ xdotool mousemove --window "$source" 100 60 mousedown 1 sleep 0.2 mousemove 275 
 login=$(find_window '^Sign in to Quark Drive$')
 # Let the login loop read the WebKitGTK cookie store before closing the window.
 sleep 4
-wmctrl -ic "$(printf '0x%x' "$login")"
-timeout 20s tail --pid="$app_pid" -f /dev/null
+login_hex=$(printf '0x%x' "$login")
+for _ in {1..12}; do
+  wmctrl -ic "$login_hex" 2>/dev/null || true
+  if ! xdotool search --onlyvisible --name '^Sign in to Quark Drive$' >/dev/null 2>&1; then
+    break
+  fi
+  xdotool windowactivate "$login" 2>/dev/null || true
+  xdotool windowclose "$login" 2>/dev/null || true
+  sleep 0.5
+done
+timeout 25s tail --pid="$app_pid" -f /dev/null
 wait "$app_pid"
 app_pid=
 python3 - "$report" <<'PYREPORT'

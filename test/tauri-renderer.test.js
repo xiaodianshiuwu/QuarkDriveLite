@@ -436,13 +436,14 @@ test('AUD-20 & AUD-30: agentBtnEnable enables stopped agent and activeTurnId fil
   vm.runInNewContext(aiSrc, { window, document: doc, Set, Map, Promise, setTimeout, clearTimeout, Date, navigator: {} });
 
   const state = { account: { loggedIn: true, expired: false }, fid: '0', settings: { aiBetaEnabled: true } };
+  const aiAc = new AbortController();
   const ai = window.QDLFeatureFactories.ai({
     API, ROOT_FID: '0', currentDirName: () => '全部文件', h,
     pad2: n => String(n).padStart(2, '0'), state,
     mount: () => () => {},
     reportError() {}, toast() {},
     confirmDialog: async () => { calls.push(['confirmDialog']); return true; },
-  }, new AbortController().signal);
+  }, aiAc.signal);
 
   // 1) AUD-20: enabled === true && running === false -> clicking agentBtnEnable must call enable(), NOT disable()
   ai.ensureAgent();
@@ -483,6 +484,7 @@ test('AUD-20 & AUD-30: agentBtnEnable enables stopped agent and activeTurnId fil
   assert.equal(state.chat.sending, false);
   assert.equal(state.chat.activeTurnId, '');
   resolveSend({ turnId: 'turn-A', reply: '正确回复' });
+  aiAc.abort();
 });
 
 test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; direct origin inserts option & retries cleanly', async () => {
@@ -512,6 +514,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
       library: async (params) => { libraryCalls.push(params); return { scope: 'acct-1', value: { seconds: 15 } }; },
     },
   };
+  const previewAc = new AbortController();
   const preview = window.QDLFeatureFactories.preview({
     h, recordDiag() {}, API, state,
     loadPage: async () => true, previewKey: () => 'mediaPlayback',
@@ -533,7 +536,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
     fmtSize: n => String(n) + 'B',
     icon: name => h('span', 'ic-' + name),
     memberLabel: () => 'VIP',
-  }, new AbortController().signal);
+  }, previewAc.signal);
 
   // 1) AUD-18: Privacy Space preview hides download button and never reads/writes progress
   previewReply = { ticket: 'tk-sec', mime: 'video/mp4', source: 'direct', quality: 'origin', qualities: [] };
@@ -589,6 +592,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
   await waitFor(() => openCalls.length >= 4);
   assert.equal(openCalls.length, 4, 'successful playback must reset retryBudget for subsequent ticket refreshes');
   lastOverlay.close();
+  previewAc.abort();
 });
 
 // Launch only a fresh project-specific headless browser profile, never the user's browser session.
@@ -606,7 +610,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   for (const startupMs of [35000, 25000]) {
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qck-tauri-renderer-'));
     const child = spawn(browserPath, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-      '--disable-dev-shm-usage',
+      '--disable-crash-reporter', '--disable-breakpad', '--disable-dev-shm-usage',
       '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
       '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
     let browserLog = '';
@@ -620,6 +624,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         const killTimer = setTimeout(() => child.kill('SIGKILL'), 3000);
         try { await exited; } finally { clearTimeout(killTimer); }
       }
+      child.stderr?.destroy();
+      child.unref();
       fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     };
     const portFile = path.join(profile, 'DevToolsActivePort');
