@@ -1,5 +1,5 @@
 {
-  "version": "1.6.0-beta.5",
+  "version": "1.6.0-beta.6",
   "description": "Lightweight native Quark Cloud Drive client built with Tauri 2 and Rust",
   "homepage": "https://github.com/xiaodianshiuwu/QuarkDriveLite",
   "license": {
@@ -8,11 +8,11 @@
   },
   "architecture": {
     "64bit": {
-      "url": "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.5/QuarkDriveLite-1.6.0-beta.5-Windows-x64-Portable.zip",
-      "hash": "e0e17fe23dcfd3ef81c17dafb9bda9aec66d471c204e072cd9aa39012c5cdc32"
+      "url": "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0-beta.6/QuarkDriveLite-1.6.0-beta.6-Windows-x64-Portable.zip",
+      "hash": "92b4f22298e58c7a741af72a66ed195687bae8cff9e31d89cf0599f6f5fa8278"
     }
   },
-  "extract_dir": "夸克网盘极简版-v1.6.0-beta.5-便携版",
+  "extract_dir": "夸克网盘极简版-v1.6.0-beta.6-便携版",
   "shortcuts": [
     [
       "夸克网盘极简版.exe",
