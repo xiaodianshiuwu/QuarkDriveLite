@@ -264,6 +264,9 @@ impl QuarkTools {
         let local_roots = env.local_roots();
         let mut filtered: Vec<Value> = Vec::new();
         for t in arr {
+            if is_foreign_account_task(&t) {
+                continue;
+            }
             if let Some(want) = &ids {
                 if !want.iter().any(|id| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
                     continue;
@@ -363,13 +366,16 @@ impl QuarkTools {
                     if let Some(arr) = tasks.as_array() {
                         let local_roots = env.local_roots();
                         for t in arr.iter().rev() {
+                            if is_foreign_account_task(t) {
+                                continue;
+                            }
                             if t.get("fid").and_then(|v| v.as_str()) == Some(f.as_str())
                                 && t.get("kind").and_then(|v| v.as_str()) == Some("download")
                                 && t.get("status").and_then(|v| v.as_str()) == Some("done")
                             {
                                 if let Some(lp) = t.get("localPath").and_then(|v| v.as_str()) {
                                     if let Ok(real) = crate::policy::assert_local_path(lp, &local_roots, false, "localPath") {
-                                        let (usable, dv) = is_cached_download_fresh(&real, &info, t);
+                                        let (usable, dv) = is_cached_download_fresh_async(real.clone(), info.clone(), t.clone()).await;
                                         if usable {
                                             verified_path = Some((real, dv));
                                             break;
@@ -504,10 +510,15 @@ impl QuarkTools {
         }))
     }
 
-    pub(super) async fn tool_get_plan(&self, _env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    pub(super) async fn tool_get_plan(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
         let plan_id = require_string(&a("plan_id"), "plan_id", true)?;
         let offset = clamp_int(&a("offset"), 0, 100_000, 0) as usize;
         let limit = clamp_int(&a("limit"), 1, 200, 100) as usize;
+        let (root_fid, target_parent_fid) = self.plans.scope_fids(&plan_id)?;
+        env.assert_remote_in_scope(&root_fid).await?;
+        if let Some(target_parent) = target_parent_fid {
+            env.assert_remote_in_scope(&target_parent).await?;
+        }
         let plan = self.plans.get_paged(&plan_id, offset, limit)?;
         Ok(json!({ "plan": plan }))
     }
@@ -551,20 +562,25 @@ impl QuarkTools {
         let fid = require_string(&a("fid"), "fid", true)?;
         let name = require_string(&a("name"), "name", false)?;
         let allow_conflict = a("allow_conflict").as_bool().unwrap_or(false);
-        env.assert_remote_in_scope(&fid).await?;
+        let is_dry_run = a("dry_run").as_bool().unwrap_or(false);
+        if !is_dry_run {
+            env.assert_writable("重命名")?;
+        }
+        env.assert_remote_strict_descendant(&fid, "重命名").await?;
         let before = env.safe_info(&fid).await?;
         let parent = before
             .get("pdirFid")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(ROOT_FID);
+        // 防止通过只读 dry_run 探测未授权父目录中的兄弟文件名/FID
+        env.assert_remote_in_scope(parent).await?;
         let conflict = env.find_name_conflict(parent, &name, Some(&fid)).await;
         if conflict.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) && !allow_conflict {
             return Err(AgentToolError::new(AgentError::Conflict, "目标名称已存在")
                 .with_hint("请换一个名称，或确认后传 allow_conflict=true"));
         }
         let fully_scanned = conflict.get("fully_scanned").and_then(|v| v.as_bool()).unwrap_or(true);
-        let is_dry_run = a("dry_run").as_bool().unwrap_or(false);
         if !fully_scanned && !allow_conflict && !is_dry_run {
             return Err(AgentToolError::new(
                 AgentError::Conflict,
@@ -622,7 +638,9 @@ impl QuarkTools {
             return Err(AgentToolError::new(AgentError::InvalidArg, "fids 不能为空"));
         }
         let to_fid = require_string(&a("to_fid"), "to_fid", true)?;
-        env.assert_many_remote_in_scope(&fids).await?;
+        for fid in &fids {
+            env.assert_remote_strict_descendant(fid, "移动或复制").await?;
+        }
         env.assert_remote_in_scope(&to_fid).await?;
         let to_info = env.safe_info(&to_fid).await?;
         if !to_info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -632,6 +650,7 @@ impl QuarkTools {
         let mut pending: Vec<(String, String, bool)> = Vec::new();
         let mut already: Vec<Value> = Vec::new();
         let mut conflicts: Vec<Value> = Vec::new();
+        let mut seen_targets: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut fully_scanned = true;
         for fid in &fids {
             let info = env.safe_info(fid).await?;
@@ -649,6 +668,11 @@ impl QuarkTools {
             if c.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) {
                 conflicts.push(json!({
                     "fid": fid, "name": name, "existing_fid": c.get("existing_fid").cloned(),
+                }));
+            } else if !seen_targets.insert((to_fid.clone(), name.clone())) {
+                conflicts.push(json!({
+                    "fid": fid, "name": name, "existing_fid": Value::Null,
+                    "reason": "同批条目中存在同名冲突",
                 }));
             }
             pending.push((fid.clone(), name, is_dir));
@@ -682,6 +706,7 @@ impl QuarkTools {
             "fs.move",
             &json!({ "fids": move_fids, "toFid": to_fid }),
         ).await?;
+        env.invalidate_list_cache(&to_fid);
         for (fid, name, is_dir) in &pending {
             env.remember_object(fid, &to_fid, name, *is_dir);
         }
@@ -864,12 +889,19 @@ impl QuarkTools {
             let guard = create_staging_dir(&workdir)?;
             let dst = guard.dir.join(&desired);
             crate::policy::assert_local_path(&dst.to_string_lossy(), &env.local_roots(), true, "staged")?;
-            let mut src_file = std::fs::File::open(&real)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法读取上传源文件：{e}")))?;
-            let mut dst_file = open_private_new_file(&dst)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
-            std::io::copy(&mut src_file, &mut dst_file)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
+            let src_path = real.clone();
+            let dst_path = dst.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), AgentToolError> {
+                let mut src_file = std::fs::File::open(&src_path)
+                    .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法读取上传源文件：{e}")))?;
+                let mut dst_file = open_private_new_file(&dst_path)
+                    .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
+                std::io::copy(&mut src_file, &mut dst_file)
+                    .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))??;
             staged = Some(dst.clone());
             staged_guard = Some(guard);
             dst
@@ -1074,6 +1106,12 @@ impl QuarkTools {
             .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该传输任务"))?;
         // 四种动作全部要求写权限：cancel 会删临时文件、中断用户自己的上传。
         env.assert_writable("控制传输任务")?;
+        if is_foreign_account_task(&before) {
+            return Err(AgentToolError::new(
+                AgentError::OutOfScope,
+                "该传输任务属于其他登录会话，当前账号无权操作",
+            ));
+        }
         // S01 + G20：fail-closed 范围核验——远程引用和本地路径只要存在就必须同时校验；
         // 下载任务写入本地路径，必须要求可写（rw）授权根覆盖，禁止通过远端引用跳过本地授权检查。
         let remote_ref = extract_remote_ref(&before);

@@ -16,6 +16,18 @@ EXTRA=${5:-0}
 ARTIFACT_DIR=$(dirname "$ARTIFACT")
 ARTIFACT_NAME=$(basename "$ARTIFACT")
 
+# Pull base container image with transient retry so Docker Hub blips do not abort CI.
+for pull_attempt in 1 2 3; do
+  if docker pull --platform "$PLATFORM" "$IMAGE" >/dev/null; then
+    break
+  fi
+  if [ "$pull_attempt" -eq 3 ]; then
+    echo "FAIL: docker pull --platform $PLATFORM $IMAGE failed after 3 attempts" >&2
+    exit 1
+  fi
+  sleep $((pull_attempt * 5))
+done
+
 case "$MODE" in
   web)
     docker run --rm --platform "$PLATFORM" \
@@ -37,19 +49,19 @@ case "$MODE" in
             if grep -qE "buster|bullseye" /etc/os-release 2>/dev/null; then
               sed -i "s|deb.debian.org/debian-security|archive.debian.org/debian-security|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g; s|deb.debian.org/debian|archive.debian.org/debian|g; /buster-updates/d; /bullseye-updates/d" /etc/apt/sources.list
             fi
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends python3 >/dev/null
           elif command -v dnf >/dev/null 2>&1; then
-            dnf -y -q install python3 >/dev/null
+            dnf -y -q --setopt=retries=5 --setopt=timeout=30 install python3 >/dev/null
           elif command -v apk >/dev/null 2>&1; then
-            apk add --no-cache python3 >/dev/null
+            for _apk_try in 1 2 3; do apk add --no-cache python3 >/dev/null && break || sleep 3; done
           fi
         fi
 
         if ! command -v su >/dev/null 2>&1; then
           if command -v dnf >/dev/null 2>&1; then
-            dnf -y -q install util-linux >/dev/null
+            dnf -y -q --setopt=retries=5 --setopt=timeout=30 install util-linux >/dev/null
           elif command -v apt-get >/dev/null 2>&1; then
-            apt-get install -y -qq --no-install-recommends util-linux >/dev/null
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends util-linux >/dev/null
           fi
         fi
 
@@ -156,16 +168,27 @@ PYEOF
             done
             key=\$(tr -d \"\\r\\n\" < \"\$QK_PROFILE_DIR/web-access.key\")
             python3 - \"\$key\" <<PYEOF
-import json, sys, urllib.request, http.cookiejar
+import json, sys, time, urllib.request, http.cookiejar
 key = sys.argv[1]
 base = \"http://127.0.0.1:18788\"
 cj = http.cookiejar.CookieJar()
 op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
 req = urllib.request.Request(base + \"/api/access\", data=json.dumps({\"key\":key}).encode(), headers={\"Content-Type\":\"application/json\",\"Origin\":base})
 op.open(req)
-req = urllib.request.Request(base + \"/api/rpc\", data=json.dumps({\"method\":\"auth.qrStart\",\"params\":{}}).encode(), headers={\"Content-Type\":\"application/json\",\"Origin\":base})
-resp = json.loads(op.open(req, timeout=20).read().decode())
-assert \"result\" in resp and resp[\"result\"].get(\"qrSvg\"), f\"TLS QR failed: {resp}\"
+last_err = None
+resp = None
+for attempt in range(1, 4):
+    try:
+        req = urllib.request.Request(base + \"/api/rpc\", data=json.dumps({\"method\":\"auth.qrStart\",\"params\":{}}).encode(), headers={\"Content-Type\":\"application/json\",\"Origin\":base})
+        resp = json.loads(op.open(req, timeout=25).read().decode())
+        if \"result\" in resp and resp[\"result\"].get(\"qrSvg\"):
+            break
+        last_err = f\"unexpected response: {resp}\"
+    except Exception as exc:
+        last_err = str(exc)
+    if attempt < 3:
+        time.sleep(attempt * 2)
+assert resp and \"result\" in resp and resp[\"result\"].get(\"qrSvg\"), f\"TLS QR failed after 3 attempts: {last_err}\"
 print(\"WEB_BARE_TLS_QR_OK svg_len=\" + str(len(resp[\"result\"][\"qrSvg\"])))
 PYEOF
           "
@@ -183,9 +206,9 @@ PYEOF
       -e ARTIFACT_NAME="$ARTIFACT_NAME" \
       "$IMAGE" bash -euo pipefail -c '
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends xvfb xauth dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk ca-certificates libgl1-mesa-dri >/dev/null
-        apt-get install -y -qq "/in/$ARTIFACT_NAME" >/dev/null
+        apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+        apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends xvfb xauth dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk ca-certificates libgl1-mesa-dri >/dev/null
+        apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq "/in/$ARTIFACT_NAME" >/dev/null
         pkg=$(dpkg-deb -f "/in/$ARTIFACT_NAME" Package)
         desktop=$(dpkg -L "$pkg" | awk "/[.]desktop$/")
         desktop-file-validate "$desktop"
@@ -213,7 +236,7 @@ PYEOF
       -e PLATFORM_NAME="$PLATFORM" \
       -e ARTIFACT_NAME="$ARTIFACT_NAME" \
       "$IMAGE" bash -euo pipefail -c '
-        dnf -y -q install xorg-x11-server-Xvfb dbus-x11 openbox xdotool wmctrl ImageMagick desktop-file-utils google-noto-sans-cjk-sc-fonts ca-certificates procps-ng shadow-utils util-linux "/in/$ARTIFACT_NAME" >/dev/null
+        dnf -y -q --setopt=retries=5 --setopt=timeout=30 install xorg-x11-server-Xvfb dbus-x11 openbox xdotool wmctrl ImageMagick desktop-file-utils google-noto-sans-cjk-sc-fonts ca-certificates procps-ng shadow-utils util-linux "/in/$ARTIFACT_NAME" >/dev/null
         desktop-file-validate /usr/share/applications/*.desktop
         useradd -m -s /bin/bash qdltest
         su - qdltest -c "
@@ -245,15 +268,15 @@ PYEOF
           if grep -qE "buster|bullseye" /etc/os-release 2>/dev/null; then
             sed -i "s|deb.debian.org/debian-security|archive.debian.org/debian-security|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g; s|deb.debian.org/debian|archive.debian.org/debian|g; /buster-updates/d; /bullseye-updates/d" /etc/apt/sources.list
           fi
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends xvfb xauth dbus-x11 openbox xdotool wmctrl imagemagick fonts-noto-cjk ca-certificates procps >/dev/null
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends xvfb xauth dbus-x11 openbox xdotool wmctrl imagemagick fonts-noto-cjk ca-certificates procps >/dev/null
         elif command -v dnf >/dev/null 2>&1; then
-          dnf -y -q install epel-release >/dev/null 2>&1 || true
-          dnf -y -q install xorg-x11-server-Xvfb dbus-x11 openbox xdotool wmctrl ImageMagick ca-certificates procps-ng which >/dev/null
-          dnf -y -q install google-noto-sans-cjk-sc-fonts >/dev/null 2>&1 || true
+          dnf -y -q --setopt=retries=5 --setopt=timeout=30 install epel-release >/dev/null 2>&1 || true
+          dnf -y -q --setopt=retries=5 --setopt=timeout=30 install xorg-x11-server-Xvfb dbus-x11 openbox xdotool wmctrl ImageMagick ca-certificates procps-ng which >/dev/null
+          dnf -y -q --setopt=retries=5 --setopt=timeout=30 install google-noto-sans-cjk-sc-fonts >/dev/null 2>&1 || true
         fi
         if ! command -v useradd >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
-          dnf -y -q install shadow-utils util-linux >/dev/null
+          dnf -y -q --setopt=retries=5 --setopt=timeout=30 install shadow-utils util-linux >/dev/null
         fi
         useradd -m -s /bin/sh qdltest
         app_dir="/tmp/夸克 测试/App 目录"

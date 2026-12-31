@@ -40,12 +40,15 @@ import androidx.compose.ui.unit.dp
 import cn.quarkdrive.lite.data.AuthStatus
 import cn.quarkdrive.lite.data.DriveFile
 import cn.quarkdrive.lite.data.Formatters
+import cn.quarkdrive.lite.data.deduplicateDriveFiles
 import cn.quarkdrive.lite.ui.MainViewModel
 import cn.quarkdrive.lite.ui.theme.QuarkAmber
 import cn.quarkdrive.lite.ui.theme.QuarkBlue
 import cn.quarkdrive.lite.ui.theme.QuarkGreen
 import cn.quarkdrive.lite.ui.theme.QuarkRed
 import cn.quarkdrive.lite.ui.theme.QuarkTeal
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -61,6 +64,7 @@ fun FilesScreen(
     var toolTarget by remember { mutableStateOf<Pair<String, DriveFile>?>(null) }
     val auth by vm.auth.collectAsState()
     val state by vm.files.collectAsState()
+    val displayItems = remember(state.items) { deduplicateDriveFiles(state.items) }
     val detailPair by vm.fileDetail.collectAsState()
     val clipboardShare by vm.clipboardShare.collectAsState()
 
@@ -78,7 +82,7 @@ fun FilesScreen(
     var renameTarget by remember { mutableStateOf<DriveFile?>(null) }
     var deleteConfirmFids by remember { mutableStateOf<List<String>?>(null) }
     var folderPickerAction by remember { mutableStateOf<Pair<String, List<String>>?>(null) } // "move"|"copy"
-    var showCreateShareDialog by remember { mutableStateOf(false) }
+    var createShareTarget by remember { mutableStateOf<Triple<List<String>, String, Boolean>?>(null) }
 
     Scaffold(
         topBar = {
@@ -163,7 +167,7 @@ fun FilesScreen(
         },
         bottomBar = {
             if (state.selectionMode) {
-                val selectedFiles = state.items.filter { it.fid in state.selectedFids }
+                val selectedFiles = displayItems.filter { it.fid in state.selectedFids }
                 Surface(tonalElevation = 6.dp, shadowElevation = 8.dp) {
                     Row(
                         modifier = Modifier
@@ -172,7 +176,12 @@ fun FilesScreen(
                         horizontalArrangement = Arrangement.SpaceAround,
                     ) {
                         BatchActionItem(Icons.Rounded.Download, "下载") { vm.downloadFiles(selectedFiles) }
-                        BatchActionItem(Icons.Rounded.Share, "分享") { showCreateShareDialog = true }
+                        BatchActionItem(Icons.Rounded.Share, "分享") {
+                            val fids = selectedFiles.map { it.fid }
+                            if (fids.isNotEmpty()) {
+                                createShareTarget = Triple(fids, selectedFiles.firstOrNull()?.name ?: "夸克网盘分享", true)
+                            }
+                        }
                         BatchActionItem(Icons.AutoMirrored.Rounded.DriveFileMove, "移动") {
                             folderPickerAction = "move" to selectedFiles.map { it.fid }
                         }
@@ -274,7 +283,7 @@ fun FilesScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 when {
-                    state.error != null && state.items.isEmpty() -> {
+                    state.error != null && displayItems.isEmpty() -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Rounded.CloudOff, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -283,7 +292,7 @@ fun FilesScreen(
                             }
                         }
                     }
-                    !state.loading && state.items.isEmpty() -> {
+                    !state.loading && displayItems.isEmpty() -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
@@ -302,7 +311,7 @@ fun FilesScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            items(state.items, key = { it.fid }) { file ->
+                            items(displayItems, key = { it.fid }) { file ->
                                 val selected = file.fid in state.selectedFids
                                 FileGridCard(
                                     file = file,
@@ -329,7 +338,7 @@ fun FilesScreen(
                                             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                                         } else {
                                             TextButton(onClick = { vm.loadMoreFiles() }) {
-                                                Text("加载更多（已显示 ${state.items.size} / ${state.total}）")
+                                                Text("加载更多（已显示 ${displayItems.size} / ${state.total}）")
                                             }
                                         }
                                     }
@@ -341,7 +350,7 @@ fun FilesScreen(
                         LazyColumn(
                             contentPadding = PaddingValues(bottom = 88.dp),
                         ) {
-                            items(state.items, key = { it.fid }) { file ->
+                            items(displayItems, key = { it.fid }) { file ->
                                 val selected = file.fid in state.selectedFids
                                 FileListRow(
                                     file = file,
@@ -370,7 +379,7 @@ fun FilesScreen(
                                             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                                         } else {
                                             TextButton(onClick = { vm.loadMoreFiles() }) {
-                                                Text("加载更多（已显示 ${state.items.size} / ${state.total}）")
+                                                Text("加载更多（已显示 ${displayItems.size} / ${state.total}）")
                                             }
                                         }
                                     }
@@ -512,9 +521,7 @@ fun FilesScreen(
                 }
                 SheetActionRow(Icons.Rounded.Share, "创建分享链接", null) {
                     vm.closeFileDetail()
-                    vm.clearSelection()
-                    vm.toggleSelect(file.fid)
-                    showCreateShareDialog = true
+                    createShareTarget = Triple(listOf(file.fid), file.name, false)
                 }
                 SheetActionRow(Icons.Rounded.DeleteOutline, "移入回收站", null, tint = QuarkRed) {
                     vm.closeFileDetail()
@@ -588,13 +595,13 @@ fun FilesScreen(
         )
     }
 
-    if (showCreateShareDialog) {
+    createShareTarget?.let { (fids, defaultTitle, clearSelection) ->
         CreateShareDialog(
-            defaultTitle = state.items.firstOrNull { it.fid in state.selectedFids }?.name ?: "夸克网盘分享",
-            onDismiss = { showCreateShareDialog = false },
+            defaultTitle = defaultTitle,
+            onDismiss = { createShareTarget = null },
             onConfirm = { title, expiredType, pass ->
-                showCreateShareDialog = false
-                vm.createShareForSelected(title, expiredType, pass)
+                createShareTarget = null
+                vm.createShareForFids(fids, title, expiredType, pass, clearSelectionAfter = clearSelection)
             },
         )
     }
@@ -859,32 +866,39 @@ fun FolderPickerDialog(
     var stack by remember { mutableStateOf(listOf("0" to "全部文件")) }
     var folders by remember { mutableStateOf<List<DriveFile>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
-    var totalEntries by remember { mutableIntStateOf(0) }
-    var fetchedEntries by remember { mutableIntStateOf(0) }
+    var hasMore by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
 
     fun load(fid: String, reset: Boolean = true) {
-        scope.launch {
-            val targetPage = if (reset) 1 else page + 1
-            if (reset) {
-                loading = true
-                folders = emptyList()
-                page = 1
-                totalEntries = 0
-                fetchedEntries = 0
-            } else {
-                loadingMore = true
-            }
-            val result = runCatching { vm.repo.listFiles(fid, page = targetPage, size = 100) }.getOrNull()
-            if (result != null) {
-                val (batch, total) = result
-                val dirs = batch.filter { it.isDir }
-                folders = if (reset) dirs else (folders + dirs).distinctBy { it.fid }
+        loadJob?.cancel()
+        val targetPage = if (reset) 1 else page + 1
+        if (reset) {
+            loading = true
+            loadingMore = false
+            folders = emptyList()
+            page = 1
+            hasMore = false
+            loadError = null
+        } else {
+            loadingMore = true
+            loadError = null
+        }
+        loadJob = scope.launch {
+            val result = runCatching { vm.repo.listFiles(fid, page = targetPage, size = 100) }
+            if (fid != curFid) return@launch
+            result.onSuccess { filesPage ->
+                val dirs = deduplicateDriveFiles(filesPage.items.filter { it.isDir })
+                folders = if (reset) dirs else deduplicateDriveFiles(folders, dirs)
                 page = targetPage
-                fetchedEntries = if (reset) batch.size else fetchedEntries + batch.size
-                totalEntries = total
+                hasMore = filesPage.hasMore && filesPage.items.isNotEmpty()
+                loadError = null
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                loadError = err.message?.takeIf { it.isNotBlank() } ?: "读取目录失败，请重试"
             }
             loading = false
             loadingMore = false
@@ -917,13 +931,26 @@ fun FolderPickerDialog(
                     Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
+                } else if (loadError != null && folders.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(loadError.orEmpty(), color = QuarkRed, style = MaterialTheme.typography.bodySmall)
+                            FilledTonalButton(onClick = { load(curFid, reset = true) }) {
+                                Text("重试")
+                            }
+                        }
+                    }
                 } else if (folders.isEmpty()) {
                     Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                         Text("无子文件夹", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
+                    val displayFolders = remember(folders) { deduplicateDriveFiles(folders) }
                     LazyColumn {
-                        items(folders, key = { it.fid }) { dir ->
+                        items(displayFolders, key = { it.fid }) { dir ->
                             ListItem(
                                 headlineContent = { Text(dir.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null, tint = QuarkAmber) },
@@ -933,7 +960,25 @@ fun FolderPickerDialog(
                                 },
                             )
                         }
-                        if (fetchedEntries < totalEntries) {
+                        if (loadError != null) {
+                            item(key = "load-more-error") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        loadError.orEmpty(),
+                                        color = QuarkRed,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { load(curFid, reset = false) }) {
+                                        Text("重试")
+                                    }
+                                }
+                            }
+                        } else if (hasMore) {
                             item(key = "load-more-dirs") {
                                 Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                                     if (loadingMore) {

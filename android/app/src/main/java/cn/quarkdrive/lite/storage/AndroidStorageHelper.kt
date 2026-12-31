@@ -28,8 +28,12 @@ import java.io.OutputStream
 import java.util.UUID
 
 object ShareLinkDetector {
-    private val SHARE_URL_REGEX = Regex("""https?://pan\.quark\.cn/s/[A-Za-z0-9_-]{6,64}""")
-    private val PASSCODE_REGEX = Regex("""(?:提取码|密码|口令)\s*[:：]?\s*([A-Za-z0-9]{4})""")
+    private val SHARE_URL_REGEX =
+        Regex("""https?://pan\.quark\.cn/s/[A-Za-z0-9_-]{6,64}(?:[/?#][^\s"'<>()\[\]{}，。！？；：、（）【】「」《》]*)?""")
+    private val PASSCODE_REGEX =
+        Regex("""(?:提取码|访问码|密码|口令)\s*[:：=为是【\[(\（]?\s*([A-Za-z0-9]{4})(?![A-Za-z0-9])""")
+    private val URL_PWD_REGEX =
+        Regex("""[?&]pwd=([A-Za-z0-9]{4})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
 
     data class DetectedShare(val url: String, val passcode: String, val rawText: String)
 
@@ -37,8 +41,11 @@ object ShareLinkDetector {
         if (raw.isNullOrBlank()) return null
         val bounded = if (raw.length > 4096) raw.substring(0, 4096) else raw
         val match = SHARE_URL_REGEX.find(bounded) ?: return null
-        val code = PASSCODE_REGEX.find(bounded)?.groupValues?.getOrNull(1).orEmpty()
-        return DetectedShare(url = match.value, passcode = code, rawText = bounded)
+        val url = match.value.trimEnd('.', ',', ';', ':', '!', '?')
+        val explicitCode = PASSCODE_REGEX.find(bounded)?.groupValues?.getOrNull(1).orEmpty()
+        val queryCode = URL_PWD_REGEX.find(url)?.groupValues?.getOrNull(1).orEmpty()
+        val code = explicitCode.ifBlank { queryCode }
+        return DetectedShare(url = url, passcode = code, rawText = bounded)
     }
 }
 
@@ -274,9 +281,13 @@ class AndroidStorageHelper(private val context: Context) {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file.canonicalFile)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, guessMime(file.name))
+                clipData = ClipData.newRawUri(file.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val chooser = Intent.createChooser(intent, "打开文件").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
             true
         }.getOrDefault(false)
     }
@@ -289,9 +300,13 @@ class AndroidStorageHelper(private val context: Context) {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = guessMime(file.name)
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(file.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "分享文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val chooser = Intent.createChooser(intent, "分享文件").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
             true
         }.getOrDefault(false)
     }
@@ -378,6 +393,33 @@ class AndroidStorageHelper(private val context: Context) {
                                 }
                             }
                             copiedFiles++
+                        } else {
+                            // Unclassified SAF document node (!isDirectory && !isFile):
+                            // probe file stream first, then child listing, else fail and roll back batch.
+                            val probedStream = runCatching { child.openInputStream() }.getOrNull()
+                            if (probedStream != null) {
+                                val outFile = uniqueFile(destDir, safeName)
+                                probedStream.use { input ->
+                                    outFile.outputStream().use { output ->
+                                        copyStreamCancellable(input, output)
+                                    }
+                                }
+                                copiedFiles++
+                            } else {
+                                val probedChildren = runCatching { child.listChildren() }.getOrNull()
+                                if (!probedChildren.isNullOrEmpty()) {
+                                    if (!visitedDirs.add(child.id)) {
+                                        continue
+                                    }
+                                    val subDir = uniqueDir(destDir, safeName, allocatedDirNames)
+                                    if (!subDir.mkdirs() && !subDir.isDirectory) {
+                                        throw IOException("无法创建暂存子目录「$childRel」")
+                                    }
+                                    queue.addLast(Triple(child, subDir, childRel))
+                                } else {
+                                    throw IOException("无法识别节点类型或无法读取: $childRel")
+                                }
+                            }
                         }
                     }
                 }

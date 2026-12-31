@@ -34,6 +34,10 @@ use subtle::ConstantTimeEq;
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX: &str = include_str!("../../../src/renderer/index.html");
 const COOKIE: &str = "qdl_web";
+const ACCESS_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const ACCESS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub(crate) type Reply = Response<Body>;
 pub(crate) type HostResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -48,6 +52,8 @@ pub(crate) struct State {
     session: String,
     host_policy: HostPolicy,
     pub(crate) uploads: PathBuf,
+    pub(crate) max_upload_bytes: u64,
+    access_failures: Mutex<VecDeque<std::time::Instant>>,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
     pub(crate) account: tokio::sync::RwLock<()>,
     pub(crate) active_upload_batches: Mutex<HashMap<String, usize>>,
@@ -68,18 +74,47 @@ pub(crate) enum HostPolicy {
     AnyValidHost,
 }
 
+fn normalize_allowed_host_entry(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "*" {
+        return Some("*".to_string());
+    }
+    if !s.contains('@') {
+        let parsed = s
+            .parse::<hyper::http::uri::Authority>()
+            .ok()
+            .filter(|a| a.as_str() == s);
+        if let Some(auth) = parsed {
+            return Some(
+                auth.host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    let unbracketed = s.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(unbracketed.to_ascii_lowercase());
+    }
+    None
+}
+
 impl HostPolicy {
     pub(crate) fn from_bind_and_env(bind_ip: std::net::IpAddr, allowed_hosts_env: Option<&str>) -> Self {
         if let Some(raw) = allowed_hosts_env.map(str::trim).filter(|s| !s.is_empty()) {
-            let entries: Vec<String> = raw
-                .split(',')
-                .map(|s| s.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if entries.iter().any(|s| s == "*") {
-                return Self::AnyValidHost;
-            }
-            if !entries.is_empty() {
+            let has_non_empty_token = raw.split(',').any(|s| !s.trim().is_empty());
+            if has_non_empty_token {
+                let entries: Vec<String> = raw
+                    .split(',')
+                    .filter_map(normalize_allowed_host_entry)
+                    .collect();
+                if entries.iter().any(|s| s == "*") {
+                    return Self::AnyValidHost;
+                }
                 return Self::AllowList(entries);
             }
         }
@@ -129,6 +164,120 @@ pub(crate) fn looks_like_windows_drive_path(raw: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
+pub(crate) fn parse_max_upload_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut lex = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lex.pop();
+            }
+            other => lex.push(other.as_os_str()),
+        }
+    }
+    lex
+}
+
+fn resolve_path_for_policy(path: &Path) -> PathBuf {
+    let lex = normalize_lexical_path(path);
+    let mut cur = lex.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for seg in suffix.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return lex,
+        }
+    }
+}
+
+fn is_sensitive_system_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if path == Path::new("/") {
+            return true;
+        }
+        const SENSITIVE_UNIX: [&str; 11] = [
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/boot",
+            "/System",
+            "/Library",
+        ];
+        SENSITIVE_UNIX
+            .iter()
+            .any(|dir| path.starts_with(Path::new(dir)))
+    }
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let win_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| "C:\\Windows".to_string())
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let matches_root = |root: &str| {
+            trimmed == root || trimmed.starts_with(&format!("{root}\\"))
+        };
+        matches_root("c:\\windows") || matches_root(&win_root)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 校验 Web 端 `settings.set` 提交的 `downloadDir` 是否安全：
+/// 禁止指向资料目录内部（官方默认回退 `<profile>/downloads` 除外）或受保护系统目录。
+pub(crate) fn is_allowed_web_download_dir(raw: &str, profile_dir: &Path) -> bool {
+    if !is_valid_host_download_dir(raw) {
+        return false;
+    }
+    let raw_path = Path::new(raw.trim());
+    let lex_target = normalize_lexical_path(raw_path);
+    let resolved_target = resolve_path_for_policy(raw_path);
+    if is_sensitive_system_dir(&lex_target) || is_sensitive_system_dir(&resolved_target) {
+        return false;
+    }
+    let lex_profile = normalize_lexical_path(profile_dir);
+    let resolved_profile = resolve_path_for_policy(profile_dir);
+    for (target, profile) in [(&lex_target, &lex_profile), (&resolved_target, &resolved_profile)] {
+        let allowed_fallback = profile.join("downloads");
+        if target == profile
+            || (target.starts_with(profile) && !target.starts_with(&allowed_fallback))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_valid_host_download_dir(raw: &str) -> bool {
@@ -389,6 +538,8 @@ async fn main() -> HostResult<()> {
     let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
     features.restore().await;
     let _ = agent.restore().await;
+    let max_upload_bytes =
+        parse_max_upload_bytes(std::env::var("QDL_WEB_MAX_UPLOAD_BYTES").ok().as_deref());
     let state = Arc::new(State {
         core,
         transfers,
@@ -398,6 +549,8 @@ async fn main() -> HostResult<()> {
         session: new_secret()?,
         host_policy,
         uploads,
+        max_upload_bytes,
+        access_failures: Mutex::new(VecDeque::new()),
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
         active_upload_batches,
@@ -458,13 +611,22 @@ async fn main() -> HostResult<()> {
         }
         let _ = tokio::signal::ctrl_c().await;
     };
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     tokio::pin!(stop);
     loop {
+        let permit = tokio::select! {
+            _ = &mut stop => break,
+            res = conn_limit.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
         let stream = tokio::select! {
             _ = &mut stop => break,
             result = socket.accept() => match result {
                 Ok((stream, _)) => stream,
                 Err(err) => {
+                    drop(permit);
                     if !cli.quiet {
                         eprintln!("[quark-web] 接受连接暂时失败，将自动重试: {err}");
                     }
@@ -475,6 +637,7 @@ async fn main() -> HostResult<()> {
         };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |request| {
                 let state = state.clone();
                 async move { Ok::<_, Infallible>(route(state, request).await) }
@@ -581,13 +744,46 @@ fn origin_matches_host(origin_header: Option<&str>, host: &str) -> bool {
     let Some(origin) = origin_header.map(str::trim) else {
         return false;
     };
-    let Some(rest) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
+    let (default_port, origin_authority_str) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
         return false;
     };
-    rest.eq_ignore_ascii_case(host)
+    if origin_authority_str.is_empty()
+        || origin_authority_str.contains(['/', '?', '#', '@'])
+        || host.contains('@')
+    {
+        return false;
+    }
+    let Ok(origin_auth) = origin_authority_str.parse::<hyper::http::uri::Authority>() else {
+        return false;
+    };
+    if origin_auth.as_str() != origin_authority_str {
+        return false;
+    }
+    let host_trimmed = host.trim();
+    let Ok(host_auth) = host_trimmed.parse::<hyper::http::uri::Authority>() else {
+        return false;
+    };
+    if host_auth.as_str() != host_trimmed {
+        return false;
+    }
+    let origin_host = origin_auth
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let target_host = host_auth
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !origin_host.eq_ignore_ascii_case(target_host) {
+        return false;
+    }
+    let origin_port = origin_auth.port_u16().unwrap_or(default_port);
+    let host_port = host_auth.port_u16().unwrap_or(default_port);
+    origin_port == host_port
 }
 
 fn authorized(request: &Request<Incoming>, session: &str) -> bool {
@@ -612,6 +808,11 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "服务正在安全退出",
         );
     }
+    let path = request.uri().path();
+    let method = request.method();
+    if (method == Method::GET || method == Method::HEAD) && path == "/healthz" {
+        return reply(StatusCode::OK, json!({ "ok": true, "version": VERSION }));
+    }
     let Some(host) = allowed_host(&request, &state.host_policy) else {
         return failure(
             StatusCode::FORBIDDEN,
@@ -619,11 +820,6 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "请使用允许的主机地址访问（或在容器/反代场景配置 QDL_WEB_ALLOWED_HOSTS）",
         );
     };
-    let path = request.uri().path();
-    let method = request.method();
-    if (method == Method::GET || method == Method::HEAD) && path == "/healthz" {
-        return reply(StatusCode::OK, json!({ "ok": true, "version": VERSION }));
-    }
     if method == Method::GET {
         let asset = match path {
             "/" | "/index.html" => return response(
@@ -712,13 +908,23 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
         return failure(StatusCode::FORBIDDEN, "FORBIDDEN", "仅接受同源请求");
     }
     if method == Method::POST && path == "/api/access" {
+        let now = std::time::Instant::now();
+        if !state.check_access_rate_limit(now) {
+            return failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMIT",
+                "访问密钥尝试过于频繁，请稍后再试",
+            );
+        }
         let key = input(request, 64 * 1024)
             .await
             .ok()
             .and_then(|v| v["key"].as_str().map(ToOwned::to_owned));
         if !key.is_some_and(|key| bool::from(key.as_bytes().ct_eq(state.key.as_bytes()))) {
+            state.record_access_failure(std::time::Instant::now());
             return failure(StatusCode::UNAUTHORIZED, "WEB_ACCESS", "访问密钥无效");
         }
+        state.clear_access_failures();
         let mut reply = reply(StatusCode::OK, json!({"ok":true}));
         let secure_attr = if request_origin
             .as_deref()
@@ -784,7 +990,14 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                     json!({ "path": path })
                 },
             ),
-            Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+            Err(error) => {
+                let status = if error.code == "PAYLOAD_TOO_LARGE" {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                reply(status, json!({"error":error}))
+            }
         },
         (&Method::POST, "/api/upload/mkdir") => match upload_mkdir(&state, request).await {
             Ok((path, root_dir)) => reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir })),
@@ -852,13 +1065,49 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 .get("sec-fetch-site")
                 .is_none_or(|value| value == "same-origin") =>
         {
-            download(&state, request.uri().query().unwrap_or(""), *method == Method::HEAD).await
+            let range = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
+            download(&state, request.uri().query().unwrap_or(""), *method == Method::HEAD, range).await
         }
         _ => failure(StatusCode::NOT_FOUND, "NOT_FOUND", "没有这个页面"),
     }
 }
 
 impl State {
+    fn check_access_rate_limit(&self, now: std::time::Instant) -> bool {
+        let mut failures = self
+            .access_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while failures
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= ACCESS_RATE_LIMIT_WINDOW)
+        {
+            failures.pop_front();
+        }
+        failures.len() < ACCESS_RATE_LIMIT_MAX_FAILURES
+    }
+
+    fn record_access_failure(&self, now: std::time::Instant) {
+        let mut failures = self
+            .access_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while failures
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= ACCESS_RATE_LIMIT_WINDOW)
+        {
+            failures.pop_front();
+        }
+        failures.push_back(now);
+    }
+
+    fn clear_access_failures(&self) {
+        self.access_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(crate) fn register_active_batch(&self, batch_id: &str) {
         let mut active = self
             .active_upload_batches
@@ -957,11 +1206,12 @@ impl State {
                 }))
             }
             "auth.qrPoll" => {
+                let generation = self.core.session_generation();
                 match self.core.qr_poll_verified(&params).await? {
                     quark_core::QrPollOutcome::State(state) => Ok(state),
                     quark_core::QrPollOutcome::Ready(verified) => {
                         let _guard = self.account.write().await;
-                        let generation = self.core.session_generation();
+                        self.core.ensure_session(generation)?;
                         let paused_ids = self.transfers.pause_all_returning_ids().await?;
                         let mut committed = match self.core.commit_qr_login(verified) {
                             Ok(val) => val,
@@ -995,15 +1245,16 @@ impl State {
             "auth.login" | "auth.logout" => {
                 if method == "auth.logout" {
                     let _guard = self.account.write().await;
+                    let _ = self.core.call("auth.qrCancel", json!({"force": true})).await;
                     self.transfers.pause_all().await?;
-                    let mut result = self.core.call(method, params).await?;
-                    if let Some(obj) = result.as_object_mut() {
-                        obj.insert("sessionGeneration".into(), json!(self.core.session_generation()));
-                    }
+                    let _ = self.core.call(method, params).await?;
                     self.agent.reset_for_account_change().await;
                     self.clear_chat_events();
                     self.transfers.notify_change();
-                    return Ok(result);
+                    return Ok(json!({
+                        "ok": true,
+                        "sessionGeneration": self.core.session_generation(),
+                    }));
                 }
                 let raw = params["cookie"].as_str().unwrap_or("").trim();
                 let cookies = if raw.starts_with('[') {
@@ -1044,6 +1295,7 @@ impl State {
                     self.transfers.notify_change();
                     return Err(e);
                 }
+                let _ = self.core.call("auth.qrCancel", json!({"force": true})).await;
                 self.agent.reset_for_account_change().await;
                 self.clear_chat_events();
                 self.transfers.notify_change();
@@ -1052,11 +1304,22 @@ impl State {
             "settings.set" | "features.applyPreset" => {
                 if method == "settings.set" {
                     if let Some(dl_val) = params.get("downloadDir").filter(|v| !v.is_null()) {
-                        let valid = dl_val.as_str().is_some_and(is_valid_host_download_dir);
-                        if !valid {
+                        let Some(raw_dir) = dl_val.as_str() else {
                             return Err(Error::new(
                                 "INVALID_ARG",
                                 "下载目录必须是当前服务器系统的有效绝对路径",
+                            ));
+                        };
+                        if !is_valid_host_download_dir(raw_dir) {
+                            return Err(Error::new(
+                                "INVALID_ARG",
+                                "下载目录必须是当前服务器系统的有效绝对路径",
+                            ));
+                        }
+                        if !is_allowed_web_download_dir(raw_dir, &self.core.profile_dir()) {
+                            return Err(Error::new(
+                                "INVALID_ARG",
+                                "下载目录不能指向资料目录内部或受保护的系统目录",
                             ));
                         }
                     }
@@ -1180,6 +1443,16 @@ impl State {
                 Ok(json!({"ok":true}))
             }
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
+                let _guard = match method {
+                    "chat.cancel" => None,
+                    "chat.send" | "chat.test" | "chat.models" => {
+                        // Synchronize with in-flight account switches without holding the read lock
+                        // across long-running LLM or network calls (prevents RwLock starvation).
+                        let _ = self.account.read().await;
+                        None
+                    }
+                    _ => Some(self.account.read().await),
+                };
                 if method == "agent.enable" && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true) {
                     return Err(Error::new("FORBIDDEN", "请先在设置中开启「AI 实验室（Beta）」"));
                 }
@@ -1270,6 +1543,8 @@ mod tests {
             session: "1".repeat(64),
             host_policy: HostPolicy::LoopbackOnly,
             uploads: dir.join("uploads"),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            access_failures: Mutex::new(VecDeque::new()),
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
             active_upload_batches: Mutex::new(HashMap::new()),
@@ -1384,8 +1659,9 @@ mod tests {
     #[tokio::test]
     async fn web_settings_set_rejects_windows_drive_on_unix_l02() {
         let dir = TempDir::new();
+        let dl_root = TempDir::new();
         let state = test_state(dir.path());
-        let valid_dir = dir.path().join("下载 目录");
+        let valid_dir = dl_root.path().join("下载 目录");
         std::fs::create_dir_all(&valid_dir).unwrap();
         let saved = state
             .clone()
@@ -1472,35 +1748,81 @@ mod tests {
         let state = test_state(dir.path());
         let query = format!("task={task_id}");
 
-        // Intact 6-byte file -> 200 OK
-        let ok_head = download(&state, &query, true).await;
+        // Intact 6-byte file -> 200 OK + Accept-Ranges: bytes
+        let ok_head = download(&state, &query, true, None).await;
         assert_eq!(ok_head.status(), StatusCode::OK);
-        let ok_get = download(&state, &query, false).await;
+        assert_eq!(
+            ok_head.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let ok_get = download(&state, &query, false, None).await;
         assert_eq!(ok_get.status(), StatusCode::OK);
         assert_eq!(ok_get.into_body().collect().await.unwrap().to_bytes().as_ref(), b"intact");
 
-        // Valid 0-byte completed file -> 200 OK
-        let zero_resp = download(&state, &format!("task={zero_id}"), false).await;
+        // AUD-25: Range requests (206 Partial Content, suffix, open-ended, HEAD, 416)
+        let part = download(&state, &query, false, Some("bytes=1-3")).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            part.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 1-3/6")
+        );
+        assert_eq!(
+            part.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(part.into_body().collect().await.unwrap().to_bytes().as_ref(), b"nta");
+
+        let open_end = download(&state, &query, false, Some("bytes=4-")).await;
+        assert_eq!(open_end.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            open_end.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 4-5/6")
+        );
+        assert_eq!(open_end.into_body().collect().await.unwrap().to_bytes().as_ref(), b"ct");
+
+        let suffix = download(&state, &query, false, Some("bytes=-2")).await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(suffix.into_body().collect().await.unwrap().to_bytes().as_ref(), b"ct");
+
+        let head_part = download(&state, &query, true, Some("bytes=0-2")).await;
+        assert_eq!(head_part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            head_part.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        assert!(head_part.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        let oob = download(&state, &query, false, Some("bytes=10-20")).await;
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            oob.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes */6")
+        );
+
+        // Valid 0-byte completed file -> 200 OK (and 416 on byte range)
+        let zero_resp = download(&state, &format!("task={zero_id}"), false, None).await;
         assert_eq!(zero_resp.status(), StatusCode::OK);
         assert!(zero_resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+        let zero_oob = download(&state, &format!("task={zero_id}"), false, Some("bytes=0-0")).await;
+        assert_eq!(zero_oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
         // Truncated 6 -> 2 bytes -> 409 CONFLICT on both HEAD and GET
         std::fs::write(&dl_file, b"in").unwrap();
-        assert_eq!(download(&state, &query, true).await.status(), StatusCode::CONFLICT);
-        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, true, None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, false, None).await.status(), StatusCode::CONFLICT);
 
         // Truncated 6 -> 0 bytes -> 409 CONFLICT
         std::fs::write(&dl_file, b"").unwrap();
-        assert_eq!(download(&state, &query, true).await.status(), StatusCode::CONFLICT);
-        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, true, None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, false, None).await.status(), StatusCode::CONFLICT);
 
         // Grown 6 -> 10 bytes -> 409 CONFLICT
         std::fs::write(&dl_file, b"0123456789").unwrap();
-        assert_eq!(download(&state, &query, false).await.status(), StatusCode::CONFLICT);
+        assert_eq!(download(&state, &query, false, None).await.status(), StatusCode::CONFLICT);
 
         // Deleted file -> 404 NOT_FOUND
         std::fs::remove_file(&dl_file).unwrap();
-        assert_eq!(download(&state, &query, false).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(download(&state, &query, false, None).await.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -1574,5 +1896,91 @@ mod tests {
             validate_custom_access_key("  MyStrongDockerKey_2026!  ").unwrap(),
             "MyStrongDockerKey_2026!"
         );
+
+        // AUD-23: Host allowlist entries with explicit ports & IPv6 brackets
+        let allow_ports = HostPolicy::from_bind_and_env(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Some("nas.local:8787, example.com:8443, [::1]:8787, [fd00::1]:9000"),
+        );
+        assert!(allow_ports.accepts_host("nas.local"));
+        assert!(allow_ports.accepts_host("EXAMPLE.COM"));
+        assert!(allow_ports.accepts_host("[::1]"));
+        assert!(allow_ports.accepts_host("fd00::1"));
+        assert!(!allow_ports.accepts_host("other.example.com"));
+
+        // AUD-23: origin_matches_host default ports (:443 for https, :80 for http)
+        assert!(origin_matches_host(Some("https://pan.example.com"), "pan.example.com:443"));
+        assert!(origin_matches_host(Some("https://pan.example.com:443"), "pan.example.com"));
+        assert!(origin_matches_host(Some("http://pan.example.com"), "pan.example.com:80"));
+        assert!(origin_matches_host(Some("http://pan.example.com:80"), "pan.example.com"));
+        assert!(origin_matches_host(Some("https://PAN.EXAMPLE.COM"), "pan.example.com:443"));
+        assert!(origin_matches_host(Some("http://[::1]:8787"), "[::1]:8787"));
+        assert!(!origin_matches_host(Some("https://pan.example.com"), "pan.example.com:80"));
+        assert!(!origin_matches_host(Some("http://pan.example.com"), "pan.example.com:443"));
+        assert!(!origin_matches_host(Some("https://pan.example.com/path"), "pan.example.com"));
+    }
+
+    #[tokio::test]
+    async fn web_logout_returns_session_generation_and_rate_limit_and_download_dir_bounds() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+
+        // AUD-14: auth.logout returns ok + sessionGeneration
+        let logout = state.clone().call("auth.logout", Value::Null).await.unwrap();
+        assert_eq!(logout["ok"], true);
+        assert_eq!(logout["sessionGeneration"], state.core.session_generation());
+
+        // AUD-15: /api/access sliding-window rate limiter
+        let t0 = std::time::Instant::now();
+        for _ in 0..ACCESS_RATE_LIMIT_MAX_FAILURES {
+            assert!(state.check_access_rate_limit(t0));
+            state.record_access_failure(t0);
+        }
+        assert!(!state.check_access_rate_limit(t0));
+        // Window expiry allows attempts again
+        assert!(state.check_access_rate_limit(t0 + ACCESS_RATE_LIMIT_WINDOW));
+        // Clear on success resets immediately
+        state.record_access_failure(t0);
+        state.clear_access_failures();
+        assert!(state.check_access_rate_limit(t0));
+
+        // AUD-15: settings.set downloadDir rejects profile internals & system dirs, allows <profile>/downloads
+        let err_profile = state
+            .clone()
+            .call("settings.set", json!({ "downloadDir": dir.path() }))
+            .await
+            .unwrap_err();
+        assert_eq!(err_profile.code, "INVALID_ARG");
+
+        let err_uploads = state
+            .clone()
+            .call("settings.set", json!({ "downloadDir": dir.path().join("web-uploads") }))
+            .await
+            .unwrap_err();
+        assert_eq!(err_uploads.code, "INVALID_ARG");
+
+        let ok_default_dl = dir.path().join("downloads");
+        std::fs::create_dir_all(&ok_default_dl).unwrap();
+        let saved = state
+            .clone()
+            .call("settings.set", json!({ "downloadDir": ok_default_dl }))
+            .await
+            .unwrap();
+        assert_eq!(saved["downloadDir"].as_str(), Some(ok_default_dl.to_string_lossy().as_ref()));
+
+        #[cfg(unix)]
+        for forbidden in ["/", "/etc", "/etc/nginx", "/usr", "/usr/bin", "/proc", "/sys", "/dev"] {
+            let err = state
+                .clone()
+                .call("settings.set", json!({ "downloadDir": forbidden }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_ARG", "must reject system dir: {forbidden}");
+        }
+
+        // AUD-15: QDL_WEB_MAX_UPLOAD_BYTES parser
+        assert_eq!(parse_max_upload_bytes(None), DEFAULT_MAX_UPLOAD_BYTES);
+        assert_eq!(parse_max_upload_bytes(Some("0")), DEFAULT_MAX_UPLOAD_BYTES);
+        assert_eq!(parse_max_upload_bytes(Some("1048576")), 1_048_576);
     }
 }

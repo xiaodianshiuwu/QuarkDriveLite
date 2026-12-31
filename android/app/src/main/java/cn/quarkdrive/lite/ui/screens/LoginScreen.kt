@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.Canvas
@@ -118,8 +119,9 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
 
     fun clearAllWebViewCookies() {
         runCatching {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies { runCatching { cm.flush() } }
+            WebStorage.getInstance().deleteAllData()
         }
     }
 
@@ -142,7 +144,10 @@ private fun DesktopUaWebLoginTab(vm: MainViewModel) {
                 val value = part.substring(eq + 1).trim()
                 if (name.isEmpty() || value.isEmpty()) continue
                 if (name == "__pus" || name == "__puus") hasCritical = true
-                seen["$domain|$name"] = JSONObject()
+                // Preserve pan.quark.cn cookies as primary so uop.quark.cn never overwrites them.
+                val key = "$domain|$name"
+                if (seen.containsKey(key)) continue
+                seen[key] = JSONObject()
                     .put("name", name)
                     .put("value", value)
                     .put("domain", domain)

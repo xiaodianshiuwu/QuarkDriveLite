@@ -108,7 +108,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         return b;
       }
       bar.append(title, tools, selector);
-      button(bar, '下载原文件', () => { ui.close(); downloadItems([item]); }, 'download');
+      const downloadBtn = item.secret ? null : button(bar, '下载原文件', () => { ui.close(); downloadItems([item]); }, 'download');
       button(bar, '关闭', () => ui.close(), 'close');
       foot.append(status);
       const retry = button(foot, '重新加载', () => { recordDiag('info', 'preview', 'PREVIEW_RETRY'); retryBudget = 1; load(currentQuality, resumeAt); });
@@ -125,7 +125,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
       };
       const inFolder = () => state.mode === 'browse' && folder === state.fid && state.items.some(it => String(it.fid) === fid);
       function remember(ended, fallbackSeconds) {
-        if (!scope || !state.settings.resumePlayback || !state.settings.mediaPlayback) return;
+        if (item.secret || !scope || !state.settings.resumePlayback || !state.settings.mediaPlayback) return;
         let seconds;
         if (ended) {
           seconds = 0;
@@ -144,11 +144,13 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
       function switchItem(other) {
         remember(false, resumeAt);
         item = other;
+        if (downloadBtn) downloadBtn.hidden = !!item.secret;
         fid = String(item.fid);
         version = [item.updatedAt || 0, item.size || 0, item.sha256 || ''].join('.');
         title.textContent = item.name;
         title.title = item.name;
         pane.setAttribute('aria-label', item.name);
+        scope = '';
         progressFid = '';
         lastSaved = -1;
         subtitles = null;
@@ -253,7 +255,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
               const n = ++ticketNo;
               if (!it) return;
               try {
-                const reply = await API.preview.open({ fid: String(it.fid), name: it.name, size: it.size, subtitle: true });
+                const reply = await API.preview.open({ fid: String(it.fid), name: it.name, size: it.size, subtitle: true, secret: !!(it.secret || item.secret) });
                 if (!valid() || n !== ticketNo) return;
                 const cues = parseCaptions(reply.encoded);
                 subtitles = { cues, name: it.name };
@@ -358,7 +360,10 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
         function first(code) {
           if (!valid()) return;
           clearTimeout(slowTimer);
-          if (!ready) measure(code);
+          if (!ready) {
+            measure(code);
+            retryBudget = 1;
+          }
           if (!ready && valid() && status.textContent.startsWith('载入时间较长')) {
             status.textContent = fmtSize(item.size);
             retry.hidden = true;
@@ -408,15 +413,28 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           stage.className = 'viewer-stage';
           status.textContent = fmtSize(item.size);
           if (res.qualities) {
-            if (res.quality) currentQuality = res.quality;
+            const isDirectOriginFallback = res.source === 'direct' && res.quality === 'origin' &&
+              !res.qualities.some(q => q.code === 'origin');
+            const hasEnabledQuality = res.qualities.some(q => q.enabled);
+            if (isDirectOriginFallback || !hasEnabledQuality) {
+              currentQuality = '';
+            } else if (res.quality) {
+              currentQuality = res.quality;
+            }
             selector.replaceChildren();
+            if (isDirectOriginFallback) {
+              const directOpt = h('option', null, '原画 · 直链播放');
+              directOpt.value = 'origin';
+              directOpt.selected = true;
+              selector.appendChild(directOpt);
+            }
             for (const q of res.qualities) {
               const names = { low: '流畅', normal: '标清', high: '高清', super: '超清', origin: '原画', '2k': '2K', '4k': '4K' };
               const label = (names[q.code] || q.code) + (q.height ? ' · ' + q.height + 'p' : '');
               const option = h('option', null, label + (q.enabled ? '' : ' · ' + (q.reason === '需相应权益' ? '需 ' + q.member : q.reason)));
               option.value = q.code;
               option.disabled = !q.enabled;
-              option.selected = q.code === res.quality;
+              option.selected = !isDirectOriginFallback && q.code === res.quality;
               selector.appendChild(option);
             }
             selector.hidden = selector.options.length === 0;
@@ -487,7 +505,7 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
             button(tools, '+', () => scale(zoom + 0.25));
             return;
           }
-          if (state.settings.resumePlayback && progressFid !== fid) {
+          if (!item.secret && state.settings.resumePlayback && progressFid !== fid) {
             try {
               const rec = await API.fs.library({ action: 'progress', fid, version });
               if (!valid()) return;
@@ -608,6 +626,11 @@ window.QDLFeatureFactories.preview = function (ctx, signal) {
           media.onerror = () => {
             if (!valid()) return;
             const code = media.error && media.error.code;
+            if ((code === 2 || (code === 4 && ready)) && res.source !== 'hls' && retryBudget-- > 0) {
+              measure('DIRECT_NETWORK_RETRY', 'warn');
+              load(currentQuality, media.currentTime || pos, media.paused);
+              return;
+            }
             if (code === 2) failed('网络读取中断，请重新加载。', 'network');
             else if (code === 3) failed('系统无法解码此媒体，请尝试其他画质或下载原文件。', 'decode');
             else if (code === 4) failed('系统不支持此媒体，请尝试其他画质或下载原文件。', 'unsupported');

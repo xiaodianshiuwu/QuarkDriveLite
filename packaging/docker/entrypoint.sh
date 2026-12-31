@@ -11,7 +11,7 @@ export QDL_WEB_DOWNLOAD_DIR="$DOWNLOAD_DIR"
 
 # Print auto-generated access key once in container logs if neither custom key nor
 # explicit QDL_WEB_PRINT_KEY was configured, so NAS / Docker users can sign in easily.
-if [ -z "${QDL_WEB_ACCESS_KEY:-}" ] && [ -z "${QDL_WEB_PRINT_KEY:-}" ]; then
+if [ -z "${QDL_WEB_ACCESS_KEY:-}" ] && [ -z "${QDL_WEB_PRINT_KEY:-}" ] && [ ! -f "$PROFILE_DIR/web-access.key" ]; then
   export QDL_WEB_PRINT_KEY=1
 fi
 

@@ -37,13 +37,19 @@ save_status() {
     /bin/mv -f "$stage/result" "$status_file"
 }
 
-start_previous() {
-  save_status restored
-  old_executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app_dest/Contents/Info.plist")
-  case "$old_executable" in ''|.|..|*/*) exit 1 ;; esac
-  "$app_dest/Contents/MacOS/$old_executable" </dev/null >/dev/null 2>&1 &
+relaunch_previous() {
   /usr/bin/open "$app_dest" >/dev/null 2>&1 || true
   exit 1
+}
+
+fail_before_swap() {
+  save_status failed || true
+  relaunch_previous
+}
+
+start_previous() {
+  save_status restored || true
+  relaunch_previous
 }
 
 for attempt in $(/usr/bin/seq 1 160); do
@@ -54,38 +60,38 @@ if kill -0 "$pid" 2>/dev/null; then exit 1; fi
 
 unpacked="$stage/unpacked"
 plist=/usr/libexec/PlistBuddy
-bundle_id=$("$plist" -c 'Print CFBundleIdentifier' "$app_dest/Contents/Info.plist") || start_previous
-/bin/mkdir "$unpacked" || start_previous
+bundle_id=$("$plist" -c 'Print CFBundleIdentifier' "$app_dest/Contents/Info.plist") || fail_before_swap
+/bin/mkdir "$unpacked" || fail_before_swap
 
 case "$pkg_path" in
   *.dmg|*.DMG)
-    /bin/mkdir "$mnt_dir" || start_previous
-    /usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt_dir" "$pkg_path" >/dev/null 2>&1 || start_previous
+    /bin/mkdir "$mnt_dir" || fail_before_swap
+    /usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt_dir" "$pkg_path" >/dev/null 2>&1 || fail_before_swap
     dmg_mounted=1
     dmg_app=$(/usr/bin/find "$mnt_dir" -maxdepth 2 -name '*.app' -type d -print -quit)
-    [ -n "$dmg_app" ] || start_previous
+    [ -n "$dmg_app" ] || fail_before_swap
     src_app="$unpacked/$(basename "$dmg_app")"
-    /usr/bin/ditto "$dmg_app" "$src_app" || start_previous
+    /usr/bin/ditto "$dmg_app" "$src_app" || fail_before_swap
     if /usr/bin/hdiutil detach "$mnt_dir" -quiet 2>/dev/null; then
       dmg_mounted=0
     fi
     ;;
   *)
-    /usr/bin/ditto -x -k "$pkg_path" "$unpacked" || start_previous
+    /usr/bin/ditto -x -k "$pkg_path" "$unpacked" || fail_before_swap
     src_app=$(/usr/bin/find "$unpacked" -maxdepth 2 -name '*.app' -type d -print -quit)
     ;;
 esac
 
-[ -n "$src_app" ] || start_previous
+[ -n "$src_app" ] || fail_before_swap
 /usr/bin/xattr -dr com.apple.quarantine "$src_app" >/dev/null 2>&1 || true
-/usr/bin/codesign --verify --deep --strict "$src_app" >/dev/null 2>&1 || start_previous
-[ "$("$plist" -c 'Print CFBundleIdentifier' "$src_app/Contents/Info.plist")" = "$bundle_id" ] || start_previous
-executable=$("$plist" -c 'Print CFBundleExecutable' "$src_app/Contents/Info.plist") || start_previous
-case "$executable" in ''|.|..|*/*) start_previous ;; esac
-[ -f "$src_app/Contents/MacOS/$executable" ] && [ ! -L "$src_app/Contents/MacOS/$executable" ] || start_previous
+/usr/bin/codesign --verify --deep --strict "$src_app" >/dev/null 2>&1 || fail_before_swap
+[ "$("$plist" -c 'Print CFBundleIdentifier' "$src_app/Contents/Info.plist")" = "$bundle_id" ] || fail_before_swap
+executable=$("$plist" -c 'Print CFBundleExecutable' "$src_app/Contents/Info.plist") || fail_before_swap
+case "$executable" in ''|.|..|*/*) fail_before_swap ;; esac
+[ -f "$src_app/Contents/MacOS/$executable" ] && [ ! -L "$src_app/Contents/MacOS/$executable" ] || fail_before_swap
 
 previous="$stage/previous.app"
-/bin/mv "$app_dest" "$previous" || start_previous
+/bin/mv "$app_dest" "$previous" || fail_before_swap
 if /bin/mv "$src_app" "$app_dest"; then
   QDL_MAC_UPDATE_STAGE="$stage" "$app_dest/Contents/MacOS/$executable" </dev/null >/dev/null 2>&1 &
   new_pid=$!

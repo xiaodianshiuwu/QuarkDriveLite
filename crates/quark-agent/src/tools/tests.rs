@@ -1026,4 +1026,236 @@ mod fake_tests {
         assert_eq!(pdf_res["status"], "unknown");
         assert_eq!(exec["partial"], true);
     }
+
+    #[tokio::test]
+    async fn aud11_forbids_mutating_remote_root_and_probing_unauthorized_parent() {
+        let h = harness(scope_deletable(&["work"], &[]));
+        h.deps.mkdir("work", "工作目录", "0");
+        h.deps.add("secret-sibling", "机密.txt", false, "0", 10);
+        h.deps.mkdir("dest", "目标", "work");
+
+        // 只读模式下 rename_entry(dry_run:true) 也绝不可探测未授权父目录 "0" 下的兄弟项
+        let ro_ctx = ctx_with(scope(&["work"], false, &[]));
+        let probe = run(
+            &h,
+            &ro_ctx,
+            "rename_entry",
+            json!({"fid": "work", "name": "机密.txt", "dry_run": true}),
+        )
+        .await;
+        assert_eq!(probe["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        // 可写/可删模式下同样禁止重命名、移动、复制、删除授权根目录本身
+        let rw_del_ctx = ctx_with(scope_deletable(&["work"], &[]));
+        let ren = run(&h, &rw_del_ctx, "rename_entry", json!({"fid": "work", "name": "改名"})).await;
+        assert_eq!(ren["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        let mv = run(
+            &h,
+            &rw_del_ctx,
+            "move_entries",
+            json!({"fids": ["work"], "to_fid": "dest"}),
+        )
+        .await;
+        assert_eq!(mv["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        let cp = run(
+            &h,
+            &rw_del_ctx,
+            "copy_entries",
+            json!({"fids": ["work"], "to_fid": "dest"}),
+        )
+        .await;
+        assert_eq!(cp["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        let del = run(
+            &h,
+            &rw_del_ctx,
+            "delete_entries",
+            json!({"fids": ["work"], "dry_run": true}),
+        )
+        .await;
+        assert_eq!(del["error"]["code"], "AGENT_OUT_OF_SCOPE");
+    }
+
+    #[tokio::test]
+    async fn aud12_filters_foreign_account_transfers_and_isolates_journal() {
+        let work = tempfile::tempdir().unwrap();
+        let h = harness(scope(&["root"], true, &[work.path()]));
+        let ctx = ctx_with(scope(&["root"], true, &[work.path()]));
+        h.deps.add("f-shared", "memo.txt", false, "root", 5);
+        let cached = work.path().join("memo.txt");
+        std::fs::write(&cached, b"hello").unwrap();
+
+        h.deps.transfers.lock().unwrap().extend([
+            json!({
+                "id": "foreign-dl",
+                "kind": "download",
+                "fid": "f-shared",
+                "name": "memo.txt",
+                "status": "done",
+                "accountMatch": false,
+                "localPath": cached.to_string_lossy(),
+                "updatedAt": 1700000000000i64
+            }),
+            json!({
+                "id": "own-dl",
+                "kind": "download",
+                "fid": "f-shared",
+                "name": "memo.txt",
+                "status": "paused",
+                "accountMatch": true,
+                "localPath": cached.to_string_lossy(),
+                "updatedAt": 1700000000000i64
+            }),
+        ]);
+
+        // list_transfers 必须过滤 accountMatch: false
+        let listed = run(&h, &ctx, "list_transfers", json!({})).await;
+        let ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["own-dl"]);
+
+        // read_text_file 不得复用 accountMatch: false 的已下载缓存
+        let read_out = run(
+            &h,
+            &ctx,
+            "read_text_file",
+            json!({"fid": "f-shared", "download_if_missing": false}),
+        )
+        .await;
+        assert_eq!(read_out["error"]["code"], "AGENT_NOT_FOUND");
+
+        // transfer_control 必须拒绝 accountMatch: false
+        let ctrl = run(
+            &h,
+            &ctx,
+            "transfer_control",
+            json!({"task_id": "foreign-dl", "action": "pause"}),
+        )
+        .await;
+        assert_eq!(ctrl["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        // list_journal 在换号边界后不再返回上一账号记录
+        h.tools.journal.append(
+            "tool",
+            "search_files",
+            "agent",
+            "ok",
+            &json!({"keyword": "account-a-only"}),
+            &Value::Null,
+        );
+        let before = run(&h, &ctx, "list_journal", json!({"limit": 10})).await;
+        assert_eq!(before["records"].as_array().unwrap().len(), 1);
+        h.tools.journal.reset_for_account_change();
+        let after = run(&h, &ctx, "list_journal", json!({"limit": 10})).await;
+        assert!(after["records"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn aud13_get_plan_rechecks_scope_and_catches_approximate_and_intra_batch_collisions() {
+        let h = harness(scope(&["root"], true, &[]));
+        let ctx = ctx_with(scope(&["root"], true, &[]));
+        h.deps.mkdir("sub1", "子目录1", "root");
+        h.deps.mkdir("sub2", "子目录2", "root");
+        h.deps.mkdir("dest", "目标", "root");
+        h.deps.add("dup1", "same.txt", false, "sub1", 4);
+        h.deps.add("dup2", "same.txt", false, "sub2", 4);
+
+        // 1) prepare_move_copy 捕获同批同名碰撞
+        let mv_dup = run(
+            &h,
+            &ctx,
+            "move_entries",
+            json!({"fids": ["dup1", "dup2"], "to_fid": "dest", "allow_conflict": false}),
+        )
+        .await;
+        assert_eq!(mv_dup["executed"], false);
+        assert_eq!(mv_dup["conflicts"].as_array().unwrap().len(), 1);
+
+        // 2) plan_create 捕获同批同名碰撞（至少一条标 conflict=true）
+        let created = run(
+            &h,
+            &ctx,
+            "plan_create",
+            json!({"root_fid": "root", "by": "ext", "include_subdirs": true}),
+        )
+        .await;
+        let plan_id = created["plan"]["plan_id"].as_str().unwrap().to_string();
+        let plan_entries = created["entries"].as_array().unwrap();
+        let conflict_count = plan_entries
+            .iter()
+            .filter(|e| e["conflict"].as_bool() == Some(true))
+            .count();
+        assert_eq!(conflict_count, 1, "同批两个 same.txt 应有且仅有一条标为冲突");
+
+        // 3) get_plan 在撤销目录授权后拒绝读取
+        let revoked_ctx = ctx_with(scope(&["other-root"], true, &[]));
+        let denied_plan = run(&h, &revoked_ctx, "get_plan", json!({"plan_id": plan_id})).await;
+        assert_eq!(denied_plan["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        // 4) plan_execute 拒绝 _approximate: true 的缓存条目（fail-closed 为 unknown）
+        let h2 = harness(scope(&["root"], true, &[]));
+        h2.deps.mkdir("dir-doc", "文档", "root");
+        h2.deps.add("approx-1", "a.txt", false, "root", 4);
+        let p2 = run(
+            &h2,
+            &ctx,
+            "plan_create",
+            json!({"root_fid": "root", "by": "ext"}),
+        )
+        .await;
+        // 删除远端节点，仅保留本地 recent 近似缓存，迫使 safe_info 返回 _approximate=true
+        h2.deps.nodes.lock().unwrap().remove("approx-1");
+        h2.tools.shared.remember("approx-1", "root", "a.txt", false);
+        let exec2 = run(
+            &h2,
+            &ctx,
+            "plan_execute",
+            json!({
+                "plan_id": p2["plan"]["plan_id"],
+                "revision": p2["plan"]["revision"],
+                "content_hash": p2["plan"]["content_hash"],
+            }),
+        )
+        .await;
+        let row = exec2["results"].as_array().unwrap().first().unwrap();
+        assert_eq!(row["status"], "unknown");
+        assert_eq!(exec2["partial"], true);
+
+        // 5) plan_execute 在手工构造的无 conflict 计划中仍拦截同批同名移动
+        let p3 = h
+            .tools
+            .plans
+            .create(
+                "organize",
+                "root",
+                &json!({"by": "ext", "target_parent_fid": "root"}),
+                &[
+                    json!({"fid": "dup1", "name": "same.txt", "fromFid": "sub1", "toFid": "dest", "action": "move", "conflict": false}),
+                    json!({"fid": "dup2", "name": "same.txt", "fromFid": "sub2", "toFid": "dest", "action": "move", "conflict": false}),
+                ],
+                "",
+            )
+            .unwrap();
+        let exec3 = run(
+            &h,
+            &ctx,
+            "plan_execute",
+            json!({
+                "plan_id": p3["plan_id"],
+                "revision": p3["revision"],
+                "content_hash": p3["content_hash"],
+                "allow_conflict": false,
+            }),
+        )
+        .await;
+        let res3 = exec3["results"].as_array().unwrap();
+        assert_eq!(res3[0]["status"], "accepted");
+        assert_eq!(res3[1]["status"], "skipped");
+    }
 }

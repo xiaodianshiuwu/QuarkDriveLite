@@ -87,6 +87,22 @@ impl Core {
         });
     }
 
+    pub(crate) fn clear_secret_token_in_session(&self, generation: u64) {
+        let mut state = self.lock_state();
+        if state.session_generation != generation {
+            return;
+        }
+        state.secret_token = None;
+        state.previews.retain(|g| {
+            if g.secret {
+                g.revoke();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(crate) async fn secret_call(&self, method: &str, params: Value) -> Result<Value> {
         let generation = self.request_generation(&params)?;
         self.run_feature(Feature::PrivacySpace, async {
@@ -195,7 +211,7 @@ impl Core {
                     {
                         Ok(v) => v,
                         Err(e) if e.biz_code == Some(24005) => {
-                            self.clear_secret_token();
+                            self.clear_secret_token_in_session(generation);
                             return Err(locked_err());
                         }
                         Err(e) => return Err(e),
@@ -272,7 +288,7 @@ impl Core {
                                 {
                                     Ok(v) => accepted_checked(&v),
                                     Err(e) if e.biz_code == Some(24005) => {
-                                        self.clear_secret_token();
+                                        self.clear_secret_token_in_session(generation);
                                         Err(locked_err())
                                     }
                                     Err(e) => Err(e),
@@ -334,6 +350,40 @@ impl Core {
             self.ensure_session(generation)?;
             match method {
                 "offline.targetDir" => {
+                    let primary = self
+                        .post_in_session(
+                            generation,
+                            "/1/clouddrive/file/system_path",
+                            json!({ "scene": "offline_bt", "init": true }),
+                        )
+                        .await;
+                    match primary {
+                        Ok(env) => {
+                            let dir = if env["data"]["dir"].is_object() {
+                                &env["data"]["dir"]
+                            } else {
+                                &env["data"]
+                            };
+                            let fid = text(&dir["fid"]);
+                            if !fid.is_empty() {
+                                let exists = if env["data"]["exists"].is_null() {
+                                    true
+                                } else {
+                                    truth(&env["data"]["exists"])
+                                };
+                                return Ok(json!({
+                                    "fid": fid,
+                                    "name": text(&dir["file_name"]),
+                                    "pdirFid": text(&dir["pdir_fid"]),
+                                    "exists": exists,
+                                }));
+                            }
+                        }
+                        Err(e) if matches!(e.code.as_str(), "NEED_LOGIN" | "ABORTED") => {
+                            return Err(e);
+                        }
+                        Err(_) => {}
+                    }
                     let env = self
                         .get_in_session(generation, "/1/clouddrive/offline/save_to/target_dir", &[])
                         .await?;
@@ -423,7 +473,11 @@ impl Core {
                 }
                 "offline.tasks" => {
                     let env = self
-                        .get_in_session(generation, "/1/clouddrive/task/current/list", &[])
+                        .get_in_session(
+                            generation,
+                            "/1/clouddrive/task/current/list",
+                            &[("_size", "50".into()), ("kkkk", "1".into())],
+                        )
                         .await?;
                     let data = &env["data"];
                     let list: Vec<Value> = data["list"]

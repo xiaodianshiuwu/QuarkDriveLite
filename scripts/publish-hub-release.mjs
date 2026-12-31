@@ -62,17 +62,40 @@ const release = {
 async function request(route, { method = 'GET', contentType, body } = {}) {
   const headers = { 'X-Hub-Deploy-Token': token };
   if (contentType) headers['Content-Type'] = contentType;
-  const response = await fetch(new URL(route, hub), {
-    method,
-    headers,
-    body,
-    redirect: 'error',
-    signal: AbortSignal.timeout(120_000),
-  });
-  if (!response.ok) throw new Error(`Hub ${method} failed with HTTP ${response.status}.`);
-  const result = await response.json();
-  if (!result.ok) throw new Error(`Hub rejected a ${method} request.`);
-  return result;
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch(new URL(route, hub), {
+        method,
+        headers,
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!response.ok) {
+        const err = new Error(`Hub ${method} failed with HTTP ${response.status}.`);
+        if (response.status >= 500 || response.status === 429 || response.status === 408) {
+          throw err;
+        }
+        err.nonRetryable = true;
+        throw err;
+      }
+      const result = await response.json();
+      if (!result.ok) {
+        const err = new Error(`Hub rejected a ${method} request.`);
+        err.nonRetryable = true;
+        throw err;
+      }
+      return result;
+    } catch (err) {
+      lastErr = err;
+      if (err?.nonRetryable || attempt === 3) throw err;
+      const delayMs = attempt * 2500;
+      console.warn(`Hub ${method} ${route} attempt ${attempt} failed (${err.message}); retrying in ${delayMs}ms...`);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr;
 }
 
 async function writeRelease(isLatest) {

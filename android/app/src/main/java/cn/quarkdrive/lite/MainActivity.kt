@@ -105,6 +105,11 @@ class MainActivity : ComponentActivity() {
         viewModel.checkClipboardForShare()
     }
 
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -153,6 +158,10 @@ class MainActivity : ComponentActivity() {
             "transfers" -> viewModel.enqueueIncomingIntent(PendingIntentAction.OpenTab(MainTab.TRANSFERS))
             "share" -> viewModel.enqueueIncomingIntent(PendingIntentAction.OpenTab(MainTab.SHARE))
         }
+        if (intent.getBooleanExtra(EXTRA_RESUME_TRANSFERS, false)) {
+            intent.removeExtra(EXTRA_RESUME_TRANSFERS)
+            viewModel.enqueueIncomingIntent(PendingIntentAction.ResumeTransfers)
+        }
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 val url = intent.dataString
@@ -172,11 +181,11 @@ class MainActivity : ComponentActivity() {
                     return
                 }
                 @Suppress("DEPRECATION")
-                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val uri = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
+                }) ?: extractClipDataUris(intent).firstOrNull()
                 if (uri != null) {
                     viewModel.enqueueIncomingIntent(PendingIntentAction.UploadUris(listOf(uri)))
                     markIntentConsumed(intent)
@@ -184,12 +193,13 @@ class MainActivity : ComponentActivity() {
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 @Suppress("DEPRECATION")
-                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val streamUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
-                if (!uris.isNullOrEmpty()) {
+                val uris = if (!streamUris.isNullOrEmpty()) streamUris else extractClipDataUris(intent)
+                if (uris.isNotEmpty()) {
                     viewModel.enqueueIncomingIntent(PendingIntentAction.UploadUris(uris))
                     markIntentConsumed(intent)
                 }
@@ -197,16 +207,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun extractClipDataUris(intent: Intent): List<Uri> {
+        val clip = intent.clipData ?: return emptyList()
+        val out = ArrayList<Uri>(clip.itemCount)
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { out.add(it) }
+        }
+        return out
+    }
+
     private fun markIntentConsumed(intent: Intent) {
         intent.putExtra(EXTRA_INTENT_CONSUMED, true)
         intent.action = null
         intent.removeExtra(Intent.EXTRA_STREAM)
         intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.removeExtra(EXTRA_RESUME_TRANSFERS)
+        intent.clipData = null
         intent.data = null
     }
 
     companion object {
         const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val EXTRA_RESUME_TRANSFERS = "extra_resume_transfers"
         private const val EXTRA_INTENT_CONSUMED = "extra_qdl_intent_consumed"
     }
 }
@@ -228,6 +250,7 @@ private fun QuarkDriveAppRoot(
     val cloudTools by vm.cloudTools.collectAsState()
     val featurePrompt by vm.featurePrompt.collectAsState()
     val dirRecoveryPrompt by vm.downloadDirRecoveryPrompt.collectAsState()
+    val incompleteDownload by vm.pendingIncompleteDownload.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -460,6 +483,53 @@ private fun QuarkDriveAppRoot(
                             BackgroundKeepAliveHelper.openAppDetailsSettings(context)
                         }
                     }) { Text("直接分享") }
+                }
+            },
+        )
+    }
+
+    if (incompleteDownload != null) {
+        val pending = incompleteDownload!!
+        AlertDialog(
+            onDismissRequest = { vm.dismissPendingIncompleteDownload() },
+            title = { Text("文件夹扫描未完整") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "有 ${pending.incompleteFolders.size} 个目录分页未完整返回（当前已发现 ${pending.discoveredEntries.size} 个文件），直接下载可能会遗漏部分文件。",
+                    )
+                    pending.incompleteFolders.take(5).forEach { folder ->
+                        val totalText = folder.expectedTotal?.let { " / 预期 $it 项" }.orEmpty()
+                        Text(
+                            "• ${folder.folderName}：已发现 ${folder.discoveredCount}$totalText（${folder.reason}）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (pending.incompleteFolders.size > 5) {
+                        Text(
+                            "… 另有 ${pending.incompleteFolders.size - 5} 个受影响目录",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { vm.retryPendingIncompleteDownload() }) {
+                    Text("重试扫描")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (pending.discoveredEntries.isNotEmpty()) {
+                        TextButton(onClick = { vm.confirmDownloadDiscoveredOnly() }) {
+                            Text("仅下载已发现项")
+                        }
+                    }
+                    TextButton(onClick = { vm.dismissPendingIncompleteDownload() }) {
+                        Text("取消")
+                    }
                 }
             },
         )

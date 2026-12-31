@@ -331,6 +331,7 @@ impl Core {
                             ("_sort", sort),
                             ("fetch_update_flag", "1".into()),
                             ("ver", "2".into()),
+                            ("support_visit_limit_private_share", "true".into()),
                         ],
                     )
                     .await?;

@@ -55,7 +55,9 @@ class A1FrontendTest {
         assertTrue(links.containsAll(listOf("privacySpace", "offlineDownload", "deepRecycle",
             "seriesView", "deviceBackup", "docConvert")))
         assertFalse(keys.contains("previewSubtitlesEnabled"))
-        assertTrue(FeatureCatalog.all.any { it.key == "previewSubtitlesEnabled" })
+        assertTrue(keys.contains("externalSubtitles"))
+        assertFalse(FeatureCatalog.all.any { it.key == "previewSubtitlesEnabled" })
+        assertTrue(FeatureCatalog.all.any { it.key == "externalSubtitles" })
     }
 
     @Test fun conversionWhitelist() {

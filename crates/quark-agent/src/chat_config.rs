@@ -128,97 +128,86 @@ fn invalid(message: &str, hint: Option<&str>) -> AgentToolError {
     e
 }
 
-/// 手写 URL 拆分（无 `url` crate，避免新增依赖）：只做到 qck `new URL` 所需的最小语义。
-///
-/// 返回 `(scheme, host_and_port, pathname)`。host 保留端口与 IPv6 方括号
-/// （qck 用 `url.host`，同样含端口；IPv6 在 Node 的 hostname 里保留 `[ ]`）。
-fn split_url(raw: &str) -> Option<(String, String, String)> {
-    let sep = raw.find("://")?;
-    let scheme = raw[..sep].to_ascii_lowercase();
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-    {
-        return None;
-    }
-    let rest = &raw[sep + 3..];
-    if rest.is_empty() {
-        return None;
-    }
-    // host 到第一个 / ? # 为止
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if host.is_empty() {
-        return None;
-    }
-    // qck 的 `url.host` 不含 userinfo；带 `@` 的地址一律视为非法，避免把凭据拼进 URL。
-    if host.contains('@') || host.chars().any(|c| c.is_whitespace()) {
-        return None;
-    }
-    // IPv6 字面量必须闭合
-    if host.starts_with('[') && !host.contains(']') {
-        return None;
-    }
-    let tail = &rest[host_end..];
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    let mut pathname = tail[..path_end].to_string();
-    if !pathname.is_empty() && !pathname.starts_with('/') {
-        return None;
-    }
-    // 去掉末尾斜杠，便于拼接 /chat/completions（qck `pathname.replace(/\/+$/,'')`）
-    while pathname.ends_with('/') {
-        pathname.pop();
-    }
-    Some((scheme, host.to_string(), pathname))
-}
-
-/// 取 hostname（不含端口；IPv6 保留方括号），用于本机回环判定。
-fn hostname_of(host: &str) -> &str {
-    if host.starts_with('[') {
-        if let Some(end) = host.find(']') {
-            return &host[..=end];
-        }
-        return host;
-    }
-    match host.rfind(':') {
-        Some(i) => &host[..i],
-        None => host,
-    }
-}
-
 fn is_loopback_host(host: &str) -> bool {
-    // 与 qck 完全一致的允许列表：只认这四个，不扩大到整个 127.0.0.0/8，
+    // 与 qck 完全一致的允许列表：只认本机回环字面量，不扩大到整个 127.0.0.0/8，
     // 也不接受 DNS 解析（解析结果不可控，等于开放任意远程明文）。
-    // hostname 大小写不敏感（Node 的 URL.hostname 会小写化）。
     matches!(
-        hostname_of(host).to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
     )
 }
 
-/// 校验并规范化 Base URL（只允许 https，或本机回环的 http）。
+/// 校验并规范化 Base URL（只允许 https，或本机回环的 http；使用标准 `reqwest::Url::parse` 校验）。
 pub fn normalize_base_url(input: Option<&Value>) -> Result<String, AgentToolError> {
     let raw = to_str(input, MAX_URL);
     if raw.is_empty() {
         return Ok(String::new());
     }
-    let (scheme, host, pathname) = split_url(&raw).ok_or_else(|| {
-        invalid("Base URL 不是合法网址", Some("示例：https://api.deepseek.com/v1"))
-    })?;
-    if scheme != "https" && scheme != "http" {
+    if raw.chars().any(|c| c.is_whitespace()) {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    }
+    let Some((scheme_raw, after_scheme)) = raw.split_once("://") else {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    };
+    let scheme_lower = scheme_raw.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
         return Err(invalid("Base URL 只支持 http/https", None));
     }
-    if scheme == "http" && !is_loopback_host(&host) {
+    if after_scheme.is_empty()
+        || after_scheme.starts_with('/')
+        || after_scheme.starts_with('\\')
+    {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    }
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    }
+    let url = reqwest::Url::parse(&raw).map_err(|_| {
+        invalid("Base URL 不是合法网址", Some("示例：https://api.deepseek.com/v1"))
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err(invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        ));
+    };
+    if url.scheme() == "http" && !is_loopback_host(host_str) {
         // 明文只允许本机回环：远程服务用 http 会让 API Key 明文过网。
         return Err(invalid(
             "明文 http 只允许本机地址（localhost / 127.0.0.1）",
             Some("远程服务请使用 https，避免 API Key 明文传输"),
         ));
     }
-    // hostname 一律小写化（qck 的 `url.host` 小写化 hostname，保留端口）；
-    // pathname 保留原始大小写。
-    Ok(format!("{scheme}://{}{pathname}", host.to_ascii_lowercase()))
+    let mut pathname = url.path().to_string();
+    while pathname.ends_with('/') {
+        pathname.pop();
+    }
+    let host_with_port = match url.port() {
+        Some(p) => format!("{host_str}:{p}"),
+        None => host_str.to_string(),
+    };
+    Ok(format!("{}://{host_with_port}{pathname}", url.scheme()))
 }
 
 /// `maxRounds` 归一化：非有限或 <=0 → 默认 8；否则 clamp 1..=20 并向下取整。
@@ -554,7 +543,7 @@ mod tests {
             "https://host:8443/a/b"
         );
         // 本机回环的 http 允许（对接 Ollama / vLLM / LM Studio）
-        for host in ["localhost", "127.0.0.1", "[::1]", "::1"] {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
             let url = format!("http://{host}:11434/v1");
             assert_eq!(normalize_base_url(Some(&json!(url))).unwrap(), url);
         }
@@ -578,8 +567,17 @@ mod tests {
             let err = normalize_base_url(Some(&json!(bad))).unwrap_err();
             assert_eq!(err.code, AgentError::InvalidArg, "{bad}");
         }
-        // 非法形态拒绝
-        for bad in ["", "not a url", "https://", "https:///x", "https://user:pass@host/v1"] {
+        // 非法形态拒绝（含畸形 IPv6 与伪造方括号绕过）
+        for bad in [
+            "",
+            "not a url",
+            "https://",
+            "https:///x",
+            "https://user:pass@host/v1",
+            "http://::1:11434/v1",
+            "http://[::1]evil.com/v1",
+            "https://[::1]evil.com/v1",
+        ] {
             let r = normalize_base_url(Some(&json!(bad)));
             if bad.is_empty() {
                 assert_eq!(r.unwrap(), "");

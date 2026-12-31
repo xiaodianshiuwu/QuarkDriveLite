@@ -30,6 +30,35 @@ fn millis(value: &Value) -> Option<i64> {
 fn trusted_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "quark.cn" || domain.ends_with(".quark.cn")
 }
+fn trusted_cookie_target_host(host: &str) -> bool {
+    host == "quark.cn"
+        || host.ends_with(".quark.cn")
+        || host == "uc.cn"
+        || host.ends_with(".uc.cn")
+}
+fn is_quark_api_host(host: &str) -> bool {
+    host == "drive-pc.quark.cn"
+        || host == "drive.quark.cn"
+        || host == "drive-m.quark.cn"
+        || host == "drive-social-api.quark.cn"
+        || host.ends_with(".drive.quark.cn")
+        || host.ends_with(".pds.quark.cn")
+}
+fn is_rotated_api_auth_cookie(name: &str) -> bool {
+    matches!(
+        name,
+        "__puus"
+            | "__pus"
+            | "__kp"
+            | "__kps"
+            | "__ktd"
+            | "__uid"
+            | "ctoken"
+            | "_UP_A4A_11_"
+            | "_UP_D_"
+            | "_UP_F7E_8D_"
+    )
+}
 fn cookie_valid(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name
@@ -53,18 +82,33 @@ pub(crate) fn cookie_header(doc: &Value) -> String {
 pub(crate) fn cookie_header_for_path(doc: &Value, request_path: &str) -> String {
     cookie_header_matching(doc, "drive-pc.quark.cn", request_path)
 }
+pub(crate) fn cookie_header_for_host_and_path(
+    doc: &Value,
+    request_host: &str,
+    request_path: &str,
+) -> String {
+    let host = request_host
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if !trusted_cookie_target_host(&host) {
+        return String::new();
+    }
+    cookie_header_matching_for_url(doc, &host, request_path)
+}
 pub(crate) fn cookie_header_for_url(doc: &Value, url: &reqwest::Url) -> String {
     let Some(host) = url.host_str() else {
         return String::new();
     };
+    let host = host.to_ascii_lowercase();
     if url.scheme() != "https"
-        || !trusted_domain(host)
+        || !trusted_cookie_target_host(&host)
         || !url.username().is_empty()
         || url.password().is_some()
     {
         return String::new();
     }
-    cookie_header_matching(doc, host, url.path())
+    cookie_header_matching_for_url(doc, &host, url.path())
 }
 fn cookie_domain_and_path_match(c: &Value, request_host: &str, request_path: &str) -> bool {
     let domain = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
@@ -81,6 +125,23 @@ fn cookie_domain_and_path_match(c: &Value, request_host: &str, request_path: &st
                 .is_some_and(|prefix| prefix.ends_with('.'))
     };
     domain_matches && path_matches(request_path, c["path"].as_str().unwrap_or("/"))
+}
+fn shared_api_auth_cookie_match(
+    c: &Value,
+    name: &str,
+    request_host: &str,
+    request_path: &str,
+) -> bool {
+    if !is_rotated_api_auth_cookie(name) || !trusted_cookie_target_host(request_host) {
+        return false;
+    }
+    let domain = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+    // Allow legacy drive-pc/domainless AND widened `.quark.cn` rotated auth cookies to
+    // reach trusted sibling media/CDN hosts (including `*.uc.cn`).
+    let is_shared_auth = domain.is_empty()
+        || (domain == "drive-pc.quark.cn" && c["hostOnly"] == true)
+        || (domain == "quark.cn" && c["hostOnly"] != true);
+    is_shared_auth && path_matches(request_path, c["path"].as_str().unwrap_or("/"))
 }
 fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -> String {
     let now = now_ms();
@@ -107,6 +168,37 @@ fn cookie_header_matching(doc: &Value, request_host: &str, request_path: &str) -
         // The upstream filter already guarantees both fields are strings; going through
         // `filter_map` means a future change to that filter degrades to "cookie omitted"
         // rather than a panic on the request path.
+        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+fn cookie_header_matching_for_url(doc: &Value, request_host: &str, request_path: &str) -> String {
+    let now = now_ms();
+    let mut cookies = doc["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["expires"].as_i64().is_none_or(|v| v > now))
+        .filter(|c| {
+            let Some(name) = c["name"].as_str() else {
+                return false;
+            };
+            let Some(value) = c["value"].as_str() else {
+                return false;
+            };
+            cookie_valid(name, value)
+                && (cookie_domain_and_path_match(c, request_host, request_path)
+                    || shared_api_auth_cookie_match(c, name, request_host, request_path))
+        })
+        .collect::<Vec<_>>();
+    cookies.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(c["path"].as_str().unwrap_or("/").len()),
+            std::cmp::Reverse(c["domain"].as_str().unwrap_or("").trim_start_matches('.').len()),
+        )
+    });
+    cookies
+        .iter()
         .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
         .collect::<Vec<_>>()
         .join("; ")
@@ -454,18 +546,20 @@ pub(crate) fn merge_set_cookie_for_host(
                 .map(|d| (d.unix_timestamp_nanos() / 1_000_000) as i64)
         };
         let is_deletion = expires.is_some_and(|v| v <= now) || parsed.value().is_empty();
+        let is_api_auth = is_quark_api_host(&origin) && is_rotated_api_auth_cookie(parsed.name());
         let should_widen_auth = widen_domainless_auth
             && !is_deletion
             && is_quark_auth_cookie(parsed.name())
             && trusted_domain(&origin);
-        let (domain, host_only) = match explicit_domain {
+        let should_widen_api_auth = explicit_domain.is_none() && !is_deletion && is_api_auth;
+        let (domain, host_only) = match explicit_domain.as_deref() {
             Some(dom) => {
-                if !trusted_domain(&dom) {
+                if !trusted_domain(dom) {
                     continue;
                 }
                 let origin_matches_domain = origin == dom
                     || origin
-                        .strip_suffix(&dom)
+                        .strip_suffix(dom)
                         .is_some_and(|prefix| prefix.ends_with('.'));
                 if !origin_matches_domain {
                     continue;
@@ -475,12 +569,13 @@ pub(crate) fn merge_set_cookie_for_host(
                     // widen live Quark auth cookies across *.quark.cn so drive-pc.quark.cn receives them.
                     ("quark.cn".to_owned(), false)
                 } else {
-                    (dom, false)
+                    (dom.to_owned(), false)
                 }
             }
-            None if should_widen_auth => {
-                // Quark's /account/info?lw=scan sometimes sets auth cookies without Domain=;
-                // widen live Quark auth cookies across *.quark.cn so drive-pc.quark.cn receives them.
+            None if should_widen_auth || should_widen_api_auth => {
+                // Quark's /account/info?lw=scan and API rotation responses sometimes set auth cookies
+                // without Domain=; widen them across *.quark.cn so CDN, PDS, and fast-transfer hosts
+                // immediately receive the rotated token.
                 ("quark.cn".to_owned(), false)
             }
             None => {
@@ -496,15 +591,49 @@ pub(crate) fn merge_set_cookie_for_host(
                 .map(|(prefix, _)| if prefix.is_empty() { "/" } else { prefix })
                 .unwrap_or("/")
         };
-        let path = match parsed.path().filter(|p| p.starts_with('/')) {
+        let parsed_path = parsed.path().filter(|p| p.starts_with('/'));
+        let path = match parsed_path {
             Some(p) if should_widen_auth && p.starts_with("/account") => "/",
             Some(p) => p,
-            None if should_widen_auth => "/",
+            None if should_widen_auth || should_widen_api_auth => "/",
             None => default_path(),
         };
+        if is_deletion && explicit_domain.is_none() && is_api_auth {
+            // A domainless deletion (expired or empty value) for a rotated API auth cookie
+            // must clear legacy host-only, missing-domain, and widened `.quark.cn` copies
+            // without inserting an empty shadow cookie.
+            cookies.retain(|c| {
+                if c["name"] != parsed.name() {
+                    return true;
+                }
+                let c_path = c["path"].as_str().unwrap_or("/");
+                let path_hit = c_path == path || (parsed_path.is_none() && c_path == "/");
+                if !path_hit {
+                    return true;
+                }
+                let dom = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+                !((dom == origin && c["hostOnly"] == true)
+                    || dom.is_empty()
+                    || (dom == "quark.cn" && c["hostOnly"] != true))
+            });
+            continue;
+        }
         let record = json!({"name":parsed.name(),"value":parsed.value(),"domain":domain,"path":path,"expires":expires,"hostOnly":host_only,"httpOnly":parsed.http_only().unwrap_or(false),"secure":parsed.secure().unwrap_or(false),"sameSite":parsed.same_site().map(|s|s.to_string())});
+        if is_api_auth && !is_deletion && domain == "quark.cn" && !host_only {
+            // Retire any legacy host-only or missing-domain copies for the same name/path
+            // whether rotated via widening or explicit `Domain=.quark.cn`, so `.quark.cn`
+            // stays the single authoritative value (prevents shadowing and keeps
+            // `shared_login_header` unambiguous).
+            cookies.retain(|c| {
+                if c["name"] != parsed.name() || c["path"].as_str().unwrap_or("/") != path {
+                    return true;
+                }
+                let dom = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+                !((dom == origin && c["hostOnly"] == true) || dom.is_empty())
+            });
+        }
         let old = cookies.iter().position(|c| cookie_identity(c, &record));
-        if expires.is_some_and(|v| v <= now) {
+        if expires.is_some_and(|v| v <= now) || (is_api_auth && parsed.value().is_empty()) {
             if let Some(index) = old {
                 cookies.remove(index);
             }
@@ -706,17 +835,24 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     {
         base["downloadDir"] = json!(dir);
     }
-    if let Some(seconds) = p.get("backgroundMetadataTimeoutSeconds").and_then(Value::as_u64) {
-        base["backgroundMetadataTimeoutSeconds"] = json!(seconds);
+    if let Some(value) = p
+        .get("backgroundMetadataTimeoutSeconds")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .filter(|v| v.is_finite())
+    {
+        base["backgroundMetadataTimeoutSeconds"] = json!(value.floor().clamp(0.0, 600.0) as u64);
     }
     if let Some(ask) = p.get("askDownloadDir").and_then(Value::as_bool) {
         base["askDownloadDir"] = json!(ask);
     }
-    for key in [
-        "uploadConcurrency",
-        "downloadConcurrency",
-        "downloadParallel",
-        "uploadPartConcurrency",
+    for (key, max_val) in [
+        ("uploadConcurrency", 16.0_f64),
+        ("downloadConcurrency", 16.0_f64),
+        ("downloadParallel", 64.0_f64),
+        ("uploadPartConcurrency", 32.0_f64),
     ] {
         if let Some(value) = p
             .get(key)
@@ -726,7 +862,7 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
             })
             .filter(|v| v.is_finite())
         {
-            base[key] = json!((value.floor().clamp(1.0, 1_000_000.0) as i64).max(1));
+            base[key] = json!(value.floor().clamp(1.0, max_val) as u64);
         }
     }
     if let Some(strategy) = p
@@ -1001,12 +1137,64 @@ mod tests {
             settings(&json!({})),
             json!({"uploadConcurrency":999,"downloadParallel":0,"askDownloadDir":true,"downloadDir":false,"theme":"dark","cookie":"never"}),
         );
-        assert_eq!(s["uploadConcurrency"], 999);
+        assert_eq!(s["uploadConcurrency"], 16);
         assert_eq!(s["downloadParallel"], 1);
         assert_eq!(s["askDownloadDir"], true);
         assert_eq!(s["theme"], "dark");
         assert!(s.get("cookie").is_none());
         assert!(s["downloadDir"].is_string());
+    }
+
+    #[test]
+    fn aud15_settings_clamps_enforce_safe_bounds_on_extreme_values() {
+        let base = settings(&json!({}));
+        let high = merge_settings(
+            base.clone(),
+            json!({
+                "uploadConcurrency": 99999,
+                "downloadConcurrency": 99999,
+                "downloadParallel": 99999,
+                "uploadPartConcurrency": 99999,
+                "backgroundMetadataTimeoutSeconds": 999999
+            }),
+        );
+        assert_eq!(high["uploadConcurrency"], 16);
+        assert_eq!(high["downloadConcurrency"], 16);
+        assert_eq!(high["downloadParallel"], 64);
+        assert_eq!(high["uploadPartConcurrency"], 32);
+        assert_eq!(high["backgroundMetadataTimeoutSeconds"], 600);
+
+        let low_zero = merge_settings(
+            base.clone(),
+            json!({
+                "uploadConcurrency": 0,
+                "downloadConcurrency": 0,
+                "downloadParallel": 0,
+                "uploadPartConcurrency": 0,
+                "backgroundMetadataTimeoutSeconds": 0
+            }),
+        );
+        assert_eq!(low_zero["uploadConcurrency"], 1);
+        assert_eq!(low_zero["downloadConcurrency"], 1);
+        assert_eq!(low_zero["downloadParallel"], 1);
+        assert_eq!(low_zero["uploadPartConcurrency"], 1);
+        assert_eq!(low_zero["backgroundMetadataTimeoutSeconds"], 0);
+
+        let negative = merge_settings(
+            base,
+            json!({
+                "uploadConcurrency": -5,
+                "downloadConcurrency": -5,
+                "downloadParallel": -5,
+                "uploadPartConcurrency": -5,
+                "backgroundMetadataTimeoutSeconds": -5
+            }),
+        );
+        assert_eq!(negative["uploadConcurrency"], 1);
+        assert_eq!(negative["downloadConcurrency"], 1);
+        assert_eq!(negative["downloadParallel"], 1);
+        assert_eq!(negative["uploadPartConcurrency"], 1);
+        assert_eq!(negative["backgroundMetadataTimeoutSeconds"], 0);
     }
     #[test]
     fn scoped_cookie_rotation_does_not_destroy_sibling_or_specific_path_cookie() {
@@ -1460,5 +1648,211 @@ mod tests {
         let toggled_off = merge_settings(merged, json!({"recycleBinEnabled": false, "fileHistoryEnabled": "bad"}));
         assert_eq!(toggled_off["recycleBinEnabled"], false);
         assert_eq!(toggled_off["fileHistoryEnabled"], true);
+    }
+
+    #[test]
+    fn rotated_domainless_auth_cookies_reach_cdn_and_fast_transfer_but_never_external() {
+        let mut doc = json!({
+            "cookies": [
+                {"name": "__puus", "value": "legacy-host", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true}
+            ]
+        });
+        assert!(merge_set_cookie_for_host(
+            &mut doc,
+            &[
+                "__puus=rotated-puus; Path=/; HttpOnly".into(),
+                "__ktd=rotated-ktd; HttpOnly".into(),
+                "ctoken=rotated-ctok; Path=/".into(),
+                "_UP_A4A_11_=up-a4a; Path=/".into(),
+                "_UP_D_=up-d; Path=/".into(),
+                "_UP_F7E_8D_=up-f7e; Path=/".into(),
+            ],
+            "drive-pc.quark.cn",
+            "/1/clouddrive/auth/pc/flush",
+            false,
+        ));
+        // Legacy host-only __puus on drive-pc.quark.cn must be retired so no duplicate exists
+        let puus_records: Vec<_> = doc["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "__puus")
+            .collect();
+        assert_eq!(puus_records.len(), 1);
+        assert_eq!(puus_records[0]["domain"], "quark.cn");
+        assert_eq!(puus_records[0]["hostOnly"], false);
+        assert_eq!(puus_records[0]["value"], "rotated-puus");
+
+        let parse = |s| reqwest::Url::parse(s).unwrap();
+        for target in [
+            "https://dl-pc-zb.drive.quark.cn/file/download/123",
+            "https://drive-social-api.quark.cn/1/clouddrive/fast",
+            "https://p1.pds.quark.cn/upload/part",
+        ] {
+            let hdr = cookie_header_for_url(&doc, &parse(target));
+            assert!(hdr.contains("__puus=rotated-puus"), "target={target} hdr={hdr}");
+            assert!(hdr.contains("__ktd=rotated-ktd"), "target={target} hdr={hdr}");
+            assert!(hdr.contains("ctoken=rotated-ctok"), "target={target} hdr={hdr}");
+            assert!(hdr.contains("_UP_A4A_11_=up-a4a"), "target={target} hdr={hdr}");
+            assert!(hdr.contains("_UP_D_=up-d"), "target={target} hdr={hdr}");
+            assert!(hdr.contains("_UP_F7E_8D_=up-f7e"), "target={target} hdr={hdr}");
+        }
+        for blocked in [
+            "https://evil.com/steal",
+            "https://quark.cn.evil.com/steal",
+            "https://uc.cn.evil.com/steal",
+            "http://dl-pc-zb.drive.quark.cn/file",
+        ] {
+            assert_eq!(
+                cookie_header_for_url(&doc, &parse(blocked)),
+                "",
+                "must not leak to {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_host_only_drive_pc_auth_cookie_reaches_quark_and_uc_cdn_only() {
+        let doc = json!({
+            "cookies": [
+                {"name": "__puus", "value": "old-session-puus", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "non_auth", "value": "stay-home", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true}
+            ]
+        });
+        let parse = |s| reqwest::Url::parse(s).unwrap();
+        for ok_url in [
+            "https://dl-pc-zb.drive.quark.cn/object",
+            "https://drive-social-api.quark.cn/api",
+            "https://video-cdn.uc.cn/stream.mp4",
+        ] {
+            let hdr = cookie_header_for_url(&doc, &parse(ok_url));
+            assert_eq!(hdr, "__puus=old-session-puus", "url={ok_url}");
+        }
+        assert_eq!(
+            cookie_header_for_url(&doc, &parse("https://evil.com/object")),
+            ""
+        );
+    }
+
+    #[test]
+    fn aud02_rotated_cookie_reaches_uc_cn_explicit_domain_retires_legacy_and_deletion_clears_widened() {
+        let parse = |s| reqwest::Url::parse(s).unwrap();
+
+        // 1. After domainless API rotation widens __puus/__pus to `quark.cn`, `*.uc.cn` hosts still receive them.
+        let mut doc = json!({
+            "cookies": [
+                {"name": "__puus", "value": "legacy-host", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "__pus", "value": "legacy-empty", "domain": "", "path": "/"}
+            ]
+        });
+        assert!(merge_set_cookie_for_host(
+            &mut doc,
+            &[
+                "__puus=rot-puus; Path=/; HttpOnly".into(),
+                "__pus=rot-pus; Path=/; HttpOnly".into(),
+            ],
+            "drive-pc.quark.cn",
+            "/1/clouddrive/auth/pc/flush",
+            false,
+        ));
+        let uc_hdr = cookie_header_for_url(&doc, &parse("https://video-cdn.uc.cn/stream/seg.mp4"));
+        assert!(uc_hdr.contains("__puus=rot-puus"), "uc_hdr={uc_hdr}");
+        assert!(uc_hdr.contains("__pus=rot-pus"), "uc_hdr={uc_hdr}");
+        assert_eq!(
+            cookie_header_for_url(&doc, &parse("https://evil.example/stream.mp4")),
+            ""
+        );
+
+        // 2. Explicit `Domain=.quark.cn` rotation must ALSO retire legacy `drive-pc.quark.cn` (hostOnly)
+        // and `domain == ""` copies so no shadow remains and `shared_login_header` stays valid.
+        let mut doc_explicit = json!({
+            "cookies": [
+                {"name": "__puus", "value": "old-host", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "__puus", "value": "old-empty", "domain": "", "path": "/"}
+            ]
+        });
+        assert!(merge_set_cookie_for_host(
+            &mut doc_explicit,
+            &["__puus=fresh-explicit; Domain=.quark.cn; Path=/; HttpOnly".into()],
+            "drive-pc.quark.cn",
+            "/1/clouddrive/config",
+            false,
+        ));
+        let puus_list: Vec<_> = doc_explicit["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "__puus")
+            .collect();
+        assert_eq!(puus_list.len(), 1);
+        assert_eq!(puus_list[0]["domain"], "quark.cn");
+        assert_eq!(puus_list[0]["value"], "fresh-explicit");
+        assert_eq!(
+            cookie_header_for_path(&doc_explicit, "/1/clouddrive/config"),
+            "__puus=fresh-explicit"
+        );
+        let profile_url = parse("https://pan.quark.cn/desktop/account/userinfo");
+        assert_eq!(
+            shared_login_header(&doc_explicit, &profile_url).as_deref(),
+            Some("__puus=fresh-explicit")
+        );
+
+        // 3. Domainless deletion (`Max-Age=0` OR empty value without Max-Age) removes widened `quark.cn`,
+        // legacy `drive-pc.quark.cn` hostOnly, and `""` copies without inserting an empty shadow cookie.
+        let mut doc_del = json!({
+            "cookies": [
+                {"name": "__puus", "value": "widened-live", "domain": "quark.cn", "path": "/", "hostOnly": false},
+                {"name": "__puus", "value": "host-live", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "__puus", "value": "empty-dom-live", "domain": "", "path": "/"},
+                {"name": "__pus", "value": "widened-pus", "domain": "quark.cn", "path": "/", "hostOnly": false},
+                {"name": "keep_me", "value": "alive", "domain": "quark.cn", "path": "/", "hostOnly": false}
+            ]
+        });
+        assert!(merge_set_cookie_for_host(
+            &mut doc_del,
+            &[
+                "__puus=; Path=/; Max-Age=0".into(),
+                "__pus=; Path=/".into(),
+            ],
+            "drive-pc.quark.cn",
+            "/1/clouddrive/auth/pc/flush",
+            false,
+        ));
+        let remaining_names: Vec<_> = doc_del["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(remaining_names, vec!["keep_me"]);
+        assert_eq!(cookie_header(&doc_del), "keep_me=alive");
+    }
+
+    #[test]
+    fn aud27_cookie_header_for_host_and_path_scopes_drive_web_vs_drive_pc() {
+        let doc = json!({
+            "cookies": [
+                {"name": "__pus", "value": "shared", "domain": "quark.cn", "path": "/", "hostOnly": false},
+                {"name": "__puus", "value": "legacy-pc-auth", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "pc_only", "value": "pc-val", "domain": "drive-pc.quark.cn", "path": "/", "hostOnly": true},
+                {"name": "web_only", "value": "web-val", "domain": "drive.quark.cn", "path": "/", "hostOnly": true}
+            ]
+        });
+        let web_hdr = cookie_header_for_host_and_path(&doc, "drive.quark.cn", "/1/clouddrive/file/v2/play");
+        assert!(web_hdr.contains("__pus=shared"), "web_hdr={web_hdr}");
+        assert!(web_hdr.contains("__puus=legacy-pc-auth"), "web_hdr={web_hdr}");
+        assert!(web_hdr.contains("web_only=web-val"), "web_hdr={web_hdr}");
+        assert!(!web_hdr.contains("pc_only="), "drive-pc non-auth leaked to drive.quark.cn: {web_hdr}");
+
+        let pc_hdr = cookie_header_for_host_and_path(&doc, "drive-pc.quark.cn", "/1/clouddrive/file/v2/play");
+        assert!(pc_hdr.contains("__pus=shared"), "pc_hdr={pc_hdr}");
+        assert!(pc_hdr.contains("__puus=legacy-pc-auth"), "pc_hdr={pc_hdr}");
+        assert!(pc_hdr.contains("pc_only=pc-val"), "pc_hdr={pc_hdr}");
+        assert!(!pc_hdr.contains("web_only="), "drive.quark.cn cookie leaked to drive-pc: {pc_hdr}");
+
+        assert_eq!(
+            cookie_header_for_host_and_path(&doc, "evil.example", "/1/clouddrive/file/v2/play"),
+            ""
+        );
     }
 }

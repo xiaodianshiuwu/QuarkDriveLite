@@ -122,6 +122,7 @@ impl JournalEntry {
 struct JournalInner {
     path: PathBuf,
     seq: u64,
+    min_seq: u64,
 }
 
 /// 追加型 JSONL 审计库（进程内单例；多实例需由调用方保证唯一）。
@@ -133,20 +134,49 @@ impl Journal {
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("journal.jsonl");
-        // 恢复 seq：同时扫描轮转备份 .jsonl.1 与当前 journal.jsonl，避免轮转后从 1 重计。
+        // 恢复 seq 与最近一次账号切换边界 min_seq：同时扫描轮转备份 .jsonl.1 与当前 journal.jsonl。
         let mut seq = 0u64;
+        let mut min_seq = 0u64;
         for candidate in [path.with_extension("jsonl.1"), path.clone()] {
             if let Ok(f) = std::fs::File::open(&candidate) {
                 for line in BufReader::new(f).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line) {
                         if let Some(s) = v.get("seq").and_then(|x| x.as_u64()) {
                             seq = seq.max(s);
+                            if v.get("kind").and_then(|x| x.as_str()) == Some("session_boundary") {
+                                min_seq = min_seq.max(s);
+                            }
                         }
                     }
                 }
             }
         }
-        Ok(Self { inner: Mutex::new(JournalInner { path, seq }) })
+        Ok(Self { inner: Mutex::new(JournalInner { path, seq, min_seq }) })
+    }
+
+    /// 账号退出或切换时推进隔离边界，确保新账号查询操作记录时看不到上一账号的历史条目。
+    pub fn reset_for_account_change(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.seq += 1;
+        let boundary_seq = inner.seq;
+        inner.min_seq = boundary_seq;
+        Self::rotate_if_needed(&inner.path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&inner.path) {
+            let line = json!({
+                "seq": boundary_seq,
+                "ts": now_ms(),
+                "kind": "session_boundary",
+            })
+            .to_string();
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     pub fn file(&self) -> PathBuf {
@@ -200,11 +230,18 @@ impl Journal {
     /// 读取最近 limit 条（可按 `since_ms` 过滤，按 seq 升序返回）。
     pub fn list_since(&self, limit: usize, tool_filter: Option<&str>, since_ms: Option<i64>) -> Vec<Value> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let min_seq = inner.min_seq;
         let mut out: Vec<Value> = Vec::new();
         for older in [inner.path.with_extension("jsonl.1"), inner.path.clone()] {
             if let Ok(f) = std::fs::File::open(&older) {
                 for line in BufReader::new(f).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        let rec_seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if rec_seq <= min_seq
+                            || v.get("kind").and_then(|x| x.as_str()) == Some("session_boundary")
+                        {
+                            continue;
+                        }
                         if let Some(tf) = tool_filter {
                             if v.get("tool").and_then(|x| x.as_str()) != Some(tf) {
                                 continue;
@@ -283,6 +320,31 @@ mod tests {
         let limited = j2.list(2, None);
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[1]["seq"], 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_change_isolates_journal_across_sessions_and_reopen() {
+        let dir = tmp_dir("account-boundary");
+        let j = Journal::open(&dir).unwrap();
+        j.append("tool", "search_files", "agent", "ok", &json!({"q": "account-a-secret"}), &Value::Null);
+        assert_eq!(j.list(10, None).len(), 1);
+
+        // 切换账号后立即不可见上一账号记录
+        j.reset_for_account_change();
+        assert!(j.list(10, None).is_empty());
+
+        j.append("tool", "list_dir", "agent", "ok", &json!({"fid": "b-root"}), &Value::Null);
+        let rows = j.list(10, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tool"], "list_dir");
+        assert!(!rows[0].to_string().contains("account-a-secret"));
+
+        // 重启重新打开后边界依然生效
+        let j2 = Journal::open(&dir).unwrap();
+        let rows2 = j2.list(10, None);
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0]["tool"], "list_dir");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

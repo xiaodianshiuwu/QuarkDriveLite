@@ -54,7 +54,7 @@ window.QDLCoreModules.fileOps = function (ctx) {
 
   function previewType(item) {
     if (!item || item.dir || !API.has('preview','open')) return '';
-    var key = /\.(mp4|m4v|webm|mov|mkv|mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name) ? 'mediaPlayback'
+    var key = /\.(mp4|m4v|webm|mov|mkv|avi|flv|ts|wmv|rmvb|3gp|m2ts|mpe?g|mp3|wav|flac|ogg|oga|aac|m4a)$/i.test(item.name) ? 'mediaPlayback'
       : /\.(png|jpe?g|gif|webp|avif)$/i.test(item.name) ? 'imagePreview'
       : /\.(pdf|docx?|pptx?|xlsx?)$/i.test(item.name) ? 'documentPreview'
       : /\.(txt|log|md|csv|json|lrc|srt|vtt)$/i.test(item.name) ? 'textPreview' : '';
@@ -128,6 +128,45 @@ window.QDLCoreModules.fileOps = function (ctx) {
     renderStatusBar();
     renderInspector();
     return removed;
+  }
+
+  function collectAcceptedTaskIds(accepted) {
+    if (!accepted || typeof accepted !== 'object') return [];
+    var raw = Array.isArray(accepted.taskIds) && accepted.taskIds.length
+      ? accepted.taskIds
+      : (accepted.taskId ? [accepted.taskId] : []);
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var id = raw[i] !== undefined && raw[i] !== null ? String(raw[i]).trim() : '';
+      if (id && !seen[id]) {
+        seen[id] = true;
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function isPartialBatchResult(accepted) {
+    if (!accepted || typeof accepted !== 'object') return false;
+    if (accepted.partial === true || accepted.ok === false) return true;
+    if (Array.isArray(accepted.failedIds) && accepted.failedIds.length > 0) return true;
+    if (Array.isArray(accepted.unprocessedIds) && accepted.unprocessedIds.length > 0) return true;
+    return false;
+  }
+
+  function describePartialBatch(actionLabel, accepted, totalCount) {
+    var succeededCount = Array.isArray(accepted && accepted.succeededIds) ? accepted.succeededIds.length : 0;
+    var failedCount = Array.isArray(accepted && accepted.failedIds) ? accepted.failedIds.length : 0;
+    var unprocessedCount = Array.isArray(accepted && accepted.unprocessedIds) ? accepted.unprocessedIds.length : 0;
+    var remaining = failedCount + unprocessedCount;
+    if (!remaining && totalCount > succeededCount) remaining = totalCount - succeededCount;
+    var detail = (accepted && accepted.error && accepted.error.message) ? String(accepted.error.message) : '';
+    var parts = [actionLabel + '部分完成：成功 ' + succeededCount + ' 项'];
+    if (failedCount > 0) parts.push('失败 ' + failedCount + ' 项');
+    if (unprocessedCount > 0) parts.push('未处理 ' + unprocessedCount + ' 项');
+    else if (failedCount === 0 && remaining > 0) parts.push('失败/未处理 ' + remaining + ' 项');
+    return parts.join('，') + (detail ? ('（' + detail + '）') : '');
   }
 
   /** 目录分页加载：把一条异步任务受理结果轮询到结束，失效缓存并按需刷新当前目录。 */
@@ -206,25 +245,46 @@ window.QDLCoreModules.fileOps = function (ctx) {
         scheduleRecycleSync(allowRetry ? 1500 : 0, accountSnap);
       }
     };
+    var isPartial = !!(o.partial || isPartialBatchResult(accepted));
     if (!accepted) { setTimeout(function () { maybeRefresh(true); }, 700); return; }
-    if (accepted.done === true) { setTimeout(function () { maybeRefresh(true); }, 260); return; }
-    var taskId = accepted.taskId;
-    if (!taskId) { setTimeout(function () { maybeRefresh(true); }, 900); return; }
+    if (accepted.done === true && !isPartial) { setTimeout(function () { maybeRefresh(true); }, 260); return; }
+    var pendingIds = collectAcceptedTaskIds(accepted);
+    if (!pendingIds.length) { setTimeout(function () { maybeRefresh(true); }, isPartial ? 260 : 900); return; }
     for (var i = 0; i < TASK_POLL_MAX; i++) {
       await sleep(TASK_POLL_MS);
       if (!sameAccountSession(accountSnap)) return;
       try {
-        var arr = await API.fs.taskStatus({ taskIds: [taskId] });
-        var st = Array.isArray(arr) ? arr[0] : arr;
-        if (st && (st.failed === true || st.status === 3)) {
-          if (o && typeof o.onFailed === 'function') o.onFailed(st);
-          reportError({ code: 'TASK_FAILED', message: st.message || ((what || '任务') + '执行失败') });
-          maybeRefresh(false);
-          return;
+        var query = { taskIds: pendingIds };
+        if (accountSnap && accountSnap.sessionGeneration != null) {
+          query._expectedSessionGeneration = accountSnap.sessionGeneration;
         }
-        if (st && st.done === true) {
+        var arr = await API.fs.taskStatus(query);
+        var entries = Array.isArray(arr) ? arr : (arr ? [arr] : []);
+        for (var j = 0; j < entries.length; j++) {
+          var st = entries[j];
+          if (st && (st.failed === true || st.status === 3)) {
+            if (o && typeof o.onFailed === 'function') o.onFailed(st);
+            reportError({ code: 'TASK_FAILED', message: st.message || ((what || '任务') + '执行失败') });
+            maybeRefresh(false);
+            return;
+          }
+        }
+        var doneById = Object.create(null);
+        var hasNamedEntry = false;
+        for (var k = 0; k < entries.length; k++) {
+          var entry = entries[k];
+          var eid = entry && entry.taskId !== undefined && entry.taskId !== null ? String(entry.taskId) : '';
+          if (eid) hasNamedEntry = true;
+          if (entry && entry.done === true && eid) doneById[eid] = true;
+        }
+        if (!hasNamedEntry && entries.length >= pendingIds.length && entries.every(function (e) { return e && e.done === true; })) {
+          pendingIds = [];
+        } else {
+          pendingIds = pendingIds.filter(function (id) { return !doneById[id]; });
+        }
+        if (!pendingIds.length) {
           maybeRefresh(true);
-          if (what) toast('ok', what + '完成');
+          if (what && !isPartial) toast('ok', what + '完成');
           return;
         }
       } catch (err) {
@@ -404,6 +464,14 @@ window.QDLCoreModules.fileOps = function (ctx) {
     if (!ensureLoggedInForWrite('下载')) return;
     var selected = (items || []).filter(Boolean);
     if (!selected.length) { toast('warn', '请先选择要下载的项目'); return; }
+    if (selected.some(function (it) { return !!it.secret; })) {
+      selected = selected.filter(function (it) { return !it.secret; });
+      if (!selected.length) {
+        toast('info', '隐私空间文件暂不支持直接下载，请先在线预览或移出隐私空间后再下载');
+        return;
+      }
+      toast('warn', '已跳过隐私空间文件（请先移出隐私空间后再下载）');
+    }
     var account = state.account;
     var hasDirs = selected.some(function (item) { return !!item.dir; });
     if (hasDirs && folderDownloadScanning) {
@@ -592,7 +660,35 @@ window.QDLCoreModules.fileOps = function (ctx) {
       var totalDirs = isObj && typeof res.totalDirs === 'number' ? res.totalDirs : 0;
       var createdDirs = isObj && typeof res.createdDirs === 'number' ? res.createdDirs : totalDirs;
       var skipText = isObj ? formatSkippedSummary(res) : '';
-      if (fileCount > 0) {
+      var failedCount = isObj && typeof res.failedCount === 'number' ? res.failedCount : 0;
+      var isPartialUpload = isObj && (res.partial === true || failedCount > 0 || res.ok === false);
+      var partialErrMsg = (isObj && res.error)
+        ? friendlyErrorMessage(API.normalizeError(res.error, '部分文件或目录处理失败'), '部分文件或目录处理失败')
+        : '';
+      if (isPartialUpload) {
+        if (fileCount > 0 || createdDirs > 0) {
+          var lead = fileCount > 0
+            ? ('已有 ' + fileCount + ' 个文件加入上传队列')
+            : ('已创建 ' + createdDirs + ' 个云端文件夹');
+          var failDesc = failedCount > 0
+            ? ('，另有 ' + failedCount + ' 个文件未入队（失败）')
+            : '，但后续文件或目录处理失败';
+          var detail = partialErrMsg ? ('：' + partialErrMsg) : '';
+          toast('warn', lead + failDesc + detail + '。已入队任务会继续上传，请勿整批重复上传整个文件夹。');
+          if (skipText) toast('warn', skipText);
+          if (fileCount > 0) {
+            refreshTransfers();
+            setView('transfers');
+          } else if (state.view === 'files' && state.fid === originFid) {
+            reloadCurrent();
+          }
+        } else {
+          var failMsg = '上传失败' + (failedCount > 0 ? ('：' + failedCount + ' 个文件未能入队') : '') +
+            (partialErrMsg ? ('（' + partialErrMsg + '）') : '');
+          toast('error', failMsg);
+          if (skipText) toast('warn', skipText);
+        }
+      } else if (fileCount > 0) {
         var msg = totalDirs > 0
           ? ('已加入上传队列：' + fileCount + ' 个文件（' + totalDirs + ' 个文件夹），上传到「' + originName + '」')
           : ('已加入上传队列：' + fileCount + ' 个文件，上传到「' + originName + '」');
@@ -612,6 +708,8 @@ window.QDLCoreModules.fileOps = function (ctx) {
         if (state.view === 'files' && state.fid === originFid) reloadCurrent();
       } else if (skipText) {
         toast('warn', '所选项目均为空或无法读取：' + skipText);
+      } else {
+        toast('info', '所选目录为空，没有需要上传的文件');
       }
     } catch (err) {
       // Only discard on a definite rejection. The host also checks queue references.
@@ -755,7 +853,7 @@ window.QDLCoreModules.fileOps = function (ctx) {
       }
       if (state.inspectorOpen && state.inspectorFid === String(item.fid)) renderInspector();
       toast('ok', '已重命名为「' + name + '」');
-      if (accepted && accepted.taskId && accepted.done !== true) {
+      if (collectAcceptedTaskIds(accepted).length && accepted.done !== true) {
         awaitTask(accepted, '重命名', originFid, undefined, {
           onFailed: function () {
             if (session !== getSessionViewId() || item.name !== name) return;
@@ -818,12 +916,24 @@ window.QDLCoreModules.fileOps = function (ctx) {
       if (!sameAccountSession(writeAccount)) return;
       invalidateDirCache(originFid);
       invalidateDirCache(targetFid);
-      toast('ok', '已提交' + (isMove ? '移动' : '复制') + '：' + list.length + ' 个项目');
-      clearSelection();
-      if (isMove && state.mode === 'browse' && String(originFid) === String(state.fid) && String(targetFid) !== String(originFid)) {
-        removeItemsLocally(fids);
+      var partial = isPartialBatchResult(accepted);
+      var effectiveFids = partial
+        ? (Array.isArray(accepted.succeededIds) ? accepted.succeededIds.map(String) : [])
+        : fids;
+      if (partial) {
+        toast('warn', describePartialBatch(isMove ? '移动' : '复制', accepted, list.length));
+      } else {
+        toast('ok', '已提交' + (isMove ? '移动' : '复制') + '：' + list.length + ' 个项目');
+        clearSelection();
       }
-      awaitTask(accepted, isMove ? '移动' : '复制', originFid, targetFid, isMove ? { removedFids: fids } : undefined);
+      if (isMove && state.mode === 'browse' && String(originFid) === String(state.fid) && String(targetFid) !== String(originFid)) {
+        removeItemsLocally(effectiveFids);
+      } else if (partial && effectiveFids.length) {
+        effectiveFids.forEach(function (id) { state.selected.delete(String(id)); });
+        updateSelectAll();
+        renderStatusBar();
+      }
+      awaitTask(accepted, isMove ? '移动' : '复制', originFid, targetFid, isMove ? { removedFids: effectiveFids, partial: partial } : { partial: partial });
       refreshQuota();
     } catch (err) {
       reportError(err, isMove ? '移动失败' : '复制失败');
@@ -868,10 +978,18 @@ window.QDLCoreModules.fileOps = function (ctx) {
         if (it && it.pdirFid) invalidateDirCache(it.pdirFid);
         if (it && it.dir) invalidateDirCache(it.fid);
       });
-      clearSelection();
-      removeItemsLocally(fids);
-      toast('ok', (accepted && accepted.done === true ? '已删除：' : '已提交删除：') + list.length + ' 个项目');
-      awaitTask(accepted, '删除', originFid, null, { removedFids: fids });
+      var partial = isPartialBatchResult(accepted);
+      var effectiveFids = partial
+        ? (Array.isArray(accepted.succeededIds) ? accepted.succeededIds.map(String) : [])
+        : fids;
+      if (!partial) clearSelection();
+      removeItemsLocally(effectiveFids);
+      if (partial) {
+        toast('warn', describePartialBatch('删除', accepted, list.length));
+      } else {
+        toast('ok', (accepted && accepted.done === true ? '已删除：' : '已提交删除：') + list.length + ' 个项目');
+      }
+      awaitTask(accepted, '删除', originFid, null, { removedFids: effectiveFids, partial: partial });
       refreshQuota();
     } catch (err) {
       reportError(err, '删除失败');
@@ -903,6 +1021,10 @@ window.QDLCoreModules.fileOps = function (ctx) {
     previewLabel: previewLabel,
     openItem: openItem,
     awaitTask: awaitTask,
+    removeItemsLocally: removeItemsLocally,
+    collectAcceptedTaskIds: collectAcceptedTaskIds,
+    isPartialBatchResult: isPartialBatchResult,
+    describePartialBatch: describePartialBatch,
     sleep: sleep,
     ensureLoggedInForWrite: ensureLoggedInForWrite,
     extractQuarkShareLinks: extractQuarkShareLinks,

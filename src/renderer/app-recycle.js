@@ -273,17 +273,76 @@ window.QDLCoreModules.recycle = function (ctx) {
     }
   }
 
+  function collectAcceptedTaskIds(accepted) {
+    if (!accepted || typeof accepted !== 'object') return [];
+    var raw = Array.isArray(accepted.taskIds) && accepted.taskIds.length
+      ? accepted.taskIds
+      : (accepted.taskId ? [accepted.taskId] : []);
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var id = raw[i] !== undefined && raw[i] !== null ? String(raw[i]).trim() : '';
+      if (id && !seen[id]) {
+        seen[id] = true;
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function isPartialBatchResult(accepted) {
+    if (!accepted || typeof accepted !== 'object') return false;
+    if (accepted.partial === true || accepted.ok === false) return true;
+    if (Array.isArray(accepted.failedIds) && accepted.failedIds.length > 0) return true;
+    if (Array.isArray(accepted.unprocessedIds) && accepted.unprocessedIds.length > 0) return true;
+    return false;
+  }
+
+  function describePartialBatch(actionLabel, accepted, totalCount) {
+    var succeededCount = Array.isArray(accepted && accepted.succeededIds) ? accepted.succeededIds.length : 0;
+    var failedCount = Array.isArray(accepted && accepted.failedIds) ? accepted.failedIds.length : 0;
+    var unprocessedCount = Array.isArray(accepted && accepted.unprocessedIds) ? accepted.unprocessedIds.length : 0;
+    var remaining = failedCount + unprocessedCount;
+    if (!remaining && totalCount > succeededCount) remaining = totalCount - succeededCount;
+    var detail = (accepted && accepted.error && accepted.error.message) ? String(accepted.error.message) : '';
+    var parts = [actionLabel + '部分完成：成功 ' + succeededCount + ' 项'];
+    if (failedCount > 0) parts.push('失败 ' + failedCount + ' 项');
+    if (unprocessedCount > 0) parts.push('未处理 ' + unprocessedCount + ' 项');
+    else if (failedCount === 0 && remaining > 0) parts.push('失败/未处理 ' + remaining + ' 项');
+    return parts.join('，') + (detail ? ('（' + detail + '）') : '');
+  }
+
   async function waitAcceptedTask(accepted, account) {
-    if (!accepted || accepted.done === true || !accepted.taskId) return { status: 'done' };
+    if (!accepted || typeof accepted !== 'object') return { status: 'unconfirmed' };
+    var pendingIds = collectAcceptedTaskIds(accepted);
+    var unconfirmed = accepted.unconfirmed === true || (accepted.done === false && !pendingIds.length);
+    if (accepted.done === true && !isPartialBatchResult(accepted) && !unconfirmed) return { status: 'done' };
+    if (!pendingIds.length) return { status: unconfirmed ? 'unconfirmed' : 'done' };
     for (var i = 0; i < TASK_POLL_MAX; i++) {
       await sleep(TASK_POLL_MS);
       if (account && !sameAccountSession(account)) return { status: 'canceled' };
-      var arr = await API.fs.taskStatus({ taskIds: [accepted.taskId], _expectedSessionGeneration: account && account.sessionGeneration });
-      var st = Array.isArray(arr) ? arr[0] : arr;
-      if (st && (st.failed === true || st.status === 3)) {
-        throw API.normalizeError({ code: 'TASK_FAILED', message: st.message || '云端任务执行失败' });
+      var arr = await API.fs.taskStatus({ taskIds: pendingIds, _expectedSessionGeneration: account && account.sessionGeneration });
+      var entries = Array.isArray(arr) ? arr : (arr ? [arr] : []);
+      for (var j = 0; j < entries.length; j++) {
+        var st = entries[j];
+        if (st && (st.failed === true || st.status === 3)) {
+          throw API.normalizeError({ code: 'TASK_FAILED', message: st.message || '云端任务执行失败' });
+        }
       }
-      if (st && st.done === true) return { status: 'done' };
+      var doneById = Object.create(null);
+      var hasNamedEntry = false;
+      for (var k = 0; k < entries.length; k++) {
+        var entry = entries[k];
+        var eid = entry && entry.taskId !== undefined && entry.taskId !== null ? String(entry.taskId) : '';
+        if (eid) hasNamedEntry = true;
+        if (entry && entry.done === true && eid) doneById[eid] = true;
+      }
+      if (!hasNamedEntry && entries.length >= pendingIds.length && entries.every(function (e) { return e && e.done === true; })) {
+        pendingIds = [];
+      } else {
+        pendingIds = pendingIds.filter(function (id) { return !doneById[id]; });
+      }
+      if (!pendingIds.length) return { status: unconfirmed ? 'unconfirmed' : 'done' };
     }
     return { status: 'timeout' };
   }
@@ -308,19 +367,35 @@ window.QDLCoreModules.recycle = function (ctx) {
       var accepted = await API.recycle.recover({ _expectedSessionGeneration: writeAccount.sessionGeneration, recordIds: rids });
       if (!sameAccountSession(writeAccount)) return;
       invalidateDirCache();
-      if (accepted && accepted.taskId && accepted.done !== true) {
+      var partial = isPartialBatchResult(accepted);
+      if (collectAcceptedTaskIds(accepted).length && accepted && accepted.done !== true) {
         waitingToast = toast('info', '正在提交还原请求并等待云端确认…', 30000, { dedup: false });
       }
       var res = await waitAcceptedTask(accepted, writeAccount);
       if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
+      if (!sameAccountSession(writeAccount) || (res && res.status === 'canceled')) return;
+      var effectiveRids = partial
+        ? (Array.isArray(accepted.succeededIds) ? accepted.succeededIds.map(String) : [])
+        : rids;
+      var preserveSelection = false;
+      if (partial) {
+        preserveSelection = true;
+        if (effectiveRids.length && (!res || res.status === 'done')) removeRecycleLocally(effectiveRids);
+        var suffix = res && res.status === 'unconfirmed'
+          ? '（部分批次暂未收到云端确认，请稍后刷新查看）'
+          : (res && res.status === 'timeout' ? '（部分任务仍在后台处理）' : '');
+        toast('warn', describePartialBatch('还原', accepted, list.length) + suffix);
+      } else if (res && res.status === 'unconfirmed') {
+        preserveSelection = true;
+        toast('warn', '已提交还原请求，暂未收到云端确认，请稍后刷新查看');
+      } else if (res && res.status === 'timeout') {
+        preserveSelection = true;
         toast('warn', '还原任务仍在云端后台处理中，请稍后刷新查看');
       } else {
         removeRecycleLocally(rids);
         toast('ok', '已还原 ' + list.length + ' 个项目到原目录');
       }
-      loadRecycle({ reset: true });
+      loadRecycle({ reset: true, silent: preserveSelection });
       silentRefreshAccountAndQuota({ force: true });
     } catch (err) {
       if (waitingToast) waitingToast.dismiss();
@@ -349,19 +424,35 @@ window.QDLCoreModules.recycle = function (ctx) {
     try {
       var accepted = await API.recycle.remove({ _expectedSessionGeneration: writeAccount.sessionGeneration, recordIds: rids, clearAll: false });
       if (!sameAccountSession(writeAccount)) return;
-      if (accepted && accepted.taskId && accepted.done !== true) {
+      var partial = isPartialBatchResult(accepted);
+      if (collectAcceptedTaskIds(accepted).length && accepted && accepted.done !== true) {
         waitingToast = toast('info', '正在提交删除请求并等待云端确认…', 30000, { dedup: false });
       }
       var res = await waitAcceptedTask(accepted, writeAccount);
       if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
+      if (!sameAccountSession(writeAccount) || (res && res.status === 'canceled')) return;
+      var effectiveRids = partial
+        ? (Array.isArray(accepted.succeededIds) ? accepted.succeededIds.map(String) : [])
+        : rids;
+      var preserveSelection = false;
+      if (partial) {
+        preserveSelection = true;
+        if (effectiveRids.length && (!res || res.status === 'done')) removeRecycleLocally(effectiveRids);
+        var suffix = res && res.status === 'unconfirmed'
+          ? '（部分批次暂未收到云端确认，请稍后刷新查看）'
+          : (res && res.status === 'timeout' ? '（部分任务仍在后台处理）' : '');
+        toast('warn', describePartialBatch('彻底删除', accepted, list.length) + suffix);
+      } else if (res && res.status === 'unconfirmed') {
+        preserveSelection = true;
+        toast('warn', '已提交彻底删除请求，暂未收到云端确认，请稍后刷新查看');
+      } else if (res && res.status === 'timeout') {
+        preserveSelection = true;
         toast('warn', '删除任务仍在云端后台处理中，请稍后刷新查看');
       } else {
         removeRecycleLocally(rids);
         toast('ok', '已彻底删除 ' + list.length + ' 个项目');
       }
-      loadRecycle({ reset: true });
+      loadRecycle({ reset: true, silent: preserveSelection });
       silentRefreshAccountAndQuota({ force: true });
     } catch (err) {
       if (waitingToast) waitingToast.dismiss();
@@ -386,13 +477,25 @@ window.QDLCoreModules.recycle = function (ctx) {
     try {
       var accepted = await API.recycle.remove({ _expectedSessionGeneration: writeAccount.sessionGeneration, clearAll: true });
       if (!sameAccountSession(writeAccount)) return;
-      if (accepted && accepted.taskId && accepted.done !== true) {
+      var partial = isPartialBatchResult(accepted);
+      if (collectAcceptedTaskIds(accepted).length && accepted && accepted.done !== true) {
         waitingToast = toast('info', '正在清空回收站并等待云端确认…', 30000, { dedup: false });
       }
       var res = await waitAcceptedTask(accepted, writeAccount);
       if (waitingToast) waitingToast.dismiss();
-      if (!sameAccountSession(writeAccount)) return;
-      if (res && res.status === 'timeout') {
+      if (!sameAccountSession(writeAccount) || (res && res.status === 'canceled')) return;
+      var preserveSelection = false;
+      if (partial) {
+        preserveSelection = true;
+        var suffix = res && res.status === 'unconfirmed'
+          ? '（部分批次暂未收到云端确认，请稍后刷新查看）'
+          : (res && res.status === 'timeout' ? '（部分任务仍在后台处理）' : '');
+        toast('warn', describePartialBatch('清空回收站', accepted, state.recycle.items.length) + suffix);
+      } else if (res && res.status === 'unconfirmed') {
+        preserveSelection = true;
+        toast('warn', '已提交清空回收站请求，暂未收到云端确认，请稍后刷新查看');
+      } else if (res && res.status === 'timeout') {
+        preserveSelection = true;
         toast('warn', '清空回收站任务仍在云端后台处理中，请稍后刷新查看');
       } else {
         state.recycle.items = [];
@@ -401,7 +504,7 @@ window.QDLCoreModules.recycle = function (ctx) {
         renderRecycle();
         toast('ok', '回收站已清空');
       }
-      loadRecycle({ reset: true });
+      loadRecycle({ reset: true, silent: preserveSelection });
       silentRefreshAccountAndQuota({ force: true });
     } catch (err) {
       if (waitingToast) waitingToast.dismiss();

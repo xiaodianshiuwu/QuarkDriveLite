@@ -117,6 +117,472 @@ test('virtual rows remain bounded across a million items and preserve complete s
   assert.equal(range(5001, 5001 * 46, 720, 46, 8).end, 5001);
 });
 
+function createMiniDom() {
+  function makeNode(tag) {
+    const listeners = Object.create(null);
+    const attrs = Object.create(null);
+    const classes = new Set();
+    const node = {
+      tagName: String(tag || 'div').toUpperCase(),
+      children: [],
+      childNodes: [],
+      parentNode: null,
+      dataset: Object.create(null),
+      style: Object.create(null),
+      textContent: '',
+      value: '',
+      title: '',
+      type: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      selected: false,
+      isConnected: true,
+      readyState: 0,
+      currentTime: 0,
+      paused: false,
+      ended: false,
+      duration: 600,
+      error: null,
+      classList: {
+        add() { for (const c of arguments) classes.add(c); },
+        remove() { for (const c of arguments) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : !!force;
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      set className(v) {
+        classes.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+      },
+      get className() { return Array.from(classes).join(' '); },
+      get options() { return node.children.filter(c => c.tagName === 'OPTION'); },
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'class') node.className = v; },
+      getAttribute(k) { return attrs[k] !== undefined ? attrs[k] : null; },
+      removeAttribute(k) { delete attrs[k]; },
+      appendChild(child) {
+        if (!child || typeof child !== 'object') return child;
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        node.children.push(child);
+        node.childNodes.push(child);
+        if (node.tagName === 'SELECT' && child.tagName === 'OPTION' && (child.selected || !node.value)) {
+          node.value = child.value;
+        }
+        return child;
+      },
+      append() {
+        for (const arg of arguments) {
+          if (arg && typeof arg === 'object') node.appendChild(arg);
+          else if (arg != null) node.textContent += String(arg);
+        }
+      },
+      removeChild(child) {
+        const i = node.children.indexOf(child);
+        if (i >= 0) node.children.splice(i, 1);
+        const j = node.childNodes.indexOf(child);
+        if (j >= 0) node.childNodes.splice(j, 1);
+        if (child) child.parentNode = null;
+        return child;
+      },
+      remove() { if (node.parentNode) node.parentNode.removeChild(node); },
+      replaceChildren() {
+        node.children.slice().forEach(c => node.removeChild(c));
+        node.textContent = '';
+        for (const arg of arguments) node.append(arg);
+      },
+      addEventListener(type, fn) {
+        (listeners[type] = listeners[type] || []).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners[type]) return;
+        listeners[type] = listeners[type].filter(f => f !== fn);
+      },
+      dispatchEvent(ev) {
+        const list = (listeners[ev.type] || []).slice();
+        list.forEach(fn => fn(ev));
+      },
+      click() {
+        if (node.disabled) return;
+        if (typeof node.onclick === 'function') node.onclick({ target: node });
+        node.dispatchEvent({ type: 'click', target: node, preventDefault() {}, stopPropagation() {} });
+      },
+      play() { return Promise.resolve(); },
+      pause() { node.paused = true; },
+      load() {},
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = cur => {
+          for (const ch of cur.children) {
+            if ((sel.startsWith('.') && ch.classList.contains(sel.slice(1))) ||
+                (sel.toUpperCase() === ch.tagName)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+    };
+    return node;
+  }
+  const byId = Object.create(null);
+  const doc = {
+    createElement: makeNode,
+    getElementById: id => byId[id] || null,
+    head: makeNode('head'),
+    body: makeNode('body'),
+    addEventListener() {},
+    removeEventListener() {},
+    registerId(id, tag = 'div') {
+      const n = makeNode(tag);
+      n.id = id;
+      byId[id] = n;
+      return n;
+    },
+  };
+  const h = (tag, cls, text) => {
+    const n = makeNode(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  };
+  return { doc, makeNode, h };
+}
+
+test('AUD-17: multi-batch partial failure polls all taskIds and preserves failed/unprocessed items', async () => {
+  const fileOpsSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/app-file-ops.js'), 'utf8');
+  const recycleSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/app-recycle.js'), 'utf8');
+  const window = { QDLCoreModules: {} };
+  vm.runInNewContext(fileOpsSrc, { window, Set, Map, Promise, setTimeout, clearTimeout, setInterval, clearInterval, Date, AbortController });
+  vm.runInNewContext(recycleSrc, { window, Set, Map, Promise, setTimeout, clearTimeout, Date });
+
+  const toasts = [];
+  const taskPolls = [];
+  let pollCount = 0;
+  const account = { loggedIn: true, expired: false, sessionGeneration: 7 };
+  const state = {
+    account,
+    fid: '0',
+    mode: 'browse',
+    view: 'files',
+    items: [
+      { fid: 'f1', name: 'ok.txt', dir: false, size: 10 },
+      { fid: 'f2', name: 'fail.txt', dir: false, size: 20 },
+      { fid: 'f3', name: 'skip.txt', dir: false, size: 30 },
+    ],
+    itemMap: { f1: { fid: 'f1' }, f2: { fid: 'f2' }, f3: { fid: 'f3' } },
+    selected: new Set(['f1', 'f2', 'f3']),
+    total: 3,
+    hasMore: false,
+    settings: { downloadDir: '/tmp/dl' },
+    crumbs: [{ fid: '0', name: '全部文件' }],
+    recycle: { items: [{ recordId: 'r1', fid: 'rf1', name: 'a.txt' }, { recordId: 'r2', fid: 'rf2', name: 'b.txt' }], selected: new Set(['r1', 'r2']), total: 2, hasMore: false, page: 1, loading: false, loadedOnce: true, error: '' },
+  };
+  const API = {
+    injected: true,
+    has: () => true,
+    normalizeError: (e, fallback) => ({ code: (e && e.code) || 'ERR', message: (e && e.message) || fallback }),
+    fs: {
+      remove: async () => ({
+        ok: false,
+        partial: true,
+        done: false,
+        taskId: 't1',
+        taskIds: ['t1', 't2'],
+        succeededIds: ['f1'],
+        failedIds: ['f2'],
+        unprocessedIds: ['f3'],
+        error: { code: 'SERVER', message: '第 2 批限流失败' },
+      }),
+      taskStatus: async (q) => {
+        pollCount += 1;
+        taskPolls.push(q.taskIds.slice());
+        if (pollCount === 1) {
+          return q.taskIds.map((id, idx) => ({ taskId: id, done: idx === 0, status: idx === 0 ? 2 : 1 }));
+        }
+        return q.taskIds.map(id => ({ taskId: id, done: true, status: 2 }));
+      },
+    },
+    transfer: { download: async () => { throw new Error('must not download secret'); } },
+    recycle: {
+      remove: async () => ({
+        ok: false,
+        partial: true,
+        done: false,
+        taskId: 'rt1',
+        taskIds: ['rt1', 'rt2'],
+        succeededIds: ['r1'],
+        failedIds: ['r2'],
+        unprocessedIds: [],
+        error: { code: 'SERVER', message: '回收站第 2 批失败' },
+      }),
+      list: async () => ({ list: state.recycle.items, total: state.recycle.items.length, hasMore: false }),
+    },
+  };
+  const fileOps = window.QDLCoreModules.fileOps({
+    $: () => null, API, ROOT_FID: '0', TASK_POLL_MAX: 5, TASK_POLL_MS: 1,
+    el: {}, state, dirDetailCache: new Map(),
+    h: () => ({}), icon: () => ({}), fmtSize: String,
+    itemFilterKey: () => 'all', sanitizeDownloadSize: x => x.size || 0,
+    toast: (level, msg) => { toasts.push({ level, msg }); return { dismiss() {}, update() {} }; },
+    recordDiag() {}, reportError(e) { toasts.push({ level: 'error', msg: String(e && e.message) }); },
+    friendlyErrorMessage: (e, fb) => (e && e.message) || fb,
+    banner() {}, clearBanner() {}, maybeOfferCouponBanner() {},
+    needsLoginState: () => false, sameAccountSession: snap => snap === state.account,
+    isArchiveItem: () => false, invalidateDirCache() {}, refreshQuota() {}, silentRefreshAccountAndQuota() {},
+    sortItemsLocally() {}, selectedItems: () => state.items,
+    loadPage: async () => {}, renderRows() {}, renderEmpty() {}, renderStatusBar() {},
+    updateSelectAll() {}, clearSelection() { state.selected.clear(); }, navigate() {},
+    reloadCurrent() {}, reloadCurrentAsync: async () => {},
+    openOverlay() {}, confirmDialog: async () => true, promptDialog: async () => null,
+    pickDirDialog: async () => null, renderInspector() {}, scheduleRecycleSync() {},
+    markPendingRecycleRefresh() {}, getListSeq: () => 1, getSessionViewId: () => 1,
+    hasMutedHint: () => false, invalidateFileIndex() {}, bumpListVersion() {},
+    markPendingFilesRefresh() {}, getOptional: async () => null, openArchiveModal() {},
+    offerPreview() {}, refreshTransfers() {}, saveSettings: async () => true, setView() {},
+  });
+
+  await fileOps.doRemove(state.items.slice());
+  // Wait for async awaitTask polling to complete both t1 and t2
+  await new Promise(r => setTimeout(r, 40));
+
+  assert.deepEqual(plain(state.items.map(i => i.fid)), ['f2', 'f3'], 'partial delete must only remove succeededIds');
+  assert.deepEqual(plain(taskPolls), [['t1', 't2'], ['t2']], 'awaitTask must poll all taskIds until every batch finishes');
+  assert.ok(toasts.some(t => t.level === 'warn' && t.msg.includes('第 2 批限流失败') && t.msg.includes('成功 1 项')), 'partial delete must show warn toast with error and counts');
+  assert.ok(!toasts.some(t => t.level === 'ok'), 'partial delete must never show green full-success toast');
+
+  // Defense-in-depth: downloadItems must block secret items
+  toasts.length = 0;
+  await fileOps.downloadItems([{ fid: 'sec-1', name: 'secret.mp4', size: 123, secret: true }]);
+  assert.ok(toasts.some(t => t.level === 'info' && t.msg.includes('隐私空间')), 'downloadItems must reject secret items');
+
+  // Recycle partial failure + multi-task polling
+  toasts.length = 0;
+  taskPolls.length = 0;
+  pollCount = 0;
+  const recycle = window.QDLCoreModules.recycle({
+    API, TASK_POLL_MAX: 5, TASK_POLL_MS: 1, el: {}, state,
+    h: () => ({}), icon: () => ({}), iconFor: () => 'file', catClass: () => '', fmtSize: String,
+    friendlyErrorMessage: (e, fb) => (e && e.message) || fb,
+    toast: (level, msg) => { toasts.push({ level, msg }); return { dismiss() {} }; },
+    recordDiag() {}, reportError(e) { toasts.push({ level: 'error', msg: String(e && e.message) }); },
+    needsLoginState: () => false, sameAccountSession: snap => snap === state.account,
+    invalidateDirCache() {}, silentRefreshAccountAndQuota() {},
+    confirmDialog: async () => true, doQrLogin() {}, ensureLoggedInForWrite: () => true,
+    sleep: ms => new Promise(r => setTimeout(r, ms)), checkExpiry() {},
+  });
+  await recycle.doRecycleRemove(state.recycle.items.slice());
+  assert.deepEqual(plain(state.recycle.items.map(i => i.recordId)), ['r2'], 'partial recycle remove must only drop succeededIds');
+  assert.deepEqual(plain(taskPolls), [['rt1', 'rt2'], ['rt2']], 'waitAcceptedTask must poll all taskIds');
+  assert.ok(toasts.some(t => t.level === 'warn' && t.msg.includes('回收站第 2 批失败')));
+  assert.ok(!toasts.some(t => t.level === 'ok'), 'partial recycle remove must not show green full-success toast');
+});
+
+test('AUD-20 & AUD-30: agentBtnEnable enables stopped agent and activeTurnId filters stray turn events', async () => {
+  const aiSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/feature-ai.js'), 'utf8');
+  const { doc, h } = createMiniDom();
+  const ids = [
+    'agent-card', 'agent-status-text', 'agent-status-hint', 'agent-status-error', 'agent-status-extra',
+    'agent-status-dot', 'agent-btn-enable', 'agent-btn-disable', 'agent-btn-rotate', 'agent-scope-seg',
+    'agent-scope-hint', 'agent-delete-seg', 'agent-delete-hint', 'agent-remote-roots', 'agent-btn-add-remote',
+    'agent-local-read-roots', 'agent-btn-add-read', 'agent-local-write-roots', 'agent-btn-add-write',
+    'agent-journal', 'agent-btn-refresh-journal', 'agent-mcp-config', 'agent-btn-copy-mcp',
+    'chat-card', 'chat-card-hint', 'chat-card-dot', 'chat-card-status', 'chat-btn-settings',
+    'chat-btn-clear-config', 'chat-config-form', 'chat-base-url', 'chat-api-key', 'chat-model',
+    'chat-config-hint', 'chat-btn-save', 'chat-btn-test', 'chat-btn-models', 'chat-model-list',
+    'chat-summary', 'chat-messages', 'chat-input', 'chat-btn-stop', 'chat-btn-send', 'chat-btn-clear', 'chat-status',
+  ];
+  for (const id of ids) doc.registerId(id, id.includes('btn') ? 'button' : (id.includes('input') ? 'textarea' : 'div'));
+
+  const calls = [];
+  let chatEventCb = null;
+  let resolveSend = null;
+  let agentRunning = false;
+  let agentEnabled = true;
+  const API = {
+    injected: true,
+    has: () => true,
+    normalizeError: (e, fb) => ({ code: (e && e.code) || 'ERR', message: (e && e.message) || fb }),
+    dialog: {
+      confirm: async (opts) => { calls.push(['confirm', opts.operation]); return true; },
+    },
+    agent: {
+      status: async () => ({ enabled: agentEnabled, running: agentRunning, writeMode: 'read-only', allowDelete: false, scope: {} }),
+      enable: async () => { calls.push(['agent.enable']); agentEnabled = true; agentRunning = true; return {}; },
+      disable: async () => { calls.push(['agent.disable']); agentEnabled = false; agentRunning = false; return {}; },
+      journal: async () => [],
+      mcpConfig: async () => ({}),
+    },
+    chat: {
+      status: async () => ({ configured: true, baseUrl: 'https://api.example.com', model: 'gpt-4o', maxRounds: 8 }),
+      history: async () => [],
+      send: () => new Promise(r => { resolveSend = r; }),
+      onEvent: cb => { chatEventCb = cb; return () => {}; },
+    },
+  };
+  const window = { QDLFeatureFactories: {} };
+  vm.runInNewContext(aiSrc, { window, document: doc, Set, Map, Promise, setTimeout, clearTimeout, Date, navigator: {} });
+
+  const state = { account: { loggedIn: true, expired: false }, fid: '0', settings: { aiBetaEnabled: true } };
+  const ai = window.QDLFeatureFactories.ai({
+    API, ROOT_FID: '0', currentDirName: () => '全部文件', h,
+    pad2: n => String(n).padStart(2, '0'), state,
+    mount: () => () => {},
+    reportError() {}, toast() {},
+    confirmDialog: async () => { calls.push(['confirmDialog']); return true; },
+  }, new AbortController().signal);
+
+  // 1) AUD-20: enabled === true && running === false -> clicking agentBtnEnable must call enable(), NOT disable()
+  ai.ensureAgent();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(doc.getElementById('agent-btn-enable').disabled, false);
+  assert.equal(doc.getElementById('agent-btn-disable').disabled, false);
+  doc.getElementById('agent-btn-enable').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(calls, [['agent.enable']], 'clicking Enable when enabled && !running must invoke agent.enable without disabling');
+
+  // Clicking Disable must prompt and call agent.disable()
+  calls.length = 0;
+  doc.getElementById('agent-btn-disable').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(calls, [['confirm', 'agent_disable'], ['agent.disable']]);
+
+  // 2) AUD-30: ag.activeTurnId must be populated on first active event and reject stray events from other turns
+  ai.ensureChat();
+  await new Promise(r => setTimeout(r, 20));
+  doc.getElementById('chat-input').value = '帮我列出目录';
+  doc.getElementById('chat-btn-send').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(state.chat.sending, true);
+  assert.equal(state.chat.activeTurnId, '');
+
+  chatEventCb({ type: 'tool_start', turnId: 'turn-A', name: 'list_dir', title: '列目录' });
+  assert.equal(state.chat.activeTurnId, 'turn-A', 'first active event must bind ag.activeTurnId');
+  assert.equal(state.chat.round.tools.length, 1);
+
+  // Stray events from another turn must be ignored
+  chatEventCb({ type: 'tool_start', turnId: 'turn-B', name: 'delete_files', title: '误删' });
+  chatEventCb({ type: 'done', turnId: 'turn-B', reply: '错误轮次回复' });
+  assert.equal(state.chat.round.tools.length, 1, 'events from non-matching turnId must be filtered out');
+  assert.equal(state.chat.sending, true, 'done event from wrong turnId must not end active turn');
+  assert.equal(state.chat.activeTurnId, 'turn-A');
+
+  chatEventCb({ type: 'done', turnId: 'turn-A', reply: '正确回复', rounds: 1, ms: 50 });
+  assert.equal(state.chat.sending, false);
+  assert.equal(state.chat.activeTurnId, '');
+  resolveSend({ turnId: 'turn-A', reply: '正确回复' });
+});
+
+test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; direct origin inserts option & retries cleanly', async () => {
+  const previewSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/feature-preview.js'), 'utf8');
+  const { doc, h } = createMiniDom();
+  const window = {
+    QDLFeatureFactories: {},
+    __TAURI__: { core: { convertFileSrc: (t, s) => s + '://' + t } },
+  };
+  vm.runInNewContext(previewSrc, { window, document: doc, Set, Map, Promise, setTimeout, clearTimeout, Date, URL, performance: { now: () => 0 } });
+
+  const openCalls = [];
+  const libraryCalls = [];
+  let previewReply = null;
+  let lastOverlay = null;
+  const state = {
+    fid: '0', mode: 'browse', items: [],
+    settings: { mediaPlayback: true, resumePlayback: true, privacySpace: true, externalSubtitles: true },
+  };
+  const API = {
+    runtime: 'tauri',
+    preview: {
+      open: async (params) => { openCalls.push(params); return previewReply; },
+      close: async () => ({}),
+    },
+    fs: {
+      library: async (params) => { libraryCalls.push(params); return { scope: 'acct-1', value: { seconds: 15 } }; },
+    },
+  };
+  const preview = window.QDLFeatureFactories.preview({
+    h, recordDiag() {}, API, state,
+    loadPage: async () => true, previewKey: () => 'mediaPlayback',
+    openOverlay(build) {
+      const wrap = h('div', 'overlay');
+      const panel = h('div', 'dlg');
+      wrap.appendChild(panel);
+      doc.body.appendChild(wrap);
+      let onResolve = null;
+      const ui = {
+        wrap, panel,
+        setResolve(fn) { onResolve = fn; },
+        close() { if (onResolve) onResolve(); wrap.remove(); },
+      };
+      lastOverlay = ui;
+      build(ui);
+    },
+    downloadItems() { throw new Error('downloadItems must not be triggered for secret item'); },
+    fmtSize: n => String(n) + 'B',
+    icon: name => h('span', 'ic-' + name),
+    memberLabel: () => 'VIP',
+  }, new AbortController().signal);
+
+  // 1) AUD-18: Privacy Space preview hides download button and never reads/writes progress
+  previewReply = { ticket: 'tk-sec', mime: 'video/mp4', source: 'direct', quality: 'origin', qualities: [] };
+  preview.open({ fid: 'sec-1', name: 'private.mp4', size: 1024, secret: true }, 'mediaPlayback');
+  await new Promise(r => setTimeout(r, 15));
+  const barButtons = lastOverlay.panel.querySelectorAll('button').map(b => b.getAttribute('aria-label'));
+  assert.ok(!barButtons.includes('下载原文件'), 'Privacy Space preview must hide/omit 下载原文件 button');
+  const secVideo = lastOverlay.panel.querySelector('video');
+  assert.ok(secVideo, 'secret video element should mount');
+  secVideo.readyState = 4;
+  secVideo.currentTime = 42;
+  lastOverlay.close();
+  assert.equal(libraryCalls.length, 0, 'Privacy Space preview must never call progress or saveProgress');
+
+  // 2) AUD-08: Direct-origin fallback inserts enabled option, retries with empty quality, and refreshes ticket on network error
+  openCalls.length = 0;
+  previewReply = {
+    ticket: 'tk-dir-1',
+    mime: 'video/mp4',
+    source: 'direct',
+    quality: 'origin',
+    qualities: [{ code: '4k', height: 2160, enabled: false, reason: '格式暂不支持' }],
+  };
+  preview.open({ fid: 'vid-1', name: 'movie.mkv', size: 2048, secret: false }, 'mediaPlayback');
+  await new Promise(r => setTimeout(r, 15));
+  const sel = lastOverlay.panel.querySelector('.viewer-quality');
+  assert.equal(sel.options[0].value, 'origin');
+  assert.equal(sel.options[0].disabled, false);
+  assert.equal(sel.options[0].selected, true);
+  assert.equal(sel.options[0].textContent, '原画 · 直链播放');
+
+  // Clicking retry must pass quality: '' rather than locking onto nonexistent 'origin'
+  const retryBtn = lastOverlay.panel.querySelectorAll('button').find(b => b.getAttribute('aria-label') === '重新加载');
+  retryBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(openCalls.length, 2);
+  assert.equal(openCalls[1].quality, '', 'retry after direct-origin fallback must pass empty quality');
+
+  // Simulate playback succeeding (first() resets retryBudget), then network error -> auto ticket refresh twice across long playback
+  let video = lastOverlay.panel.querySelector('video');
+  video.onloadeddata();
+  video.currentTime = 120;
+  video.error = { code: 2 };
+  video.onerror();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(openCalls.length, 3, 'direct media network error must attempt ticket-refresh reload');
+
+  video = lastOverlay.panel.querySelector('video');
+  video.onloadeddata();
+  video.currentTime = 2400;
+  video.error = { code: 2 };
+  video.onerror();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(openCalls.length, 4, 'successful playback must reset retryBudget for subsequent ticket refreshes');
+  lastOverlay.close();
+});
+
 // Launch only a fresh project-specific headless browser profile, never the user's browser session.
 const browserPath=[process.env.QCK_BROWSER_PATH,process.env.CHROME_BIN,
   process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':null,
@@ -209,7 +675,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     return r.result.value;
   }
   async function until(expression, label) {
-    const expires = Date.now() + 5000;
+    const expires = Date.now() + 10000;
     while (!(await evaluate(expression))) {
       if (Date.now() >= expires) {
         const diag = await evaluate('(() => { const lw = document.getElementById("listwrap"); const row = document.querySelector(".row"); return { view: window.QKUI?.state?.view, items: window.QKUI?.state?.items?.length, scrollTop: lw?.scrollTop, scrollHeight: lw?.scrollHeight, clientHeight: lw?.clientHeight, firstFid: row?.dataset?.fid, rows: document.querySelectorAll(".row").length }; })()').catch(() => null);
@@ -219,8 +685,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     }
   }
   async function click(selector) {
-    await until('!!document.querySelector(' + JSON.stringify(selector) + ')', selector);
-    await evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');
+    const sel = JSON.stringify(selector);
+    await until(`(() => { const el = document.querySelector(${sel}); if (!el || !el.isConnected) return false; el.click(); return true; })()`, selector);
   }
   await cdp('Page.enable');
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -1562,6 +2028,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       fs.writeFileSync(path.join(screenshots, name + '.png'), Buffer.from(shot.data, 'base64'));
     }
 
+    try {
     await cdp('Emulation.setDeviceMetricsOverride', { width: 1200, height: 780, deviceScaleFactor: 1, mobile: false });
     await evaluate('document.documentElement.setAttribute("data-theme","light");__fixture.cloudToolsMode=true;__fixture.directoryMode=false;__fixture.deepMode=false;__fixture.navigationMode=false;__fixture.archivePwdRequired=true;__fixture.archiveConflictOnce=true;__fixture.recycleItems=[{recordId:"rec-1",fid:"rf-1",name:"旧报告.pdf",dir:false,ext:"pdf",size:524288,pdirFid:"0",pdirName:"全部文件",deletedAt:1763817600000,remainMs:7*86400000},{recordId:"rec-2",fid:"rf-2",name:"草稿目录",dir:true,ext:"",size:0,pdirFid:"folder-A",pdirName:"一级目录",deletedAt:1763817600000,remainMs:2*86400000}];QKUI.setView("files");QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
     await until('QKUI.state.items.length===4 && !QKUI.state.loading && !!document.querySelector(".row[data-fid=\\"folder-A\\"]")', 'cloud tools list loaded');
@@ -1660,8 +2127,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.querySelector(".overlay:not(.overlay-out) .tut-step-counter").textContent'), '4 / 4', 'reached final step 4/4');
     await click('.overlay:not(.overlay-out) #tut-btn-next');
     await until('!document.querySelector(".overlay:not(.overlay-out) .dlg-tutorial")', 'completed tutorial closes cleanly');
-
-    await evaluate('__fixture.cloudToolsMode=false;QKUI.setInspectorOpen(false);QKUI.setView("files")');
+    } finally {
+      await evaluate('__fixture.cloudToolsMode=false;QKUI.setInspectorOpen(false);QKUI.setView("files")').catch(() => {});
+    }
   });
 
   await t.test('folder delete auto-refreshes, recursive folder download preserves subdirs, and feedback history supports two-way replies', async (folderTests) => {
@@ -2587,6 +3055,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   });
 
   await t.test('macOS Overlay borderless titlebar: traffic-light clearance, banner avoidance, fullscreen collapse, narrow sidebar', async () => {
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp('Page.navigate', { url: new URL('?macOverlay=1', rendererUrl).href });
     await until('document.readyState === "complete" && location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
 
@@ -2740,6 +3209,259 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('document.querySelector(".dlg-linux-guide .linux-cmd-code")?.textContent.includes("packaging/aur/quark-drive-lite-bin")', 'Arch tab renders AUR command');
     await click('.dlg-linux-guide .dlg-foot .btn-primary');
     await until('!document.querySelector(".dlg.dlg-linux-guide")', 'linux guide wizard closed');
+  });
+
+  await t.test('audit regressions: UI-01..UI-05 and W1 unified settings bounds', async () => {
+    const setupCase = async (tag, mockFn) => {
+      await cdp('Page.navigate', { url: new URL('?auditCase=' + tag, rendererUrl).href });
+      await until('location.search === "?auditCase=' + tag + '" && window.QKUI && QKUI.state.loadedOnce && !QKUI.state.loading', 'audit case ' + tag);
+      await evaluate(`(() => {
+        const invoke = __TAURI__.core.invoke;
+        const fn = (${mockFn});
+        window.__auditProbes = [];
+        __TAURI__.core.invoke = async (cmd, req) => {
+          window.__auditProbes.push(req);
+          return fn(req.method, req.params, () => invoke(cmd, req));
+        };
+        QKUI.state.settings.shareLinksEnabled = true;
+      })()`);
+    };
+    const readToasts = () => evaluate('Array.from(document.querySelectorAll(".toast"), n => [n.className, n.querySelector(".toast-msg")?.textContent || ""])');
+
+    // UI-01: partial 501-item share.save keeps dialog open, narrows selection to remaining 1 item, polls accepted taskIds without fake ok toast
+    await setupCase('ui01', function mockUi01(m, p, next) {
+      if (m === 'share.detail') {
+        const offset = (p.page - 1) * 100;
+        const items = Array.from({ length: Math.min(501 - offset, 100) }, (_, i) => ({
+          fid: 'item-' + (offset + i), name: 'file-' + (offset + i) + '.txt', size: 12, dir: false, shareFidToken: 'tok-' + (offset + i)
+        }));
+        return { items, page: p.page, size: 100, total: 501, hasMore: p.page < 6 };
+      }
+      if (m === 'share.save') {
+        if (p.fidList.length === 501) {
+          return {
+            ok: false, partial: true, done: false, taskIds: ['share-t1'], batches: 1,
+            succeededIds: p.fidList.slice(0, 500), failedIds: p.fidList.slice(500), unprocessedIds: [],
+            error: { code: 'NETWORK', message: '第 2 批失败' }
+          };
+        }
+        return { ok: true, done: true, taskIds: [] };
+      }
+      if (m === 'fs.taskStatus') {
+        return (p.taskIds || []).map(id => ({ taskId: id, done: true, failed: false }));
+      }
+      return next();
+    });
+    await evaluate('QKUI.openShareImportModal("https://pan.quark.cn/s/shareDemo88")');
+    await until('!!document.querySelector(".share-row")', 'UI-01 share rows');
+    for (let i = 1; i <= 5; i++) {
+      await click('.share-more-wrap button');
+      await until('document.querySelectorAll(".share-row").length > ' + i * 100, 'UI-01 page ' + (i + 1));
+    }
+    await click('.share-sel-meta input');
+    await click('.share-footer-actions button:nth-child(2)');
+    await click('.dlg-picker .dlg-foot .btn-primary');
+    await until('__auditProbes.some(c => c.method === "share.save")', 'UI-01 save sent');
+    await until('__auditProbes.some(c => c.method === "fs.taskStatus" && c.params.taskIds?.includes("share-t1"))', 'UI-01 accepted task polled');
+    const ui01 = await evaluate('({ ok: QKUI.state.shareMetrics.shareSaveOk, dialog: !!document.querySelector(".dlg-share"), selText: document.querySelector(".share-sel-meta span")?.textContent || "" })');
+    const ui01Toasts = await readToasts();
+    assert.equal(ui01.ok, 0, 'UI-01: partial save must not increment shareSaveOk');
+    assert.equal(ui01.dialog, true, 'UI-01: partial save must keep share dialog open');
+    assert.ok(ui01.selText.includes('1'), 'UI-01: selection must narrow to remaining 1 item');
+    assert.ok(!ui01Toasts.some(([lvl, msg]) => lvl.includes('toast-ok') && (msg.includes('501') || msg.includes('外链保存完成'))), 'UI-01: must not emit misleading toast-ok');
+    assert.ok(ui01Toasts.some(([lvl, msg]) => lvl.includes('toast-warn') && msg.includes('500') && msg.includes('失败')), 'UI-01: must warn with accepted and failed counts');
+    // Retrying now should only submit the remaining 1 item, not the already-accepted 500
+    await click('.share-footer-actions button:nth-child(2)');
+    await click('.dlg-picker .dlg-foot .btn-primary');
+    await until('__auditProbes.filter(c => c.method === "share.save").length === 2', 'UI-01 retry save');
+    const retryFids = await evaluate('__auditProbes.filter(c => c.method === "share.save")[1].params.fidList');
+    assert.deepEqual(retryFids, ['item-500'], 'UI-01: retry must submit only the remaining failed item');
+
+    // UI-02: recycle unconfirmed & mixed batch (taskId completes while another batch is unconfirmed) must stay unconfirmed
+    await setupCase('ui02', function mockUi02(m, p, next) {
+      if (m === 'recycle.recover') return { done: false, unconfirmed: true };
+      if (m === 'recycle.remove') {
+        if (p.clearAll) return { done: false, unconfirmed: true };
+        return { done: false, unconfirmed: true, taskIds: ['mix-1'] };
+      }
+      if (m === 'fs.taskStatus') {
+        return (p.taskIds || []).map(id => ({ taskId: id, done: true, failed: false }));
+      }
+      return next();
+    });
+    await evaluate('QKUI.setView("recycle")');
+    await until('document.querySelectorAll(".recycle-row").length === 2', 'UI-02 recycle loaded');
+    // Select rec-1 so we can verify selection is preserved across unconfirmed ops
+    await click('.recycle-row[data-record-id="rec-1"] input[type="checkbox"]');
+    await click('.recycle-row[data-record-id="rec-1"] button[aria-label^="还原"]');
+    await until('__auditProbes.some(c => c.method === "recycle.recover") && !QKUI.state.recycle.loading', 'UI-02 recover done');
+    assert.equal(await evaluate('QKUI.state.recycle.selected.has("rec-1")'), true, 'UI-02: unconfirmed recover must preserve selection');
+    // Trigger mixed-batch remove (has taskId mix-1 + unconfirmed: true)
+    await click('#btn-recycle-remove');
+    await click('.overlay:not(.overlay-out) .dlg-foot .btn-danger');
+    await until('__auditProbes.some(c => c.method === "fs.taskStatus" && c.params.taskIds?.includes("mix-1")) && !QKUI.state.recycle.loading', 'UI-02 mixed batch polled');
+    assert.equal(await evaluate('QKUI.state.recycle.selected.has("rec-1")'), true, 'UI-02: mixed unconfirmed batch must preserve selection');
+    await click('#btn-recycle-clear');
+    await click('.overlay:not(.overlay-out) .dlg-foot .btn-danger');
+    await until('__auditProbes.some(c => c.method === "recycle.remove" && c.params.clearAll) && !QKUI.state.recycle.loading', 'UI-02 clear done');
+    const ui02Toasts = await readToasts();
+    assert.equal(await evaluate('document.querySelectorAll(".recycle-row").length'), 2, 'UI-02: rows remain intact when unconfirmed');
+    assert.ok(!ui02Toasts.some(([lvl, msg]) => lvl.includes('toast-ok') && /已还原|已清空|已彻底删除/.test(msg)), 'UI-02: unconfirmed recycle ops must never show toast-ok');
+    assert.ok(ui02Toasts.some(([lvl, msg]) => lvl.includes('toast-warn') && msg.includes('暂未收到云端确认')), 'UI-02: must show unconfirmed warning');
+
+    // UI-03: repeated share page with hasMore=true stops cleanly without infinite loop or duplicates,
+    // and overlapping pages + same-name distinct-FID files preserve hierarchy and distinct FIDs
+    await setupCase('ui03', function mockUi03(m, p, next) {
+      if (m === 'share.detail' && p.pdirFid === 'share-dir-1') {
+        const items = Array.from({ length: 10 }, (_, i) => ({
+          fid: 'sub-' + i, name: i < 2 ? 'same-name.txt' : ('sub-' + i + '.txt'), size: 120, dir: false, shareFidToken: 'tok-' + i
+        }));
+        // Always hasMore=true to verify no-progress guard breaks cleanly on page 2
+        return { items, page: p.page, size: 100, total: 200, hasMore: true };
+      }
+      return next();
+    });
+    await evaluate('QKUI.openShareImportModal("https://pan.quark.cn/s/shareDemo88")');
+    await until('!!document.querySelector(".share-row")', 'UI-03 share rows');
+    await click('.share-row:first-child input');
+    await click('.share-footer-actions .btn-primary');
+    await until('__auditProbes.some(c => c.method === "transfer.download")', 'UI-03 download submitted');
+    const ui03 = await evaluate(`(() => {
+      const dl = __auditProbes.filter(c => c.method === 'transfer.download');
+      const fids = dl.flatMap(c => c.params.fids);
+      const names = dl.flatMap(c => c.params.names);
+      const detailCalls = __auditProbes.filter(c => c.method === 'share.detail' && c.params.pdirFid === 'share-dir-1').length;
+      return { fidsLen: fids.length, uniqueLen: new Set(fids).size, sameNames: names.filter(n => n === 'same-name.txt').length, detailCalls, err: document.querySelector('.dlg-share .dlg-error')?.textContent || '' };
+    })()`);
+    assert.equal(ui03.detailCalls, 2, 'UI-03: repeated page with hasMore=true must stop after page 2');
+    assert.equal(ui03.fidsLen, 10, 'UI-03: must submit deduplicated 10 files');
+    assert.equal(ui03.uniqueLen, 10, 'UI-03: submitted FIDs must be unique');
+    assert.equal(ui03.sameNames, 2, 'UI-03: same-name files with different FIDs must both be preserved');
+    assert.ok(ui03.err.includes('不完整'), 'UI-03: must surface incomplete-listing warning');
+
+    // UI-05: partial detailed folder upload reports enqueued + failed + skipped separately and never shows toast-ok;
+    // full failure in detailed response shows toast-error
+    await setupCase('ui05', function mockUi05(m, p, next) {
+      if (m === 'transfer.upload' && p.detailed) {
+        if (window.__ui05Mode === 'fullFail') {
+          return { taskIds: [], createdDirs: 0, totalDirs: 1, pdirFid: p.pdirFid, fileCount: 0, skippedCount: 0, partial: true, ok: false, failedCount: 4, error: { code: 'NETWORK', message: '创建根目录失败' } };
+        }
+        __fixture.tasks = [{ id: 'u5-a', kind: 'upload', status: 'pending', name: 'a.txt', size: 10, transferred: 0, speed: 0, createdAt: 1 }];
+        return {
+          taskIds: ['u5-a'], createdDirs: 1, reusedDirs: 0, totalDirs: 2, pdirFid: p.pdirFid, fileCount: 1,
+          skippedCount: 1, skippedSpecialCount: 1, skippedItems: [{ name: 'link.lnk' }],
+          partial: true, failedCount: 3, error: { code: 'NETWORK', message: '创建子目录失败' }
+        };
+      }
+      return next();
+    });
+    await click('#btn-upload-dir');
+    await until('__auditProbes.some(c => c.method === "transfer.upload" && c.params.detailed) && QKUI.state.view === "transfers"', 'UI-05 partial upload');
+    const ui05Toasts = await readToasts();
+    assert.ok(!ui05Toasts.some(([lvl]) => lvl.includes('toast-ok')), 'UI-05: partial upload must not show toast-ok');
+    assert.ok(ui05Toasts.some(([lvl, msg]) => lvl.includes('toast-warn') && msg.includes('1') && msg.includes('3') && msg.includes('创建子目录失败')), 'UI-05: must report enqueued and failed counts plus error');
+    assert.ok(ui05Toasts.some(([lvl, msg]) => lvl.includes('toast-warn') && msg.includes('已跳过 1')), 'UI-05: must distinguish skippedCount from failedCount');
+    await evaluate('window.__ui05Mode = "fullFail"; QKUI.setView("files"); document.getElementById("toasts").innerHTML = "";');
+    await click('#btn-upload-dir');
+    await until('__auditProbes.filter(c => c.method === "transfer.upload").length === 2', 'UI-05 full failure upload');
+    const ui05FailToasts = await readToasts();
+    assert.ok(ui05FailToasts.some(([lvl, msg]) => lvl.includes('toast-error') && msg.includes('4') && msg.includes('创建根目录失败')), 'UI-05: full failure must show toast-error');
+
+    // W1: unified hard bounds in UI (downloadConcurrency max 16, uploadPartConcurrency max 32, downloadParallel max 64, metadata timeout 0..600)
+    await setupCase('w1', function mockW1(m, p, next) {
+      if (m === 'settings.set') {
+        Object.assign(__fixture.settings, p);
+        if (window.__w1ClampDownloadConc && typeof p.downloadConcurrency === 'number') {
+          __fixture.settings.downloadConcurrency = 8;
+        }
+        return structuredClone(__fixture.settings);
+      }
+      return next();
+    });
+    await evaluate('QKUI.setView("settings")');
+    await until('QKUI.state.view === "settings"', 'W1 settings view');
+    const w1State = await evaluate(`(async () => {
+      const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        el.value = String(val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const strat = document.getElementById('set-down-strategy');
+      strat.value = 'parallel';
+      strat.dispatchEvent(new Event('change', { bubbles: true }));
+      setVal('set-down-conc', 12);
+      setVal('set-up-part', 24);
+      setVal('set-down-parallel', 48);
+      setVal('set-metadata-timeout', 90);
+      await new Promise(r => setTimeout(r, 80));
+      const snap = {
+        downConc: document.getElementById('set-down-conc').value,
+        downConcMax: document.getElementById('set-down-conc').max,
+        downConcOverflow: document.getElementById('set-down-conc').validity.rangeOverflow,
+        upPart: document.getElementById('set-up-part').value,
+        downParallel: document.getElementById('set-down-parallel').value,
+        metaTimeout: document.getElementById('set-metadata-timeout').value,
+        metaTimeoutMax: document.getElementById('set-metadata-timeout').max,
+        perfWarnHidden: document.getElementById('set-perf-warn').hidden,
+      };
+      // Also verify 0 remains valid for backgroundMetadataTimeoutSeconds
+      setVal('set-metadata-timeout', 0);
+      await new Promise(r => setTimeout(r, 50));
+      snap.metaZero = QKUI.state.settings.backgroundMetadataTimeoutSeconds;
+      // Verify backend clamping reflects returned value in DOM
+      window.__w1ClampDownloadConc = true;
+      setVal('set-down-conc', 14);
+      await new Promise(r => setTimeout(r, 50));
+      snap.clampedDom = document.getElementById('set-down-conc').value;
+      return snap;
+    })()`);
+    assert.equal(w1State.downConc, '12');
+    assert.equal(w1State.downConcMax, '16');
+    assert.equal(w1State.downConcOverflow, false, 'W1: set-down-conc=12 must not trigger rangeOverflow');
+    assert.equal(w1State.upPart, '24');
+    assert.equal(w1State.downParallel, '48');
+    assert.equal(w1State.metaTimeout, '90');
+    assert.equal(w1State.metaTimeoutMax, '600');
+    assert.equal(w1State.perfWarnHidden, false, 'W1: soft perf warning must show above suggested thresholds');
+    assert.equal(w1State.metaZero, 0, 'W1: metadata timeout 0 must remain valid');
+    assert.equal(w1State.clampedDom, '8', 'W1: backend-clamped value must sync back into DOM');
+
+    // UI-04: web-bridge syncCursorTip retries transient init failure and blocks /api/rpc if init keeps failing
+    const webBridgeSrc = fs.readFileSync(path.resolve(__dirname, '../src/renderer/web-bridge.js'), 'utf8');
+    for (const mode of ['failOnce', 'failAlways']) {
+      await cdp('Page.navigate', { url: 'about:blank' });
+      await until('location.href === "about:blank" && document.readyState === "complete" && !window.__QDL_WEB_BRIDGE__', 'UI-04 blank ' + mode);
+      await evaluate(`(() => {
+        window.__wbEvents = [];
+        window.__wbCalls = [];
+        window.__wbErr = null;
+        let sent = false;
+        let failLeft = ${mode === 'failOnce' ? 1 : 99};
+        window.fetch = async (url) => {
+          window.__wbCalls.push(url);
+          if (url.includes('init=1') && failLeft > 0) { failLeft -= 1; throw new Error('transient network failure'); }
+          if (url === '/api/rpc') { sent = true; return Response.json({ result: { turnId: 't-u4', reply: 'ok' } }); }
+          if (url.includes('init=1')) return Response.json({ after: sent ? 11 : 10, chat: [] });
+          return Response.json({ after: 11, chat: (sent && url.includes('after=10&')) ? [{ type: 'tool_start', turnId: 't-u4' }] : [] });
+        };
+      })()`);
+      await evaluate(webBridgeSrc);
+      await evaluate(`(async () => {
+        await __QDL_WEB_BRIDGE__.event.listen('qk:chat-event', e => window.__wbEvents.push(e.payload.type));
+        try { await __QDL_WEB_BRIDGE__.core.invoke('qk_call', { method: 'chat.send', params: { text: 'hello' } }); }
+        catch (e) { window.__wbErr = e && e.code || String(e); }
+      })()`);
+      await sleep(480);
+      const wb = await evaluate('({ events: window.__wbEvents, calls: window.__wbCalls, err: window.__wbErr })');
+      if (mode === 'failOnce') {
+        assert.deepEqual(wb.events, ['tool_start'], 'UI-04 failOnce: must deliver tool_start exactly once');
+        assert.equal(wb.calls.filter(u => u === '/api/rpc').length, 1, 'UI-04 failOnce: must call /api/rpc once');
+      } else {
+        assert.equal(wb.calls.includes('/api/rpc'), false, 'UI-04 failAlways: must NOT call /api/rpc when cursor init never succeeds');
+        assert.ok(wb.err, 'UI-04 failAlways: must surface retryable error');
+      }
+    }
   });
 
 });

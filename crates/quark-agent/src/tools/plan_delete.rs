@@ -238,6 +238,7 @@ impl QuarkTools {
         // 生成条目
         let mut entries: Vec<Value> = Vec::new();
         let mut new_dirs: Vec<String> = Vec::new();
+        let mut planned_targets: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut conflict_check_complete = true;
         for f in &files {
             let group = group_of(f, &by, &group_rules);
@@ -271,6 +272,14 @@ impl QuarkTools {
                     conflict_check_complete = false;
                     item_conflict_incomplete = true;
                 }
+            }
+            let target_bucket = if !to_fid.is_empty() {
+                to_fid.clone()
+            } else {
+                format!("dir:{target_parent}:{group}")
+            };
+            if !name.is_empty() && !planned_targets.insert((target_bucket, name.to_string())) {
+                conflict = true;
             }
             if to_fid.is_empty() && !new_dirs.contains(&group) {
                 new_dirs.push(group.clone());
@@ -385,6 +394,7 @@ impl QuarkTools {
             .to_string();
         let mut new_dir_parent_verified = false;
         let mut created_dirs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut moved_targets: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut results: Vec<Value> = Vec::new();
         let mut counters = json!({"success":0,"accepted":0,"failed":0,"skipped":0,"unknown":0,"total": plan.entries.len()});
         let mut stopped = false;
@@ -405,6 +415,14 @@ impl QuarkTools {
                 counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
                 continue;
             }
+            if env.scope.remote_roots.iter().any(|r| r == &entry.fid) {
+                results.push(json!({"index": entry.index, "fid": entry.fid, "status": "skipped", "reason": "不能直接移动授权根目录本身"}));
+                counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
+                if stop_on_error {
+                    stopped = true;
+                }
+                continue;
+            }
             // 执行前重新核对当前归属（不是计划生成时的 fromFid：条目可能已被移出或改位置）
             let info = match env.safe_info(&entry.fid).await {
                 Ok(v) => v,
@@ -417,6 +435,19 @@ impl QuarkTools {
                     continue;
                 }
             };
+            if info.get("_approximate").and_then(Value::as_bool) == Some(true) {
+                results.push(json!({
+                    "index": entry.index,
+                    "fid": entry.fid,
+                    "status": "unknown",
+                    "reason": "无法从服务端实时确认条目位置（仅命中本地近似缓存），已跳过执行",
+                }));
+                counters["unknown"] = json!(counters["unknown"].as_i64().unwrap_or(0) + 1);
+                if stop_on_error {
+                    stopped = true;
+                }
+                continue;
+            }
             let current_parent = info
                 .get("pdirFid")
                 .and_then(|v| v.as_str())
@@ -531,6 +562,14 @@ impl QuarkTools {
                 continue;
             }
             if !allow_conflict {
+                if moved_targets.contains(&(to_fid.clone(), entry.name.clone())) {
+                    results.push(json!({"index": entry.index, "fid": entry.fid, "status": "skipped", "reason": "本批计划已向目标目录移入同名文件，默认跳过"}));
+                    counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
+                    if stop_on_error {
+                        stopped = true;
+                    }
+                    continue;
+                }
                 let live_c = env.find_name_conflict(&to_fid, &entry.name, Some(&entry.fid)).await;
                 if live_c.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) {
                     results.push(json!({"index": entry.index, "fid": entry.fid, "status": "skipped", "reason": "目标目录已存在同名冲突，默认跳过"}));
@@ -554,6 +593,11 @@ impl QuarkTools {
                 .core_call(env.generation, "fs.move", &json!({"fids":[entry.fid.clone()], "toFid": to_fid})).await
             {
                 Ok(accepted) => {
+                    moved_targets.insert((to_fid.clone(), entry.name.clone()));
+                    env.invalidate_list_cache(&to_fid);
+                    if !current_parent.is_empty() {
+                        env.invalidate_list_cache(&current_parent);
+                    }
                     results.push(json!({
                         "index": entry.index, "fid": entry.fid, "status": "accepted",
                         "to_fid": to_fid,
@@ -619,7 +663,9 @@ impl QuarkTools {
         if fids.len() > 50 {
             return Err(AgentToolError::new(AgentError::Limit, "单次最多删除 50 个条目"));
         }
-        env.assert_many_remote_in_scope(&fids).await?;
+        for fid in &fids {
+            env.assert_remote_strict_descendant(fid, "删除").await?;
+        }
         // 当前真实状态（名称用于确认；fail-closed）
         let mut current: Vec<(String, String, bool)> = Vec::new();
         for fid in &fids {
@@ -776,6 +822,17 @@ pub(super) fn file_hex_digest(path: &std::path::Path, kind: &str) -> Option<Stri
         }
         _ => None,
     }
+}
+
+/// 在阻塞线程池执行缓存下载一致性校验，避免 `file_hex_digest` 阻塞 Tokio 工作线程。
+pub(super) async fn is_cached_download_fresh_async(
+    real: std::path::PathBuf,
+    info: Value,
+    task: Value,
+) -> (bool, bool) {
+    tokio::task::spawn_blocking(move || is_cached_download_fresh(&real, &info, &task))
+        .await
+        .unwrap_or((false, false))
 }
 
 /// 校验已缓存下载文件是否仍与云端当前版本一致且未被本地修改（A09）。

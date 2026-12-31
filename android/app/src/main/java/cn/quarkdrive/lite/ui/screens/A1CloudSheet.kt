@@ -23,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import cn.quarkdrive.lite.bridge.QuarkApiException
 import cn.quarkdrive.lite.bridge.QuarkNativeBridge
 import cn.quarkdrive.lite.data.DriveFile
 import cn.quarkdrive.lite.data.Formatters
@@ -124,7 +125,25 @@ internal fun A1CloudSheet(
             try { block() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                note = if (secret) "暂时无法打开，请检查密码、网络和账号状态" else e.message ?: "请求失败，请重试"
+                if (secret && e is QuarkApiException) {
+                    when (e.code) {
+                        "SECRET_NOT_SET" -> note = e.message?.takeIf { it.isNotBlank() }
+                            ?: "当前账号尚未设置隐私空间密码，请先在夸克网盘开启隐私空间"
+                        "RATE_LIMIT" -> note = e.message?.takeIf { it.isNotBlank() }
+                            ?: "隐私空间密码输错次数过多，请稍后再试"
+                        "SECRET_LOCKED" -> {
+                            unlocked = false
+                            folders = emptyList()
+                            rows = emptyList()
+                            note = e.message?.takeIf { it.isNotBlank() }
+                                ?: "隐私空间已锁定，请重新输入隐私密码解锁"
+                        }
+                        else -> note = e.message?.takeIf { it.isNotBlank() }
+                            ?: "暂时无法打开，请检查密码、网络和账号状态"
+                    }
+                } else {
+                    note = if (secret) "暂时无法打开，请检查密码、网络和账号状态" else e.message ?: "请求失败，请重试"
+                }
             } finally { busy = false }
         }
     }
@@ -155,9 +174,21 @@ internal fun A1CloudSheet(
         meta = result
         if (rows.isEmpty() && key != "folderLayout") note = "暂无记录"
     }
+    fun close() {
+        input = ""
+        parsed = null
+        rows = emptyList()
+        dismiss()
+    }
     fun showItem(item: DriveFile) {
         if (secret) {
-            if (item.isDir) runRequest { folders = folders + item; load() }
+            when {
+                item.isDir -> runRequest { folders = folders + item; load() }
+                item.isPreviewable -> {
+                    vm.openPreview(item.copy(secret = true))
+                    close()
+                }
+            }
             return
         }
         dismiss()
@@ -167,12 +198,6 @@ internal fun A1CloudSheet(
             else -> { onFiles(); vm.openFileDetail(item) }
         }
     }
-    fun close() {
-        input = ""
-        parsed = null
-        rows = emptyList()
-        dismiss()
-    }
     if (secret) {
         DisposableEffect(owner) {
             val observer = LifecycleEventObserver { _, event ->
@@ -181,11 +206,14 @@ internal fun A1CloudSheet(
             owner.lifecycle.addObserver(observer)
             onDispose {
                 owner.lifecycle.removeObserver(observer)
-                // A native login may finish after UI cancellation. Wait for it before dropping the token.
+                // A native login may finish after UI cancellation. Wait for it before dropping the token,
+                // unless we are transitioning directly into a secret PreviewOverlay (which owns locking).
                 val pending = operation
                 pending?.cancel()
-                owner.lifecycleScope.launch(NonCancellable) {
-                    vaultAccess.withLock { runCatching { QuarkNativeBridge.callObject("secret.lock") } }
+                if (!vm.hasActiveOrPendingSecretPreview()) {
+                    owner.lifecycleScope.launch(NonCancellable) {
+                        vaultAccess.withLock { runCatching { QuarkNativeBridge.callObject("secret.lock") } }
+                    }
                 }
             }
         }
@@ -193,10 +221,23 @@ internal fun A1CloudSheet(
     LaunchedEffect(key) {
         if (!secret && key !in setOf("contentSearch", "docConvert", "duplicateFinder")) runRequest { load() }
     }
-    Dialog(onDismissRequest = ::close, properties = DialogProperties(
-        usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
-        securePolicy = if (secret) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
-    )) {
+    Dialog(
+        onDismissRequest = {
+            if (secret && unlocked && folders.isNotEmpty()) {
+                if (!busy) runRequest { folders = folders.dropLast(1); load() }
+            } else {
+                close()
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            securePolicy = if (secret) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+        ),
+    ) {
+        BackHandler(enabled = secret && unlocked && folders.isNotEmpty()) {
+            if (!busy) runRequest { folders = folders.dropLast(1); load() }
+        }
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 18.dp)) {
                 Row(Modifier.heightIn(min = 58.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -412,7 +453,7 @@ internal fun A1CloudSheet(
                                         load()
                                     }
                                 }) { Text("取消固定") }
-                                if (!secret || item.isDir) TextButton(enabled = !busy, onClick = { showItem(item) }) { Text("打开") }
+                                if (!secret || item.isDir || item.isPreviewable) TextButton(enabled = !busy, onClick = { showItem(item) }) { Text("打开") }
                             }
                         }
                     }

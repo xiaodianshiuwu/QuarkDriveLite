@@ -82,8 +82,8 @@ window.QDLFeatureFactories.ai = function (context, signal) {
 
   function bindEvents() {
     // Agent 接入
-    if (el.agentBtnEnable) el.agentBtnEnable.addEventListener('click', agentToggle);
-    if (el.agentBtnDisable) el.agentBtnDisable.addEventListener('click', agentToggle);
+    if (el.agentBtnEnable) el.agentBtnEnable.addEventListener('click', function () { agentSetEnabled(true); });
+    if (el.agentBtnDisable) el.agentBtnDisable.addEventListener('click', function () { agentSetEnabled(false); });
     if (el.agentBtnRotate) el.agentBtnRotate.addEventListener('click', agentRotate);
     if (el.agentScopeSeg) el.agentScopeSeg.addEventListener('click', function (e) {
       var b = e.target.closest ? e.target.closest('.seg') : null;
@@ -582,11 +582,12 @@ window.QDLFeatureFactories.ai = function (context, signal) {
     await loadAgentMcp();
   }
 
-  async function agentToggle() {
+  async function agentSetEnabled(wantEnabled) {
     var ag = agentOf();
     var st = ag.status;
     if (!agentBridgeReady() || !st) { toast('warn', '尚未读取到 Agent 接入状态'); return; }
-    if (st.enabled) {
+    if (!wantEnabled) {
+      if (!st.enabled) return;
       var okDisable = await agentConfirm({
         operation: 'agent_disable',
         title: '停用 Agent 接入',
@@ -603,6 +604,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
         reportError(err, '停用 Agent 接入失败');
       }
     } else {
+      if (st.running) return;
       try {
         // 授权范围已保存在主进程配置里，这里不重复提交，避免用渲染层的旧快照覆盖刚改过的范围
         await API.agent.enable({});
@@ -1276,6 +1278,7 @@ window.QDLFeatureFactories.ai = function (context, signal) {
     var evTurnId = asText(ev.turnId);
     if (evTurnId && isCompletedTurn(ag, evTurnId)) return;
     if (!ag.sending && !ag.round) return;
+    if (evTurnId && !ag.activeTurnId && ag.sending) ag.activeTurnId = evTurnId;
     if (evTurnId && ag.activeTurnId && evTurnId !== ag.activeTurnId) return;
     var type = asText(ev.type);
 

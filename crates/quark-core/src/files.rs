@@ -392,7 +392,9 @@ pub(crate) fn file_item(raw: &Value) -> Value {
     };
     let raw_size = if dir {
         Some(0)
-    } else if raw.get("sizeKnown") == Some(&Value::Bool(false)) {
+    } else if raw.get("sizeKnown") == Some(&Value::Bool(false))
+        || raw.get("size_known") == Some(&Value::Bool(false))
+    {
         None
     } else {
         let size_val = raw
@@ -886,6 +888,7 @@ impl Core {
         ];
         let path = if search {
             query.push(("q", required(&params["keyword"], "搜索关键字")?));
+            query.push(("_is_hl", "1".into()));
             if let Some(sort) = params["sort"].as_str().filter(|s| !s.is_empty()) {
                 query.push(("_sort", sort.to_owned()));
             }
@@ -910,6 +913,7 @@ impl Core {
                 ),
                 ("fetch_all_file", "1".into()),
                 ("fetch_risk_file_name", "1".into()),
+                ("kkkk", "1".into()),
             ]);
             "/1/clouddrive/file/sort"
         };
@@ -1038,7 +1042,7 @@ impl Core {
                 let sort = params["sort"].as_str().unwrap_or("updated_at:desc").trim_start_matches("file_type:asc,");
                 let env = self.get_in_session(generation,"/1/clouddrive/file/category",&[
                     ("cat",category.into()),("_page",page.to_string()),("_size",size.to_string()),
-                    ("_fetch_total","1".into()),("_sort",sort.into())
+                    ("_fetch_total","1".into()),("_sort",sort.into()),("kkkk","1".into())
                 ]).await?;
                 if !env["data"]["list"].is_array(){return Err(Error::new("SERVER","分类列表暂时不可用"));}
                 Ok(page_result(&env,page,size))
@@ -1046,27 +1050,19 @@ impl Core {
             "fs.search"=>self.file_page(generation,&params,true).await,
             "fs.info"=>{
                 let fid=required(if params.is_string(){&params}else{&params["fid"]},"文件 fid")?;
-                let env=self.get_in_session(generation,"/1/clouddrive/file/info",&[("fid",fid),("_fetch_full_path","1".into()),("need_profile_tags","1".into()),("kkkk","1".into())]).await?;
+                let env=self.get_in_session(generation,"/1/clouddrive/file/info",&[("fid",fid),("_fetch_full_path","1".into()),("need_profile_tags","1".into()),("fetch_risk_file_name","1".into()),("kkkk","1".into())]).await?;
                 record(&env).map(file_item).ok_or_else(||Error::new("NOT_FOUND","未找到该文件，可能已被删除或移动"))
             }
             "fs.crumbs"=>{
                 let fid=if params.is_string(){text(&params)}else{text(&params["fid"])};
                 let root=json!([{"fid":"0","name":"全部文件"}]);if fid.is_empty()||fid=="0"{return Ok(root);}
-                let primary = match self.get_in_session(generation,"/1/clouddrive/file/info/path_list",&[("fid",fid.clone())]).await {
-                    Ok(env)=>parse_crumbs(&env),
-                    Err(e) if e.code=="NEED_LOGIN"||e.code=="ABORTED"=>return Err(e),
-                    Err(_)=>Vec::new(),
-                };
-                if primary.len() > 1 {
-                    return Ok(json!(primary));
-                }
-                match self.get_in_session(generation,"/1/clouddrive/file/info",&[("fid",fid.clone()),("_fetch_full_path","1".into()),("need_profile_tags","1".into()),("kkkk","1".into())]).await {
+                match self.get_in_session(generation,"/1/clouddrive/file/info",&[("fid",fid.clone()),("_fetch_full_path","1".into()),("need_profile_tags","1".into()),("fetch_risk_file_name","1".into()),("kkkk","1".into())]).await {
                     Ok(env)=>{
-                        let fallback = parse_crumbs_from_info(&env, &fid);
-                        Ok(if fallback.is_empty(){root}else{json!(fallback)})
+                        let crumbs = parse_crumbs_from_info(&env, &fid);
+                        Ok(if crumbs.is_empty(){root}else{json!(crumbs)})
                     }
                     Err(e) if e.code=="NEED_LOGIN"||e.code=="ABORTED"=>Err(e),
-                    Err(_)=>Ok(if primary.is_empty(){root}else{json!(primary)})
+                    Err(_)=>Ok(root)
                 }
             }
             "fs.mkdir"=>accepted_checked(&self.post_in_session(generation,"/1/clouddrive/file",json!({"pdir_fid":params["pdirFid"].as_str().filter(|s|!s.is_empty()).unwrap_or("0"),"file_name":required(&params["name"],"文件夹名称")?,"dir_path":"","dir_init_lock":false})).await?),
@@ -1075,7 +1071,7 @@ impl Core {
                 let to_fid = required(&params["toFid"], "目标目录 fid")?;
                 let fids = unique_ids(&params["fids"])?;
                 self.post_chunked_accepted(generation, "/1/clouddrive/file/move", &fids, |chunk| {
-                    json!({"action_type": 1, "to_pdir_fid": to_fid, "filelist": chunk, "exclude_fids": []})
+                    json!({"action_type": 1, "to_pdir_fid": to_fid, "filelist": chunk, "exclude_fids": [], "lock_concurr_op": 1})
                 })
                 .await
             }
@@ -1090,7 +1086,7 @@ impl Core {
             "fs.remove" => {
                 let fids = unique_ids(&params["fids"])?;
                 self.post_chunked_accepted(generation, "/1/clouddrive/file/delete", &fids, |chunk| {
-                    json!({"action_type": 2, "filelist": chunk, "exclude_fids": []})
+                    json!({"action_type": 2, "filelist": chunk, "exclude_fids": [], "lock_concurr_op": 1})
                 })
                 .await
             }
@@ -1359,7 +1355,7 @@ impl Core {
                     generation,
                     "/1/clouddrive/file/recycle/recover",
                     &record_list,
-                    |chunk| json!({"select_mode": 2, "record_list": chunk}),
+                    |chunk| json!({"select_mode": 2, "record_list": chunk, "lock_concurr_op": 1}),
                 )
                 .await
             }
@@ -1760,9 +1756,15 @@ mod tests {
         assert_eq!(multi["taskId"], "t1");
         assert_eq!(multi["taskIds"], json!(["t1", "t2"]));
 
-        // D13: explicit sizeKnown:false is never upgraded to true; file_size:0 is preserved as sizeKnown:true
+        // D13 & T3: explicit sizeKnown/size_known:false or omitted size is never upgraded to true;
+        // file_size:0 is preserved as sizeKnown:true.
         let explicit_unknown = file_item(&json!({"fid": "f2", "file_name": "u.bin", "dir": false, "size": 0, "sizeKnown": false}));
         assert_eq!(explicit_unknown["sizeKnown"], false);
+        let explicit_snake_unknown = file_item(&json!({"fid": "f2b", "file_name": "u2.bin", "dir": false, "size": 0, "size_known": false}));
+        assert_eq!(explicit_snake_unknown["sizeKnown"], false);
+        let omitted_size_info = file_item(&json!({"fid": "f2c", "file_name": "empty.bin", "sizeKnown": false}));
+        assert_eq!(omitted_size_info["size"], 0);
+        assert_eq!(omitted_size_info["sizeKnown"], false);
         let alt_zero = file_item(&json!({"fid": "f3", "file_name": "z.txt", "dir": false, "file_size": 0}));
         assert_eq!(alt_zero["size"], 0);
         assert_eq!(alt_zero["sizeKnown"], true);

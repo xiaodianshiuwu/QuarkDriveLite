@@ -837,6 +837,9 @@ impl AgentGateway {
 
     /// 接受一条新连接（池检查 → 注册 → spawn 连接任务）。
     fn attach<S:BridgeIo+'static>(me:&StdArc<Self>,stream:S) {
+        if !me.shared.running.load(Ordering::SeqCst) {
+            return;
+        }
         let conn_id = me.shared.next_conn.fetch_add(1, Ordering::SeqCst);
         // 总连接位已满：新连接不可能再认证成功（认证还要再占一个位置），立即断开。
         {
@@ -858,6 +861,13 @@ impl AgentGateway {
         let this = me.clone();
         let task = tokio::spawn(async move { this.run_connection(Box::new(stream), conn_id, closed_for_conn).await });
         let mut aborts = lock_unpoisoned(&me.shared.conn_aborts);
+        // 持 conn_aborts 锁复检 running：消除 attach() 与 stop() 之间的竞态，避免 stop 漏掉刚接受的连接。
+        if !me.shared.running.load(Ordering::SeqCst) {
+            task.abort();
+            drop(aborts);
+            me.shared.release(conn_id);
+            return;
+        }
         if !closed.load(Ordering::SeqCst) {
             aborts.insert(conn_id, task.abort_handle());
         }
@@ -899,6 +909,13 @@ impl AgentGateway {
         // 冲突需要约 9.2e18 次连接（实际不可达）。
         {
             let mut aborts = lock_unpoisoned(&self.shared.conn_aborts);
+            if !self.shared.running.load(Ordering::SeqCst) {
+                worker.abort();
+                drop(aborts);
+                closed.store(true, Ordering::SeqCst);
+                self.shared.release(conn_id);
+                return;
+            }
             if !closed.load(Ordering::SeqCst) {
                 aborts.insert(u64::MAX - conn_id, worker.abort_handle());
             }

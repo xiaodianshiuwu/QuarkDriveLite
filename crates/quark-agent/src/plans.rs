@@ -269,6 +269,23 @@ impl PlanStore {
         Ok(plan.snapshot())
     }
 
+    /// 读取计划涉及的源目录与目标父目录，供 get_plan 返回前校验当前授权范围。
+    pub fn scope_fids(&self, plan_id: &str) -> Result<(String, Option<String>), AgentToolError> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plan = inner
+            .map
+            .get(plan_id)
+            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        let target_parent = plan
+            .rules
+            .get("target_parent_fid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != plan.root_fid)
+            .map(ToOwned::to_owned);
+        Ok((plan.root_fid.clone(), target_parent))
+    }
+
     /// 分页读取计划快照（A02：大整理计划按 offset/limit 分片读取条目，始终保留完整元信息）。
     pub fn get_paged(&self, plan_id: &str, offset: usize, limit: usize) -> Result<Value, AgentToolError> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

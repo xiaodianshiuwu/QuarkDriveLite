@@ -4,7 +4,7 @@
 window.QDLFeatureFactories.library = function (ctx, signal) {
   const { API, h, openOverlay, fmtTime, fmtSize, copyText, toast, state, openItem, previewKey, previewType,
     navigate, resetLayout, toolNames, currentDirName, confirmDialog,
-    pickDirDialog, reloadCurrent, openShareImportModal } = ctx;
+    pickDirDialog, reloadCurrent, openShareImportModal, sameAccountSession, awaitTask, invalidateDirCache } = ctx;
   const request = (action, args) => API.fs.library(Object.assign({ action }, args));
   function button(parent, text, fn, cls) {
     const b = h('button', cls || 'btn btn-sm', text);
@@ -206,17 +206,37 @@ window.QDLFeatureFactories.library = function (ctx, signal) {
                   }, 'btn btn-sm btn-primary');
                 }
                 button(line, '移出隐私空间', async () => {
+                  const writeAccount = state.account;
                   let destFid = '0';
                   if (pickDirDialog) {
                     const picked = await pickDirDialog({ title: '选择移出到的普通目录', confirmText: '移出到此处' });
                     if (picked === null || picked === undefined || !valid()) return;
+                    if (sameAccountSession && !sameAccountSession(writeAccount)) return;
                     destFid = String(picked);
                   }
-                  const moved = await API.secret.move({ fids: [String(it.fid)], direction: 'out', toPdirFid: destFid });
-                  if (!valid()) return;
-                  toast('ok', moved && moved.done ? '已移出到普通网盘' : '已提交移出任务');
-                  line.remove();
-                  if (reloadCurrent) reloadCurrent();
+                  const moved = await API.secret.move({
+                    _expectedSessionGeneration: writeAccount && writeAccount.sessionGeneration,
+                    fids: [String(it.fid)],
+                    direction: 'out',
+                    toPdirFid: destFid
+                  });
+                  if (!valid() || (sameAccountSession && !sameAccountSession(writeAccount))) return;
+                  if (invalidateDirCache) invalidateDirCache(destFid);
+                  const partial = !!(moved && (moved.partial === true || moved.ok === false));
+                  if (partial) {
+                    const okIds = Array.isArray(moved.succeededIds) ? moved.succeededIds.map(String) : [];
+                    const detail = moved.error && moved.error.message ? ('（' + moved.error.message + '）') : '';
+                    toast('warn', '移出隐私空间部分完成：成功 ' + okIds.length + ' 项' + detail);
+                    if (okIds.includes(String(it.fid))) line.remove();
+                  } else {
+                    toast('ok', moved && moved.done ? '已移出到普通网盘' : '已提交移出任务');
+                    line.remove();
+                  }
+                  if (awaitTask) {
+                    await awaitTask(moved, '移出隐私空间', destFid, undefined, { partial: partial });
+                  } else if (reloadCurrent) {
+                    reloadCurrent();
+                  }
                 });
               }
               const shown = list.children.length;

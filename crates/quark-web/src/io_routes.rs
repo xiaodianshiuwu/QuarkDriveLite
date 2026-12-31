@@ -11,8 +11,10 @@ use std::{
     time::Duration,
 };
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
+
+const UPLOAD_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn private_options() -> std::fs::OpenOptions {
     #[cfg_attr(not(unix), allow(unused_mut))]
@@ -218,11 +220,18 @@ impl Drop for ActiveBatchGuard<'_> {
         if remaining == 0 && self.state.is_batch_aborted(&self.batch_id) {
             let batch_dir = self.state.uploads.join(&self.batch_id);
             let referenced = self.state.transfers.referenced_upload_paths();
-            if std::fs::symlink_metadata(&batch_dir)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-                && !referenced.iter().any(|p| p.starts_with(&batch_dir))
-            {
-                let _ = std::fs::remove_dir_all(&batch_dir);
+            let cleanup = move || {
+                if std::fs::symlink_metadata(&batch_dir)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                    && !referenced.iter().any(|p| p.starts_with(&batch_dir))
+                {
+                    let _ = std::fs::remove_dir_all(&batch_dir);
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
+            } else {
+                cleanup();
             }
         }
     }
@@ -276,6 +285,15 @@ pub(crate) async fn upload(
     if rel_segments.is_none() && fallback_name.is_none() {
         return Err(Error::new("INVALID_ARG", "文件名无效"));
     }
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|content_len| content_len > state.max_upload_bytes)
+    {
+        return Err(Error::new("PAYLOAD_TOO_LARGE", "上传文件大小超出服务端上限"));
+    }
     // Never hold `state.account.read().await` across HTTP body streaming (G02):
     // capture the session generation and register the active upload batch under a brief lock.
     let session_gen = {
@@ -307,7 +325,14 @@ pub(crate) async fn upload(
     let mut output = tokio::fs::File::from_std(output);
     let result = async {
         let mut upload = request.into_body();
-        while let Some(frame) = upload.frame().await {
+        let mut written: u64 = 0;
+        loop {
+            let frame_opt = tokio::time::timeout(UPLOAD_FRAME_IDLE_TIMEOUT, upload.frame())
+                .await
+                .map_err(|_| Error::new("TIMEOUT", "上传数据接收超时，已中止传输"))?;
+            let Some(frame) = frame_opt else {
+                break;
+            };
             if state.is_batch_aborted(&batch_id) {
                 return Err(Error::new("ABORTED", "上传批次已取消"));
             }
@@ -316,6 +341,10 @@ pub(crate) async fn upload(
             }
             let frame = frame.map_err(|_| Error::new("NETWORK", "浏览器上传已中断"))?;
             if let Ok(data) = frame.into_data() {
+                written = written.saturating_add(data.len() as u64);
+                if written > state.max_upload_bytes {
+                    return Err(Error::new("PAYLOAD_TOO_LARGE", "上传文件大小超出服务端上限"));
+                }
                 output.write_all(&data).await.map_err(error)?;
             }
         }
@@ -404,7 +433,65 @@ fn expected_completed_download_size(task: &Value) -> Option<u64> {
     }
 }
 
-pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Reply {
+enum ParsedRange {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_single_byte_range(raw: &str, total: u64) -> ParsedRange {
+    let trimmed = raw.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ParsedRange::Ignore;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ParsedRange::Ignore;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ParsedRange::Ignore;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let Ok(suffix_len) = end_s.parse::<u64>() else {
+            return ParsedRange::Ignore;
+        };
+        if suffix_len == 0 || total == 0 {
+            return ParsedRange::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix_len);
+        ParsedRange::Satisfiable(start, total - 1)
+    } else {
+        let Ok(start) = start_s.parse::<u64>() else {
+            return ParsedRange::Ignore;
+        };
+        if total == 0 || start >= total {
+            return ParsedRange::Unsatisfiable;
+        }
+        if end_s.is_empty() {
+            ParsedRange::Satisfiable(start, total - 1)
+        } else {
+            let Ok(end_req) = end_s.parse::<u64>() else {
+                return ParsedRange::Ignore;
+            };
+            if end_req < start {
+                return ParsedRange::Ignore;
+            }
+            ParsedRange::Satisfiable(start, end_req.min(total - 1))
+        }
+    }
+}
+
+pub(crate) async fn download(
+    state: &State,
+    query: &str,
+    head_only: bool,
+    range_header: Option<&str>,
+) -> Reply {
     let not_found = || failure(StatusCode::NOT_FOUND, "NOT_FOUND", "下载文件不可用");
     let Some(id) = query
         .strip_prefix("task=")
@@ -445,8 +532,9 @@ pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Rep
     if !meta.is_file() {
         return not_found();
     }
+    let total = meta.len();
     if let Some(expected) = expected_size {
-        if meta.len() != expected {
+        if total != expected {
             return failure(
                 StatusCode::CONFLICT,
                 "FILE_MODIFIED",
@@ -454,11 +542,54 @@ pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Rep
             );
         }
     }
+    let parsed_range = range_header
+        .map(|raw| parse_single_byte_range(raw, total))
+        .unwrap_or(ParsedRange::Ignore);
+    if matches!(parsed_range, ParsedRange::Unsatisfiable) {
+        let mut resp = failure(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "RANGE_NOT_SATISFIABLE",
+            "请求的字节范围超出文件长度",
+        );
+        let headers = resp.headers_mut();
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(cr) = format!("bytes */{total}").parse() {
+            headers.insert(header::CONTENT_RANGE, cr);
+        }
+        return resp;
+    }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("download");
     let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+    // A crafted file name can make the header value invalid; fall back to a plain
+    // ASCII attachment disposition instead of panicking the response path.
+    let disposition = format!("attachment; filename*=UTF-8''{name}")
+        .parse()
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    if let ParsedRange::Satisfiable(start, end) = parsed_range {
+        let len = end - start + 1;
+        let body = if head_only {
+            drop(file);
+            bytes(Vec::new())
+        } else {
+            let mut file = file;
+            if file.seek(io::SeekFrom::Start(start)).await.is_err() {
+                return not_found();
+            }
+            StreamBody::new(ReaderStream::new(file.take(len)).map_ok(Frame::data)).boxed_unsync()
+        };
+        let mut response = response(StatusCode::PARTIAL_CONTENT, "application/octet-stream", body);
+        let headers = response.headers_mut();
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(header::CONTENT_LENGTH, len.into());
+        if let Ok(cr) = format!("bytes {start}-{end}/{total}").parse() {
+            headers.insert(header::CONTENT_RANGE, cr);
+        }
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+        return response;
+    }
     let body = if head_only {
         drop(file);
         bytes(Vec::new())
@@ -466,17 +597,10 @@ pub(crate) async fn download(state: &State, query: &str, head_only: bool) -> Rep
         StreamBody::new(ReaderStream::new(file).map_ok(Frame::data)).boxed_unsync()
     };
     let mut response = response(StatusCode::OK, "application/octet-stream", body);
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, meta.len().into());
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        // A crafted file name can make the header value invalid; fall back to a plain
-        // ASCII attachment disposition instead of panicking the response path.
-        format!("attachment; filename*=UTF-8''{name}")
-            .parse()
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
+    let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_LENGTH, total.into());
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
     response
 }
 

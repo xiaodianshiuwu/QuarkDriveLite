@@ -196,7 +196,7 @@ impl AgentChat {
             *slot = Some(tx);
         }
         let _cancel_guard = CancelSlotGuard(&self.cancel_tx);
-        let generation = {
+        let (generation, pre_turn_len, pre_turn_messages, pre_turn_trimmed) = {
             let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_gen = self.source.generation();
             st.last_error.clear();
@@ -212,10 +212,13 @@ impl AgentChat {
             } else {
                 st.messages.insert(0, sys);
             }
+            let pre_turn_len = st.messages.len();
+            let pre_turn_messages = st.messages.clone();
+            let pre_turn_trimmed = st.context_trimmed_count;
             st.messages.push(json!({ "role": "user", "content": input }));
             let drained = trim_history(&mut st.messages);
             st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
-            current_gen
+            (current_gen, pre_turn_len, pre_turn_messages, pre_turn_trimmed)
         };
         let started = Instant::now();
         let mut tool_calls: Vec<Value> = Vec::new();
@@ -225,10 +228,16 @@ impl AgentChat {
                 let still_current = {
                     let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.source.generation() == generation {
-                        // S08: 首轮调用未返回助手消息即失败时回滚未配对 user，防止下次重试出现连续两条 user。
-                        if st.messages.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user") {
-                            st.messages.pop();
+                        // 回滚整轮未收敛的消息（user + 中途产生的 assistant(tool_calls)/tool），
+                        // 防止 st.messages 末尾残留悬空 role:"tool" 导致下一轮被模型接口拒为 400。
+                        if st.messages.len() >= pre_turn_len
+                            && st.messages[..pre_turn_len] == pre_turn_messages[..]
+                        {
+                            st.messages.truncate(pre_turn_len);
+                        } else {
+                            st.messages = pre_turn_messages;
                         }
+                        st.context_trimmed_count = pre_turn_trimmed;
                         st.last_error = e.message.clone();
                         st.transcript.push(json!({
                             "role": "assistant",

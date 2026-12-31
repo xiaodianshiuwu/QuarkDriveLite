@@ -297,8 +297,9 @@ async fn agent_loop_verify() {
     let e3 = h.call_tool("plan_execute", json!({"plan_id":plan_id,"revision":revision,"content_hash":p["plan"]["content_hash"]})).await;
     h.record("plan_execute 重复执行 → AGENT_CONFLICT", e3["error"]["code"] == json!("AGENT_CONFLICT"), e3.to_string());
 
-    // 步骤 9：move 拒绝移入自身子目录
-    let m = h.call_tool("move_entries", json!({"fids":["root"],"to_fid":dir_fid})).await;
+    // 步骤 9：move 拒绝移入自身子目录（使用授权根下的严格后代目录，避免与禁止移动授权根本身混淆）
+    h.drive.add("sub1_nested", "嵌套子目录", true, "sub1", 0);
+    let m = h.call_tool("move_entries", json!({"fids":["sub1"],"to_fid":"sub1_nested"})).await;
     h.record("move 移入自身子目录被拒", m["error"]["code"] == json!("AGENT_INVALID_ARG"), m.to_string());
 
     // 步骤 10：upload 本地路径不在授权目录 → OUT_OF_SCOPE（范围校验先于名称清洗，顺序正确）

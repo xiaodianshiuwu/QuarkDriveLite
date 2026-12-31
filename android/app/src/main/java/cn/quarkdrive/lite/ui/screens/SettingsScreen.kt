@@ -344,7 +344,7 @@ fun SettingsScreen(vm: MainViewModel) {
                         supportingContent = {
                             Text(
                                 if (hub.config.telemetryRequired) {
-                                    "公测 Beta 版默认开启安全遥测、实时公告与更新验签服务"
+                                    "重要提醒：当前为官方 Beta 测试版，强制启用脱敏安全遥测、实时公告与更新验签服务且应用内不可关闭（绝不采集文件内容、文件名、路径与账号凭据）；如需关闭遥测请改用正式版"
                                 } else {
                                     "开启后自动接收官方公告、检查 Android 新版与提交问题反馈"
                                 },

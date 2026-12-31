@@ -634,6 +634,7 @@ async fn stale_write_generation_is_rejected_before_any_cloud_request() {
 pub(crate) struct MockRequest {
     pub(crate) method: String,
     pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: String,
 }
 
@@ -714,11 +715,15 @@ impl MockHttpServer {
                     let method = parts.next().unwrap_or("GET").to_owned();
                     let target = parts.next().unwrap_or("/").to_owned();
                     let mut content_len = 0usize;
+                    let mut headers = Vec::new();
                     for line in lines {
                         if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
+                            let key = k.trim().to_owned();
+                            let val = v.trim().to_owned();
+                            if key.eq_ignore_ascii_case("content-length") {
+                                content_len = val.parse().unwrap_or(0);
                             }
+                            headers.push((key, val));
                         }
                     }
                     let mut body_bytes = raw[header_end..].to_vec();
@@ -733,6 +738,7 @@ impl MockHttpServer {
                     let resp = handler(MockRequest {
                         method,
                         target,
+                        headers,
                         body: String::from_utf8_lossy(&body_bytes).into_owned(),
                     });
                     let reason = match resp.status {
@@ -1475,4 +1481,680 @@ fn g22_qr_login_commit_clears_secret_token() {
     assert!(core.lock_state().secret_token.is_none());
     assert!(core.secret_token_in_session(gen).is_none());
     assert!(core.secret_token_in_session(core.session_generation()).is_none());
+}
+
+#[test]
+fn parity_user_agent_device_model_and_web_api_url_rules() {
+    // USER_AGENT matches host OS while keeping QuarkPC & quark-cloud-drive tokens intact
+    assert!(USER_AGENT.contains("QuarkPC/4.2.7.457 quark-cloud-drive/2.5.40 Channel/pckk_other_ch"));
+    #[cfg(target_os = "macos")]
+    assert!(USER_AGENT.contains("Macintosh; Intel Mac OS X 10_15_7"));
+    #[cfg(target_os = "windows")]
+    assert!(USER_AGENT.contains("Windows NT 10.0; Win64; x64"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    assert!(USER_AGENT.contains("X11; Linux x86_64"));
+
+    // pr=ucpro&fr=pc strictly preserved
+    let url = api_url("/1/clouddrive/file/sort", &[]).unwrap();
+    let q: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(q.get("pr").map(|s| s.as_ref()), Some("ucpro"));
+    assert_eq!(q.get("fr").map(|s| s.as_ref()), Some("pc"));
+
+    // device_model cleaned (no parens/brackets, <= 20 chars)
+    let dm = device_model();
+    assert!(!dm.is_empty() && dm.chars().count() <= 20, "dm={dm}");
+    assert!(!dm.contains('(') && !dm.contains(')') && !dm.contains('[') && !dm.contains(']'));
+    assert_eq!(
+        sanitize_device_model("macOS (Darwin) 24.3.0 [arm64] SuperLongDeviceName"),
+        "macOS 24.3.0 SuperLo"
+    );
+
+    // WEB_API_ORIGIN allows only /1/clouddrive/file/v2/play
+    let web_play = api_url_for_origin(WEB_API_ORIGIN, "/1/clouddrive/file/v2/play", &[]).unwrap();
+    assert_eq!(web_play.host_str(), Some("drive.quark.cn"));
+    assert_eq!(web_play.path(), "/1/clouddrive/file/v2/play");
+    assert_eq!(
+        api_url_for_origin(WEB_API_ORIGIN, "/1/clouddrive/config", &[])
+            .unwrap_err()
+            .code,
+        "FORBIDDEN"
+    );
+}
+
+#[test]
+fn parity_envelope_error_maps_all_official_biz_codes() {
+    let cases: &[(i64, &str)] = &[
+        (23018, "FORBIDDEN"),
+        (24005, "SECRET_LOCKED"),
+        (41020, "SHARE_FORBIDDEN"),
+        (43001, "SERVER"),
+        (43006, "SERVER"),
+        (43008, "SERVER"),
+        (43005, "CONFLICT"),
+        (21002, "VIDEO_TRANSCODING"),
+        (21005, "NOT_FOUND"),
+        (23002, "CONFLICT"),
+        (23003, "CONFLICT"),
+        (23014, "CONFLICT"),
+        (23015, "CONFLICT"),
+        (23017, "FORBIDDEN"),
+        (38001, "FORBIDDEN"),
+        (23029, "CONFLICT"),
+        (23030, "CONFLICT"),
+        (23031, "CONFLICT"),
+        (23032, "CONFLICT"),
+        (32007, "CONFLICT"),
+        (32009, "FORBIDDEN"),
+        (32010, "FORBIDDEN"),
+        (32011, "FORBIDDEN"),
+        (32016, "QUOTA_EXCEEDED"),
+        (32017, "QUOTA_EXCEEDED"),
+        (32018, "QUOTA_EXCEEDED"),
+        (32022, "QUOTA_EXCEEDED"),
+        (14016, "INVALID_ARG"),
+        (25003, "NO_SPACE"),
+        (25008, "NOT_FOUND"),
+        (25014, "NOT_FOUND"),
+        (26003, "INVALID_ARG"),
+        (26013, "INVALID_ARG"),
+        (27003, "FORBIDDEN"),
+        (41003, "SHARE_INVALID"),
+        (41014, "SHARE_FORBIDDEN"),
+        (41017, "SHARE_EXPIRED"),
+        (41018, "SHARE_EXPIRED"),
+        (41024, "SHARE_FORBIDDEN"),
+        (41025, "SHARE_FORBIDDEN"),
+        (41035, "SHARE_FORBIDDEN"),
+        (41038, "SHARE_FORBIDDEN"),
+        (41049, "SHARE_FORBIDDEN"),
+        (41050, "SHARE_FORBIDDEN"),
+        (41051, "SHARE_FORBIDDEN"),
+        (35002, "SECRET_NOT_SET"),
+        (35004, "RATE_LIMIT"),
+    ];
+    for &(biz, expected) in cases {
+        let err = envelope_error(400, &json!({"status": 400, "code": biz, "message": "raw"}))
+            .unwrap_or_else(|| panic!("expected error for biz={biz}"));
+        assert_eq!(err.code, expected, "biz={biz}");
+        assert_eq!(err.biz_code, Some(biz), "biz={biz}");
+    }
+    let e23018 = envelope_error(400, &json!({"status": 400, "code": 23018})).unwrap();
+    assert_eq!(e23018.message, "该文件暂不支持下载");
+    let e41020 = envelope_error(400, &json!({"status": 400, "code": 41020})).unwrap();
+    assert!(e41020.message.contains("免转存") && e41020.message.contains("保存"));
+}
+
+#[tokio::test]
+async fn parity_headers_keepalive_flush_coupon_and_auto_secret_auth() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let flush_mode = Arc::new(AtomicU8::new(0)); // 0=200 with rotated __puus, 1=404 fallback, 2=405 fallback, 3=401 no fallback
+    let fm_bg = flush_mode.clone();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<(String, String)>)>::new()));
+    let seen_bg = seen.clone();
+
+    let srv = MockHttpServer::spawn(move |req| {
+        let path = req.target.split('?').next().unwrap_or("").to_owned();
+        seen_bg.lock().unwrap().push((path.clone(), req.headers.clone()));
+        match path.as_str() {
+            "/1/clouddrive/auth/pc/flush" => match fm_bg.load(Ordering::SeqCst) {
+                0 => MockResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Set-Cookie".into(), "__puus=flushed-token; Path=/; HttpOnly".into()),
+                    ],
+                    body: serde_json::to_vec(&json!({"code": 0, "data": {}})).unwrap(),
+                },
+                1 => MockResponse::json(404, json!({"status": 404, "code": 404})),
+                2 => MockResponse::json(405, json!({"status": 405, "code": 405})),
+                _ => MockResponse::json(401, json!({"status": 401, "code": 31001})),
+            },
+            "/1/clouddrive/config" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"uid": "u-verify"}}))
+            }
+            "/1/clouddrive/dl_accel_coupon/consume" => {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if body["product_id"] == "p-empty" {
+                    MockResponse::json(200, json!({"code": 0, "data": {}}))
+                } else {
+                    let future_sec = (session::now_ms() / 1000) + 120;
+                    MockResponse::json(
+                        200,
+                        json!({"code": 0, "data": {"accel_ratio": 2.5, "expired_at": future_sec}}),
+                    )
+                }
+            }
+            "/1/clouddrive/file/info" => {
+                if req.target.contains("fid=expired_secret") {
+                    MockResponse::json(400, json!({"status": 400, "code": 24005}))
+                } else {
+                    MockResponse::json(200, json!({"code": 0, "data": {"fid": "f1", "file_name": "a.txt", "file_type": 1, "size": 10}}))
+                }
+            }
+            "/1/clouddrive/dir/detail" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"include_items": 0, "dir_scan_finish": true}}))
+            }
+            "/1/clouddrive/file"
+            | "/1/clouddrive/file/rename"
+            | "/1/clouddrive/file/move"
+            | "/1/clouddrive/file/copy"
+            | "/1/clouddrive/file/delete"
+            | "/1/clouddrive/archive/unarchive" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"finish": true}}))
+            }
+            "/1/clouddrive/archive/target_dir" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"dir_fid": "d1", "exists": true, "dir": {"file_name": "out"}}}))
+            }
+            "/1/clouddrive/archive/preview_tree" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"finish": true, "total_file_count": 0, "file_list": []}}))
+            }
+            "/1/clouddrive/file/download" => {
+                MockResponse::json(200, json!({"code": 0, "data": []}))
+            }
+            "/profile" => MockResponse::json(200, json!({"success": true, "data": {"nickname": "n"}})),
+            _ => MockResponse::json(404, json!({"code": 404})),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = authed_core(dir.path(), &srv.origin);
+
+    // 1. Keepalive hits /1/clouddrive/auth/pc/flush first and rotates __puus to .quark.cn
+    flush_mode.store(0, Ordering::SeqCst);
+    let ka = core.flush_session_keepalive().await.unwrap();
+    assert_eq!(ka["ok"], true);
+    assert_eq!(ka["refreshed"], true);
+    let cdn_hdr = core.cookie_header_for_url(&Url::parse("https://dl-pc-zb.drive.quark.cn/file").unwrap());
+    assert!(cdn_hdr.contains("__puus=flushed-token"), "cdn_hdr={cdn_hdr}");
+
+    // Verify Chromium fetch metadata & accept-language on API requests
+    {
+        let log = seen.lock().unwrap();
+        let (path, hdrs) = log.last().unwrap();
+        assert_eq!(path, "/1/clouddrive/auth/pc/flush");
+        let get_hdr = |k: &str| {
+            hdrs.iter()
+                .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get_hdr("sec-fetch-site"), Some("same-site"));
+        assert_eq!(get_hdr("sec-fetch-mode"), Some("cors"));
+        assert_eq!(get_hdr("sec-fetch-dest"), Some("empty"));
+        assert_eq!(get_hdr("accept-language"), Some("zh-CN,zh;q=0.9,en;q=0.8"));
+    }
+
+    // 2. Keepalive falls back to /1/clouddrive/config on 404 and 405, never on 401
+    for mode in [1u8, 2u8] {
+        seen.lock().unwrap().clear();
+        flush_mode.store(mode, Ordering::SeqCst);
+        let fb = core.flush_session_keepalive().await.unwrap();
+        assert_eq!(fb["ok"], true);
+        let paths: Vec<String> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(paths, vec!["/1/clouddrive/auth/pc/flush", "/1/clouddrive/config"]);
+    }
+    seen.lock().unwrap().clear();
+    flush_mode.store(3, Ordering::SeqCst);
+    assert_eq!(core.flush_session_keepalive().await.unwrap_err().code, "NEED_LOGIN");
+    assert_eq!(
+        seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        vec!["/1/clouddrive/auth/pc/flush"]
+    );
+    // Re-auth after 401
+    core.replace_cookies(json!([{"name":"__pus","value":"synthetic2","domain":"quark.cn","path":"/"}])).unwrap();
+
+    // 3. verify_login and read_browser_profile attach accept-language
+    seen.lock().unwrap().clear();
+    let _vl = core
+        .verify_login(json!([{"name":"__pus","value":"cand","domain":"quark.cn","path":"/"}]))
+        .await
+        .unwrap();
+    let _bp = core
+        .read_browser_profile(
+            core.session_generation(),
+            Url::parse(&format!("{}/profile", srv.origin)).unwrap(),
+            "__pus=cand".into(),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    {
+        let log = seen.lock().unwrap();
+        for target_path in ["/1/clouddrive/config", "/profile"] {
+            let hdrs = &log.iter().find(|(p, _)| p == target_path).unwrap().1;
+            let al = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(al, Some("zh-CN,zh;q=0.9,en;q=0.8"), "path={target_path}");
+        }
+    }
+
+    // 4. coupon.consume activates active_coupon unconditionally even with empty data {}
+    let c1 = core
+        .call("coupon.consume", json!({"productId": "p-empty", "durationSec": 45, "taskId": "t-empty"}))
+        .await
+        .unwrap();
+    assert_eq!(c1["consumed"], true);
+    assert_eq!(c1["effective"], true);
+    assert_eq!(c1["accelRatio"], 1.0);
+    assert_eq!(c1["durationSec"], 45);
+    assert_eq!(core.active_coupon_info(), Some((1.0, Some("t-empty".into()))));
+
+    let c2 = core
+        .call("coupon.consume", json!({"productId": "p-rich", "taskId": "t-rich"}))
+        .await
+        .unwrap();
+    assert_eq!(c2["accelRatio"], 2.5);
+    assert_eq!(core.active_coupon_info(), Some((2.5, Some("t-rich".into()))));
+
+    // 5. Auto X-U-Drive-Secret-Auth on all 11 allowlisted paths when Privacy Space unlocked
+    let gen = core.session_generation();
+    core.set_secret_token(gen, "my-secret-tok".into()).unwrap();
+    seen.lock().unwrap().clear();
+    let _ = core.post_in_session(gen, "/1/clouddrive/file/download", json!({"fids": ["f1"]})).await.unwrap();
+    let _ = core.call("fs.info", json!({"fid": "f1"})).await.unwrap();
+    let _ = core.call("fs.dirDetail", json!({"fid": "d1"})).await.unwrap();
+    let _ = core.call("fs.mkdir", json!({"name": "dir"})).await.unwrap();
+    let _ = core.call("fs.rename", json!({"fid": "f1", "name": "b.txt"})).await.unwrap();
+    let _ = core.call("fs.move", json!({"fids": ["f1"], "toFid": "0"})).await.unwrap();
+    let _ = core.call("fs.copy", json!({"fids": ["f1"], "toFid": "0"})).await.unwrap();
+    let _ = core.call("fs.remove", json!({"fids": ["f1"]})).await.unwrap();
+    let _ = core.call("archive.targetDir", json!({"fid": "a1"})).await.unwrap();
+    let _ = core.call("archive.preview", json!({"fid": "a1"})).await.unwrap();
+    let _ = core.call("archive.unarchive", json!({"fid": "a1"})).await.unwrap();
+    let _ = core.get_in_session(gen, "/1/clouddrive/config", &[]).await.unwrap();
+
+    {
+        let log = seen.lock().unwrap();
+        let secret_paths = [
+            "/1/clouddrive/file/download",
+            "/1/clouddrive/file/info",
+            "/1/clouddrive/dir/detail",
+            "/1/clouddrive/file",
+            "/1/clouddrive/file/rename",
+            "/1/clouddrive/file/move",
+            "/1/clouddrive/file/copy",
+            "/1/clouddrive/file/delete",
+            "/1/clouddrive/archive/target_dir",
+            "/1/clouddrive/archive/preview_tree",
+            "/1/clouddrive/archive/unarchive",
+        ];
+        for sp in secret_paths {
+            let hdrs = &log.iter().find(|(p, _)| p == sp).unwrap_or_else(|| panic!("missing {sp}")).1;
+            let got = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-u-drive-secret-auth"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(got, Some("my-secret-tok"), "auto secret header missing on {sp}");
+        }
+        let cfg_hdrs = &log.iter().find(|(p, _)| p == "/1/clouddrive/config").unwrap().1;
+        assert!(
+            !cfg_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-u-drive-secret-auth")),
+            "/1/clouddrive/config must not carry secret header"
+        );
+    }
+
+    // 6. 24005 response when secret token was attached clears secret token cleanly
+    let err_24005 = core.call("fs.info", json!({"fid": "expired_secret"})).await.unwrap_err();
+    assert_eq!(err_24005.code, "SECRET_LOCKED");
+    assert_eq!(err_24005.biz_code, Some(24005));
+    assert!(core.secret_token_in_session(gen).is_none());
+}
+
+#[tokio::test]
+async fn parity_api_params_files_library_share_and_vault() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let system_path_fail = Arc::new(AtomicBool::new(false));
+    let spf_bg = system_path_fail.clone();
+    let captured = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    let cap_bg = captured.clone();
+
+    let srv = MockHttpServer::spawn(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let path = req.target.split('?').next().unwrap_or("").to_owned();
+        cap_bg
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.target.clone(), body.clone()));
+        match path.as_str() {
+            "/1/clouddrive/file/info" => MockResponse::json(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "fid": "d2",
+                        "file_name": "Sub",
+                        "dir": true,
+                        "full_path": [
+                            {"fid": "0", "file_name": "全部文件"},
+                            {"fid": "d2", "file_name": "Sub"}
+                        ]
+                    }
+                }),
+            ),
+            "/1/clouddrive/file/sort"
+            | "/1/clouddrive/file/category"
+            | "/1/clouddrive/file/search"
+            | "/2/clouddrive/file/advanced_sort"
+            | "/1/clouddrive/share/update_list"
+            | "/1/clouddrive/share/sharepage/detail"
+            | "/1/clouddrive/task/current/list" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"list": []}, "metadata": {"_total": 0}}))
+            }
+            "/1/clouddrive/series/list" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"series_list": []}, "metadata": {"_total": 0}}))
+            }
+            "/1/clouddrive/file/move"
+            | "/1/clouddrive/file/delete"
+            | "/1/clouddrive/file/recycle/recover"
+            | "/1/clouddrive/file/deep_recycle/recover" => {
+                MockResponse::json(200, json!({"code": 0, "data": {"finish": true}}))
+            }
+            "/1/clouddrive/doc/convert" => MockResponse::json(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "fid": "direct-converted-fid",
+                        "task_id": "t-doc",
+                        "finish": true,
+                        "save_as": {"save_as_top_fids": ["fallback-fid"]}
+                    }
+                }),
+            ),
+            "/1/clouddrive/device/list"
+            | "/1/clouddrive/storage/device"
+            | "/1/clouddrive/backup/setting/list"
+            | "/1/clouddrive/user/insight" => {
+                MockResponse::json(200, json!({"code": 0, "data": {}}))
+            }
+            "/1/clouddrive/file/system_path" => {
+                if spf_bg.load(Ordering::SeqCst) {
+                    MockResponse::json(404, json!({"status": 404, "code": 404}))
+                } else {
+                    MockResponse::json(
+                        200,
+                        json!({"code": 0, "data": {"fid": "sys-bt-fid", "file_name": "离线下载", "pdir_fid": "0"}}),
+                    )
+                }
+            }
+            "/1/clouddrive/offline/save_to/target_dir" => MockResponse::json(
+                200,
+                json!({"code": 0, "data": {"exists": true, "dir": {"fid": "legacy-bt-fid", "file_name": "来自离线", "pdir_fid": "0"}}}),
+            ),
+            _ => MockResponse::json(404, json!({"code": 404})),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = authed_core(dir.path(), &srv.origin);
+
+    // files.rs checks
+    let crumbs = core.call("fs.crumbs", json!({"fid": "d2"})).await.unwrap();
+    assert_eq!(crumbs.as_array().unwrap().len(), 2);
+    let _ = core.call("fs.list", json!({"pdirFid": "0"})).await.unwrap();
+    let _ = core.call("fs.category", json!({"cat": "video"})).await.unwrap();
+    let _ = core.call("fs.search", json!({"keyword": "hello"})).await.unwrap();
+    let _ = core.call("fs.info", json!({"fid": "d2"})).await.unwrap();
+    let _ = core.call("fs.move", json!({"fids": ["f1"], "toFid": "d2"})).await.unwrap();
+    let _ = core.call("fs.remove", json!({"fids": ["f1"]})).await.unwrap();
+    let _ = core.call("recycle.recover", json!({"recordIds": ["r1"]})).await.unwrap();
+
+    // library.rs checks
+    let _ = core.call("fs.library", json!({"action": "starred", "page": 2})).await.unwrap();
+    let _ = core.call("fs.library", json!({"action": "series", "page": 3})).await.unwrap();
+    let _ = core.call("fs.library", json!({"action": "deepRecycleRecover", "recordIds": ["r1"]})).await.unwrap();
+    let _ = core.call("fs.library", json!({"action": "deepRecycleRemove", "recordIds": ["r2"]})).await.unwrap();
+    let _ = core.call("fs.library", json!({"action": "shareUpdates"})).await.unwrap();
+    let _ = core.call("fs.library", json!({"action": "devices"})).await.unwrap();
+    let conv_word = core
+        .call("fs.library", json!({"action": "docConvert", "fid": "f1", "originType": "pdf", "targetType": "WORD"}))
+        .await
+        .unwrap();
+    assert_eq!(conv_word["targetFid"], "direct-converted-fid");
+    let _ = core
+        .call("fs.library", json!({"action": "docConvert", "fid": "f1", "originType": "pdf", "targetType": "EXCEL"}))
+        .await
+        .unwrap();
+    let _ = core
+        .call("fs.library", json!({"action": "docConvert", "fid": "f1", "originType": "pdf", "targetType": "IMG"}))
+        .await
+        .unwrap();
+    let _ = core
+        .call("fs.library", json!({"action": "docConvert", "fid": "f1", "originType": "pdf", "targetType": "TXT"}))
+        .await
+        .unwrap();
+
+    // share.rs check
+    let _ = core
+        .call("share.detail", json!({"pwdId": "ab12CD34", "stoken": "stk"}))
+        .await
+        .unwrap();
+
+    // vault.rs offline checks
+    let td_primary = core.call("offline.targetDir", json!({})).await.unwrap();
+    assert_eq!(td_primary["fid"], "sys-bt-fid");
+    system_path_fail.store(true, Ordering::SeqCst);
+    let td_fallback = core.call("offline.targetDir", json!({})).await.unwrap();
+    assert_eq!(td_fallback["fid"], "legacy-bt-fid");
+    let _ = core.call("offline.tasks", json!({})).await.unwrap();
+
+    let log = captured.lock().unwrap().clone();
+    // fs.crumbs never calls broken /file/info/path_list
+    assert!(!log.iter().any(|(_, t, _)| t.starts_with("/1/clouddrive/file/info/path_list")));
+    // Query param checks
+    let find_target = |prefix: &str| {
+        log.iter()
+            .find(|(_, t, _)| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}"))
+            .1
+            .clone()
+    };
+    assert!(find_target("/1/clouddrive/file/sort").contains("kkkk=1"));
+    assert!(find_target("/1/clouddrive/file/category").contains("kkkk=1"));
+    assert!(find_target("/1/clouddrive/file/search").contains("_is_hl=1"));
+    assert!(find_target("/1/clouddrive/file/info").contains("fetch_risk_file_name=1"));
+    let series_t = find_target("/1/clouddrive/series/list");
+    assert!(series_t.contains("page=3") && series_t.contains("size=40"));
+    assert!(series_t.contains("source=save_as") && series_t.contains("sort=updated_at%3Adesc"));
+    let backup_t = find_target("/1/clouddrive/backup/setting/list");
+    assert!(backup_t.contains("fetch_pad=1") && backup_t.contains("fetch_smart=1"));
+    assert!(find_target("/1/clouddrive/user/insight").contains("feature=crowd_id"));
+    assert!(
+        find_target("/1/clouddrive/share/sharepage/detail")
+            .contains("support_visit_limit_private_share=true")
+    );
+    let tasks_t = find_target("/1/clouddrive/task/current/list");
+    assert!(tasks_t.contains("_size=50") && tasks_t.contains("kkkk=1"));
+
+    // Body checks
+    let find_body = |prefix: &str| {
+        log.iter()
+            .find(|(_, t, _)| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}"))
+            .2
+            .clone()
+    };
+    assert_eq!(find_body("/1/clouddrive/file/move")["lock_concurr_op"], 1);
+    assert_eq!(find_body("/1/clouddrive/file/delete")["lock_concurr_op"], 1);
+    assert_eq!(find_body("/1/clouddrive/file/recycle/recover")["lock_concurr_op"], 1);
+    let starred_b = find_body("/2/clouddrive/file/advanced_sort");
+    assert_eq!(starred_b["page"], 2);
+    assert_eq!(starred_b["size"], 40);
+    assert_eq!(starred_b["fetch_recent_behavior"], 1);
+    assert!(starred_b.get("_page").is_none() && starred_b.get("_size").is_none());
+    let share_upd_b = find_body("/1/clouddrive/share/update_list");
+    assert_eq!(share_upd_b["filter_share_when_empty_file"], 1);
+    assert_eq!(share_upd_b["read_update_list"], 1);
+
+    let deep_bodies: Vec<Value> = log
+        .iter()
+        .filter(|(_, t, _)| t.starts_with("/1/clouddrive/file/deep_recycle/recover"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(deep_bodies.len(), 2);
+    assert!(deep_bodies.iter().all(|b| b["select_mode"] == 2));
+
+    let doc_targets: Vec<String> = log
+        .iter()
+        .filter(|(_, t, _)| t.starts_with("/1/clouddrive/doc/convert"))
+        .map(|(_, _, b)| b["target_type"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(doc_targets, vec!["DOC", "XLS", "PAGE_IMG", "TXT"]);
+
+    let sys_path_b = find_body("/1/clouddrive/file/system_path");
+    assert_eq!(sys_path_b, json!({"scene": "offline_bt", "init": true}));
+}
+
+#[tokio::test]
+async fn aud14_logout_and_commit_login_clear_active_qr_and_invalidate_pending_qr_flows() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path()).unwrap();
+
+    // 1a. Active QR + pre-verified QR login must be cleared and rejected after auth.logout.
+    let f1 = core.reserve_qr_flow();
+    core.activate_qr(f1, "qr-tok-1", json!({})).unwrap();
+    let pending_qr1 = crate::qr_login::test_verified_login(&core, f1, "qr-tok-1");
+    core.call("auth.logout", Value::Null).await.unwrap();
+    assert!(core.lock_state().active_qr.is_none());
+    let res1 = core.commit_qr_login(pending_qr1).unwrap();
+    assert_eq!(res1["state"], "canceled");
+
+    // 1b. In-flight qr_start reserved before auth.logout must be rejected when activating late.
+    let f_inflight = core.reserve_qr_flow();
+    core.call("auth.logout", Value::Null).await.unwrap();
+    assert!(core.lock_state().active_qr.is_none());
+    assert_eq!(
+        core.activate_qr(f_inflight, "qr-late", json!({})).unwrap_err().code,
+        "ABORTED"
+    );
+
+    // 2. Active QR + pre-verified QR login must be cleared and rejected after commit_login.
+    let f2 = core.reserve_qr_flow();
+    core.activate_qr(f2, "qr-tok-2", json!({})).unwrap();
+    let pending_qr2 = crate::qr_login::test_verified_login(&core, f2, "qr-tok-2");
+    let manual = VerifiedLogin {
+        generation: core.session_generation(),
+        uid: "manual-uid".to_owned(),
+        cookies: json!([{"name": "__pus", "value": "manual-tok", "domain": "quark.cn", "path": "/"}]),
+    };
+    core.commit_login(manual).unwrap();
+    assert!(core.lock_state().active_qr.is_none());
+    let res2 = core.commit_qr_login(pending_qr2).unwrap();
+    assert_eq!(res2["state"], "canceled");
+    assert_eq!(core.cookie_header(), "__pus=manual-tok");
+}
+
+#[tokio::test]
+async fn w1_settings_hard_bounds_persist_ui_values_and_clamp_extremes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path()).unwrap();
+
+    // Valid UI range values must persist untouched across restarts.
+    core.call(
+        "settings.set",
+        json!({
+            "uploadConcurrency": 10,
+            "downloadConcurrency": 12,
+            "uploadPartConcurrency": 24,
+            "downloadParallel": 48,
+            "backgroundMetadataTimeoutSeconds": 90
+        }),
+    )
+    .await
+    .unwrap();
+    drop(core);
+
+    let reopened = Core::open_no_proxy(dir.path()).unwrap();
+    let saved = reopened.settings();
+    assert_eq!(saved["uploadConcurrency"], 10);
+    assert_eq!(saved["downloadConcurrency"], 12);
+    assert_eq!(saved["uploadPartConcurrency"], 24);
+    assert_eq!(saved["downloadParallel"], 48);
+    assert_eq!(saved["backgroundMetadataTimeoutSeconds"], 90);
+
+    // Extreme DoS inputs still clamp cleanly to hard ceilings (16 / 16 / 32 / 64 / 600).
+    reopened
+        .call(
+            "settings.set",
+            json!({
+                "uploadConcurrency": 99999,
+                "downloadConcurrency": 99999,
+                "uploadPartConcurrency": 99999,
+                "downloadParallel": 99999,
+                "backgroundMetadataTimeoutSeconds": 999999
+            }),
+        )
+        .await
+        .unwrap();
+    let clamped = reopened.settings();
+    assert_eq!(clamped["uploadConcurrency"], 16);
+    assert_eq!(clamped["downloadConcurrency"], 16);
+    assert_eq!(clamped["uploadPartConcurrency"], 32);
+    assert_eq!(clamped["downloadParallel"], 64);
+    assert_eq!(clamped["backgroundMetadataTimeoutSeconds"], 600);
+
+    // 0 remains valid to disable background metadata timeout.
+    reopened
+        .call("settings.set", json!({"backgroundMetadataTimeoutSeconds": 0}))
+        .await
+        .unwrap();
+    assert_eq!(reopened.settings()["backgroundMetadataTimeoutSeconds"], 0);
+    assert_eq!(reopened.metadata_timeout(&json!({"background": true})), None);
+}
+
+#[tokio::test]
+async fn t3_fs_info_preserves_unknown_size_and_server_fid() {
+    let srv = MockHttpServer::spawn(move |req| {
+        if !req.target.starts_with("/1/clouddrive/file/info") {
+            return MockResponse::json(404, json!({"code": 404}));
+        }
+        if req.target.contains("fid=omitted") {
+            MockResponse::json(
+                200,
+                json!({"code": 0, "data": {"fid": "omitted", "file_name": "empty.bin", "file_type": 1}}),
+            )
+        } else if req.target.contains("fid=explicit_false") {
+            MockResponse::json(
+                200,
+                json!({"code": 0, "data": {"fid": "explicit_false", "file_name": "empty.bin", "size": 0, "sizeKnown": false}}),
+            )
+        } else if req.target.contains("fid=known_zero") {
+            MockResponse::json(
+                200,
+                json!({"code": 0, "data": {"fid": "known_zero", "file_name": "empty.bin", "file_type": 1, "size": 0}}),
+            )
+        } else {
+            MockResponse::json(
+                200,
+                json!({"code": 0, "data": {"fid": "other", "file_name": "wrong.bin", "file_type": 1, "size": 12}}),
+            )
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = authed_core(dir.path(), &srv.origin);
+
+    let omitted = core.call("fs.info", json!({"fid": "omitted"})).await.unwrap();
+    assert_eq!(omitted["size"], 0);
+    assert_eq!(omitted["sizeKnown"], false);
+
+    let explicit_false = core
+        .call("fs.info", json!({"fid": "explicit_false"}))
+        .await
+        .unwrap();
+    assert_eq!(explicit_false["size"], 0);
+    assert_eq!(explicit_false["sizeKnown"], false);
+
+    let known_zero = core
+        .call("fs.info", json!({"fid": "known_zero"}))
+        .await
+        .unwrap();
+    assert_eq!(known_zero["size"], 0);
+    assert_eq!(known_zero["sizeKnown"], true);
+
+    let wrong = core.call("fs.info", json!({"fid": "expected"})).await.unwrap();
+    assert_eq!(wrong["fid"], "other");
 }

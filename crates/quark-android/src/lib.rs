@@ -3,7 +3,7 @@
 
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{
-    body::{Bytes, Incoming},
+    body::{Body as HttpBody, Bytes, Frame, Incoming},
     header::{self, HeaderValue},
     server::conn::http1,
     service::service_fn,
@@ -28,13 +28,16 @@ use std::{
     io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MEDIA_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Reply = Response<Body>;
@@ -136,6 +139,257 @@ fn media_response(status: StatusCode, content_type: &'static str, body: Body) ->
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpRangeSpec {
+    FromTo(u64, u64),
+    From(u64),
+    Suffix(u64),
+}
+
+fn parse_http_range_spec(header: &str) -> Option<HttpRangeSpec> {
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() {
+        let n = b.parse::<u64>().ok()?;
+        (n > 0).then_some(HttpRangeSpec::Suffix(n))
+    } else if b.is_empty() {
+        Some(HttpRangeSpec::From(a.parse::<u64>().ok()?))
+    } else {
+        let start = a.parse::<u64>().ok()?;
+        let end = b.parse::<u64>().ok()?;
+        (start <= end).then_some(HttpRangeSpec::FromTo(start, end))
+    }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.trim().rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<io::Result<Bytes>>,
+}
+
+impl HttpBody for ChannelBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn single_part_response(part: quark_core::preview::Part) -> Reply {
+    let status = StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut reply = media_response(status, part.mime, bytes_body(part.bytes));
+    let headers = reply.headers_mut();
+    if part.accept_ranges {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    headers.insert(header::CONTENT_LENGTH, part.length.into());
+    if let Some(cr) = part.content_range.and_then(|v| v.parse().ok()) {
+        headers.insert(header::CONTENT_RANGE, cr);
+    }
+    reply
+}
+
+fn range_not_satisfiable_reply(total: u64) -> Reply {
+    let mut reply = media_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "text/plain; charset=utf-8",
+        bytes_body(""),
+    );
+    if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        reply.headers_mut().insert(header::CONTENT_RANGE, cr);
+    }
+    reply
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    reply
+}
+
+/// Streams direct (non-HLS, non-document) media across 2 MiB `preview_part` chunks so
+/// ExoPlayer's `DefaultHttpDataSource` never truncates open-ended or full GET streams.
+async fn stream_direct_media(
+    state: Arc<BridgeState>,
+    preview_id: &str,
+    range: Option<&str>,
+) -> Reply {
+    let (is_range_request, req_start, explicit_end) = match range {
+        None => (false, 0u64, None),
+        Some(raw) => match parse_http_range_spec(raw) {
+            Some(HttpRangeSpec::FromTo(start, end))
+                if end.saturating_sub(start).saturating_add(1) <= MEDIA_STREAM_CHUNK =>
+            {
+                let part = state.core.preview_part(preview_id, Some(raw), false).await;
+                return single_part_response(part);
+            }
+            Some(HttpRangeSpec::FromTo(start, end)) => (true, start, Some(end)),
+            Some(HttpRangeSpec::From(start)) => (true, start, None),
+            Some(HttpRangeSpec::Suffix(suffix)) if suffix <= MEDIA_STREAM_CHUNK => {
+                let part = state.core.preview_part(preview_id, Some(raw), false).await;
+                return single_part_response(part);
+            }
+            Some(HttpRangeSpec::Suffix(suffix)) => {
+                let head = state.core.preview_part(preview_id, None, true).await;
+                if head.status != 200 {
+                    return single_part_response(head);
+                }
+                let total = head.length;
+                if total == 0 {
+                    return range_not_satisfiable_reply(0);
+                }
+                (true, total.saturating_sub(suffix), Some(total - 1))
+            }
+            None => {
+                let part = state.core.preview_part(preview_id, Some(raw), false).await;
+                return single_part_response(part);
+            }
+        },
+    };
+
+    let first_end = match explicit_end {
+        Some(end) => end.min(req_start.saturating_add(MEDIA_STREAM_CHUNK - 1)),
+        None => req_start.saturating_add(MEDIA_STREAM_CHUNK - 1),
+    };
+    let first_range = format!("bytes={req_start}-{first_end}");
+    let first = state
+        .core
+        .preview_part(preview_id, Some(&first_range), false)
+        .await;
+
+    if first.status == 416
+        && !is_range_request
+        && first.content_range.as_deref() == Some("bytes */0")
+    {
+        let mut reply = media_response(StatusCode::OK, first.mime, bytes_body(""));
+        let headers = reply.headers_mut();
+        if first.accept_ranges {
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        return reply;
+    }
+
+    if first.status != 200 && first.status != 206 {
+        return single_part_response(first);
+    }
+
+    let Some(total) = first
+        .content_range
+        .as_deref()
+        .and_then(parse_content_range_total)
+        .or_else(|| (first.status == 200 && req_start == 0).then_some(first.bytes.len() as u64))
+    else {
+        return single_part_response(first);
+    };
+
+    if total == 0 || req_start >= total {
+        return range_not_satisfiable_reply(total);
+    }
+
+    let final_end = match explicit_end {
+        Some(end) => end.min(total - 1),
+        None => total - 1,
+    };
+    let total_len = final_end - req_start + 1;
+    let first_got = first.bytes.len() as u64;
+    if first_got == 0 {
+        return media_response(
+            StatusCode::BAD_GATEWAY,
+            "text/plain; charset=utf-8",
+            bytes_body("empty preview chunk"),
+        );
+    }
+
+    let next_start = req_start.saturating_add(first_got);
+    let body = if next_start > final_end {
+        let slice = if first_got > total_len {
+            Bytes::from(first.bytes).slice(0..total_len as usize)
+        } else {
+            Bytes::from(first.bytes)
+        };
+        bytes_body(slice)
+    } else {
+        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(2);
+        let stream_state = state.clone();
+        let stream_id = preview_id.to_owned();
+        let first_bytes = Bytes::from(first.bytes);
+        tokio::spawn(async move {
+            if tx.send(Ok(first_bytes)).await.is_err() {
+                return;
+            }
+            let mut offset = next_start;
+            while offset <= final_end {
+                let chunk_end = final_end.min(offset.saturating_add(MEDIA_STREAM_CHUNK - 1));
+                let expected_len = (chunk_end - offset + 1) as usize;
+                let range_hdr = format!("bytes={offset}-{chunk_end}");
+                let part = stream_state
+                    .core
+                    .preview_part(&stream_id, Some(&range_hdr), false)
+                    .await;
+                if (part.status != 200 && part.status != 206) || part.bytes.is_empty() {
+                    let _ = tx
+                        .send(Err(io::Error::other(format!(
+                            "preview chunk failed with HTTP {}",
+                            part.status
+                        ))))
+                        .await;
+                    return;
+                }
+                let raw = Bytes::from(part.bytes);
+                let chunk = if raw.len() > expected_len {
+                    raw.slice(0..expected_len)
+                } else {
+                    raw
+                };
+                let advanced = chunk.len() as u64;
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+                offset = offset.saturating_add(advanced);
+            }
+        });
+        ChannelBody { rx }.boxed_unsync()
+    };
+
+    let status = if is_range_request {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut reply = media_response(status, first.mime, body);
+    let headers = reply.headers_mut();
+    if first.accept_ranges {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    headers.insert(header::CONTENT_LENGTH, total_len.into());
+    if is_range_request {
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {req_start}-{final_end}/{total}")) {
+            headers.insert(header::CONTENT_RANGE, cr);
+        }
+    }
+    reply
+}
+
 async fn handle_media_request(state: Arc<BridgeState>, request: Request<Incoming>) -> Reply {
     let method = request.method();
     if method != Method::GET && method != Method::HEAD {
@@ -183,21 +437,14 @@ async fn handle_media_request(state: Arc<BridgeState>, request: Request<Incoming
         .headers()
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
+    if method == Method::GET && !preview_id.contains('/') {
+        return Box::pin(stream_direct_media(state, preview_id, range)).await;
+    }
     let part = state
         .core
         .preview_part(preview_id, range, method == Method::HEAD)
         .await;
-    let status = StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST);
-    let mut reply = media_response(status, part.mime, bytes_body(part.bytes));
-    let headers = reply.headers_mut();
-    if part.accept_ranges {
-        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    }
-    headers.insert(header::CONTENT_LENGTH, part.length.into());
-    if let Some(cr) = part.content_range.and_then(|v| v.parse().ok()) {
-        headers.insert(header::CONTENT_RANGE, cr);
-    }
-    reply
+    single_part_response(part)
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -264,6 +511,7 @@ impl AndroidBridge {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("qdl-android-rust")
+            .thread_stack_size(4 * 1024 * 1024)
             .enable_all()
             .build()
             .map_err(|e| Error::new("SYSTEM", format!("无法启动 Rust 异步运行时: {e}")))?;
@@ -343,7 +591,9 @@ impl AndroidBridge {
                     tokio::spawn(async move {
                         let service = service_fn(move |req| {
                             let st = st.clone();
-                            async move { Ok::<_, Infallible>(handle_media_request(st, req).await) }
+                            async move {
+                                Ok::<_, Infallible>(Box::pin(handle_media_request(st, req)).await)
+                            }
                         });
                         let _ = http1::Builder::new()
                             .timer(TokioTimer::new())
@@ -483,6 +733,10 @@ fn collect_referenced_staging_paths(staging_dir: &Path, task_list: &Value) -> st
         if task.get("kind").and_then(|v| v.as_str()) != Some("upload") {
             continue;
         }
+        // Completed uploads never need their staged copy again; exclude them so cache space is reclaimed.
+        if task.get("status").and_then(|v| v.as_str()) == Some("done") {
+            continue;
+        }
         let Some(raw_path) = task.get("localPath").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -500,6 +754,82 @@ fn collect_referenced_staging_paths(staging_dir: &Path, task_list: &Value) -> st
         }
     }
     refs
+}
+
+async fn remove_staged_upload_file(staging_dir: &Path, raw_path: &str) {
+    let path = Path::new(raw_path);
+    let Ok(rel) = path.strip_prefix(staging_dir) else {
+        return;
+    };
+    if rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_file())
+    {
+        let _ = tokio::fs::remove_file(path).await;
+        if let Some(parent) = path.parent() {
+            remove_empty_parent_dirs(parent, staging_dir);
+        }
+    }
+}
+
+/// Reclaims staging copies of completed upload tasks without disturbing newly staged batches
+/// that have not yet been submitted to `transfer.upload`.
+async fn sweep_completed_staged_uploads(state: &BridgeState, method: &str, payload: &Value) {
+    let task_rows = if method == "transfer.sync" {
+        payload.get("tasks").and_then(|v| v.as_array())
+    } else {
+        payload.as_array()
+    };
+    let Some(rows) = task_rows else {
+        return;
+    };
+    let mut existing_done_paths = Vec::new();
+    for task in rows {
+        if task.get("kind").and_then(|v| v.as_str()) != Some("upload")
+            || task.get("status").and_then(|v| v.as_str()) != Some("done")
+        {
+            continue;
+        }
+        let Some(raw_path) = task.get("localPath").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if raw_path.is_empty() || !Path::new(raw_path).starts_with(&state.staging_dir) {
+            continue;
+        }
+        if tokio::fs::symlink_metadata(Path::new(raw_path))
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            existing_done_paths.push(raw_path.to_owned());
+        }
+    }
+    if existing_done_paths.is_empty() {
+        return;
+    }
+    let full_list = if method == "transfer.list"
+        || (method == "transfer.sync" && payload.get("full").and_then(|v| v.as_bool()) == Some(true))
+    {
+        Value::Array(rows.clone())
+    } else {
+        match state.transfers.call("transfer.list", Value::Null).await {
+            Ok(v) => v,
+            Err(_) => return,
+        }
+    };
+    let active_refs = collect_referenced_staging_paths(&state.staging_dir, &full_list);
+    for raw_path in existing_done_paths {
+        let p = PathBuf::from(&raw_path);
+        let still_referenced = active_refs.contains(&p)
+            || std::fs::canonicalize(&p)
+                .ok()
+                .is_some_and(|c| active_refs.contains(&c));
+        if !still_referenced {
+            remove_staged_upload_file(&state.staging_dir, &raw_path).await;
+        }
+    }
 }
 
 fn prune_unreferenced_staging_dir(staging_dir: &Path, task_list: &Value) {
@@ -753,36 +1083,22 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
             let _guard = state.account.read().await;
             quark_app::transfer_call(&state.core, &state.transfers, method, params).await
         }
-        "transfer.list"
-        | "transfer.sync"
-        | "transfer.activity"
-        | "transfer.pause"
-        | "transfer.pauseAll"
-        | "transfer.cancel" => {
+        "transfer.list" | "transfer.sync" => {
+            let res = quark_app::transfer_call(&state.core, &state.transfers, method, params).await?;
+            sweep_completed_staged_uploads(&state, method, &res).await;
+            Ok(res)
+        }
+        "transfer.activity" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
             quark_app::transfer_call(&state.core, &state.transfers, method, params).await
         }
         "transfer.clear" | "transfer.remove" => {
-            let _guard = state.account.write().await;
+            let _guard = state.account.read().await;
             let mut result = state
                 .transfers
                 .remove_records(&params, method == "transfer.remove")
                 .await?;
             for source in std::mem::take(&mut result.unreferenced_uploads) {
-                let path = Path::new(&source);
-                if let Ok(rel) = path.strip_prefix(&state.staging_dir) {
-                    if rel
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                        && tokio::fs::symlink_metadata(path)
-                            .await
-                            .is_ok_and(|m| m.is_file())
-                    {
-                        let _ = tokio::fs::remove_file(path).await;
-                        if let Some(parent) = path.parent() {
-                            remove_empty_parent_dirs(parent, &state.staging_dir);
-                        }
-                    }
-                }
+                remove_staged_upload_file(&state.staging_dir, &source).await;
             }
             Ok(if method == "transfer.remove" {
                 result.report()
@@ -864,6 +1180,10 @@ async fn dispatch_rpc(state: Arc<BridgeState>, method: &str, params: Value) -> R
             quark_core::diagnostics::record_renderer_event(&state.hub, &params);
             Ok(json!({ "ok": true }))
         }
+        // Do not hold the write-preferring account RwLock across long-running or cancellation calls
+        // (`chat.send` / `chat.cancel` / `fs.waitTask`), which already guard session_generation internally.
+        "chat.cancel" | "chat.send" => state.agent.call(method, params, None).await,
+        "fs.waitTask" => state.core.call(method, params).await,
         _ if method.starts_with("agent.") || method.starts_with("chat.") => {
             let _guard = state.account.read().await;
             state.agent.call(method, params, None).await
@@ -1229,5 +1549,57 @@ mod tests {
         remove_empty_parent_dirs(keep_file.parent().unwrap(), &staging);
         assert!(staging.is_dir());
         assert!(!staging.join("batch-keep").exists());
+    }
+
+    #[test]
+    fn staging_cleanup_excludes_completed_uploads_from_active_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("upload-staging");
+        let done_file = staging.join("batch-done/done.bin");
+        let active_file = staging.join("batch-active/active.bin");
+        let paused_file = staging.join("batch-paused/paused.bin");
+        for f in [&done_file, &active_file, &paused_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"data").unwrap();
+        }
+        let tasks = json!([
+            { "id": "u1", "kind": "upload", "status": "done", "localPath": done_file.to_string_lossy() },
+            { "id": "u2", "kind": "upload", "status": "running", "localPath": active_file.to_string_lossy() },
+            { "id": "u3", "kind": "upload", "status": "paused", "localPath": paused_file.to_string_lossy() },
+        ]);
+        prune_unreferenced_staging_dir(&staging, &tasks);
+
+        assert!(!done_file.exists());
+        assert!(!staging.join("batch-done").exists());
+        assert!(active_file.is_file());
+        assert!(paused_file.is_file());
+    }
+
+    #[test]
+    fn http_range_spec_and_content_range_total_parsing() {
+        assert_eq!(
+            parse_http_range_spec("bytes=0-1023"),
+            Some(HttpRangeSpec::FromTo(0, 1023))
+        );
+        assert_eq!(
+            parse_http_range_spec("BYTES=2097152-"),
+            Some(HttpRangeSpec::From(2_097_152))
+        );
+        assert_eq!(
+            parse_http_range_spec("bytes=-4096"),
+            Some(HttpRangeSpec::Suffix(4096))
+        );
+        assert_eq!(parse_http_range_spec("bytes=500-100"), None);
+        assert_eq!(parse_http_range_spec("bytes=-0"), None);
+        assert_eq!(parse_http_range_spec("bytes=0-10, 20-30"), None);
+        assert_eq!(parse_http_range_spec("items=0-10"), None);
+
+        assert_eq!(
+            parse_content_range_total("bytes 0-2097151/1782579200"),
+            Some(1_782_579_200)
+        );
+        assert_eq!(parse_content_range_total("bytes */42"), Some(42));
+        assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
     }
 }

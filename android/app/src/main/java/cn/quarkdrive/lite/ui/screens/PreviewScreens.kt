@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -37,6 +38,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -63,10 +68,32 @@ fun PreviewOverlay(
     isInPip: Boolean = false,
     onEnterPip: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    if (session.secret) {
+        DisposableEffect(activity, lifecycleOwner) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) {
+                    vm.closePreview()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
     BackHandler { vm.closePreview() }
 
+    val safeEnterPip: () -> Unit = if (session.secret) ({}) else onEnterPip
+
     when (session.kind) {
-        "video", "audio" -> Media3PlayerScreen(session = session, vm = vm, isInPip = isInPip, onEnterPip = onEnterPip)
+        "video", "audio" -> Media3PlayerScreen(session = session, vm = vm, isInPip = isInPip, onEnterPip = safeEnterPip)
         "image" -> ImageViewerScreen(session = session, vm = vm)
         "document" -> DocumentPagesScreen(session = session, vm = vm)
         else -> TextViewerScreen(session = session, vm = vm)
@@ -83,11 +110,14 @@ private fun Media3PlayerScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     var fullscreen by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1.0f) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showQualityMenu by remember { mutableStateOf(false) }
     var playbackError by remember(session.mediaUrl) { mutableStateOf<String?>(null) }
+    var qualitySwitchSeekMs by remember(session.fid) { mutableLongStateOf(0L) }
+    var qualitySwitchPlayWhenReady by remember(session.fid) { mutableStateOf<Boolean?>(null) }
 
     BackHandler(enabled = fullscreen) {
         fullscreen = false
@@ -95,36 +125,81 @@ private fun Media3PlayerScreen(
 
     val prefs = remember(context) { context.getSharedPreferences("qdl_media_progress", Context.MODE_PRIVATE) }
 
-    val allowResume = vm.settings.value.optBoolean("resumePlayback", true)
+    val allowResume = !session.secret && vm.settings.value.optBoolean("resumePlayback", true)
     val exoPlayer = remember(session.fid, session.mediaUrl) {
-        val resumePosMs = prefs.getLong("pos_${session.fid}", 0L)
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.parse(session.mediaUrl)))
-            if (allowResume && resumePosMs > 3000L) {
-                seekTo(resumePosMs)
+        val pendingSwitchPos = qualitySwitchSeekMs
+        val pendingPlayWhenReady = qualitySwitchPlayWhenReady
+        val initialSeekMs = when {
+            pendingSwitchPos > 0L -> pendingSwitchPos
+            allowResume -> prefs.getLong("pos_${session.fid}", 0L).takeIf { it > 3000L } ?: 0L
+            else -> 0L
+        }
+        val initialPlayWhenReady = pendingPlayWhenReady ?: true
+        if (pendingSwitchPos > 0L) qualitySwitchSeekMs = 0L
+        if (pendingPlayWhenReady != null) qualitySwitchPlayWhenReady = null
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        ExoPlayer.Builder(context)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(session.mediaUrl)))
+                if (initialSeekMs > 0L) {
+                    seekTo(initialSeekMs)
+                }
+                prepare()
+                playWhenReady = initialPlayWhenReady
+                addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY) {
+                            playbackError = null
+                        } else if (playbackState == Player.STATE_ENDED) {
+                            if (!session.secret) {
+                                prefs.edit().remove("pos_${session.fid}").apply()
+                            }
+                            if (!session.secret && vm.settings.value.optBoolean("continuousPlay", true)) {
+                                vm.playNextMediaInFolder()
+                            }
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        playbackError = error.localizedMessage ?: "媒体播放失败（${error.errorCodeName}）"
+                    }
+                })
             }
-            prepare()
-            playWhenReady = true
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY) {
-                        playbackError = null
-                    } else if (playbackState == Player.STATE_ENDED) {
-                        prefs.edit().remove("pos_${session.fid}").apply()
-                        if (vm.settings.value.optBoolean("continuousPlay", true)) vm.playNextMediaInFolder()
+    }
+
+    val currentPlayer by rememberUpdatedState(exoPlayer)
+    val currentInPip by rememberUpdatedState(isInPip)
+    val currentKind by rememberUpdatedState(session.kind)
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> currentPlayer.pause()
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!currentInPip && currentKind == "video") {
+                        currentPlayer.pause()
                     }
                 }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    playbackError = error.localizedMessage ?: "媒体播放失败（${error.errorCodeName}）"
-                }
-            })
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
     val directory by vm.files.collectAsState()
     val settings by vm.settings.collectAsState()
-    val showSubs = LocalA1.current.enabled && session.kind == "video" && settings.optBoolean("externalSubtitles")
+    val showSubs = !session.secret && LocalA1.current.enabled && session.kind == "video" && settings.optBoolean("externalSubtitles")
     val candidates = remember(showSubs, directory.items, session.fid) {
         val parent = directory.items.firstOrNull { it.fid == session.fid }?.pdirFid
         if (!showSubs || parent == null) emptyList()
@@ -194,6 +269,11 @@ private fun Media3PlayerScreen(
                 prefs.edit().putLong("pos_${session.fid}", pos).apply()
             }
             exoPlayer.release()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
             activity?.let { act ->
                 act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
@@ -234,10 +314,12 @@ private fun Media3PlayerScreen(
                             DropdownMenu(expanded = showQualityMenu, onDismissRequest = { showQualityMenu = false }) {
                                 session.qualities.forEach { q ->
                                     DropdownMenuItem(
-                                        text = { Text(if (q.locked) "${q.label} (VIP)" else q.label) },
+                                        text = { Text(q.label) },
                                         enabled = !q.locked,
                                         onClick = {
                                             showQualityMenu = false
+                                            qualitySwitchSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                            qualitySwitchPlayWhenReady = exoPlayer.playWhenReady
                                             vm.switchPreviewQuality(q.resolution)
                                         },
                                     )
@@ -276,8 +358,10 @@ private fun Media3PlayerScreen(
                         }
                     }
                     if (session.kind == "video") {
-                        IconButton(onClick = onEnterPip) {
-                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "画中画", tint = Color.White)
+                        if (!session.secret) {
+                            IconButton(onClick = onEnterPip) {
+                                Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "画中画", tint = Color.White)
+                            }
                         }
                         IconButton(onClick = { fullscreen = true }) {
                             Icon(Icons.Rounded.Fullscreen, contentDescription = "全屏", tint = Color.White)
@@ -352,7 +436,7 @@ private fun Media3PlayerScreen(
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (session.kind == "video") {
+                        if (session.kind == "video" && !session.secret) {
                             IconButton(onClick = onEnterPip) {
                                 Icon(
                                     Icons.Rounded.PictureInPictureAlt,

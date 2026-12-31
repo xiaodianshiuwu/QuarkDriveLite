@@ -463,11 +463,19 @@ pub(crate) fn normalize_linux_pkg_version(raw: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxPackageFormat {
+    Deb,
+    Rpm,
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn validate_linux_package_version(
     raw_pkg_version: &str,
     current_version: &str,
     verified_manifest_version: &str,
     allow_rollback: bool,
+    format: LinuxPackageFormat,
 ) -> Result<LinuxPackageVersionDecision> {
     let normalized_pkg = normalize_linux_pkg_version(raw_pkg_version);
     let normalized_cur = normalize_linux_pkg_version(current_version);
@@ -476,7 +484,12 @@ pub(crate) fn validate_linux_package_version(
         return Err(Error::new("INVALID_MANIFEST", "更新包版本与当前版本不匹配"));
     }
     if quark_core::hub::version_is_newer(&normalized_pkg, &normalized_cur) {
-        let needs_downgrade_flag = !normalized_pkg.contains('-')
+        // DEB packages with hyphenated Cargo prerelease versions (e.g. `1.6.0-beta.4`) sort higher
+        // than `1.6.0` in dpkg/apt and require `--allow-downgrades`. RPM prereleases use tilde
+        // (`1.6.0~beta.4`), which sorts lower than `1.6.0` and is a normal upgrade, not a downgrade.
+        let needs_downgrade_flag = format == LinuxPackageFormat::Deb
+            && !current_version.contains('~')
+            && !normalized_pkg.contains('-')
             && normalized_cur.starts_with(&format!("{normalized_pkg}-"));
         return Ok(LinuxPackageVersionDecision {
             is_downgrade: needs_downgrade_flag,
@@ -984,10 +997,11 @@ launch_bundle_exec() {
 }
 
 open_bundle_as_user() {
+  open_bin=${QDL_OPEN_BIN:-/usr/bin/open}
   if [ "$(/usr/bin/id -u)" = 0 ] && [ -n "$orig_uid" ] && [ "$orig_uid" != 0 ]; then
-    /bin/launchctl asuser "$orig_uid" /usr/bin/sudo -u "#$orig_uid" -- /usr/bin/open "$app_dest" >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$orig_uid" /usr/bin/sudo -u "#$orig_uid" -- "$open_bin" "$app_dest" >/dev/null 2>&1 || true
   else
-    /usr/bin/open "$app_dest" >/dev/null 2>&1 || true
+    "$open_bin" "$app_dest" >/dev/null 2>&1 || true
   fi
 }
 
@@ -1087,13 +1101,7 @@ if ! /bin/mv "$previous" "$app_dest"; then
 fi
 keep_previous=0
 save_status restored || true
-case "$old_executable" in
-  ''|.|..|*/*) ;;
-  *)
-    launch_bundle_exec "$old_executable" >/dev/null || true
-    open_bundle_as_user
-    ;;
-esac
+open_bundle_as_user
 exit 1
 "##;
 
@@ -1101,6 +1109,7 @@ exit 1
 const MACOS_PRIVILEGED_WRAPPER: &str = r#"
 stage=$1; helper=$2; pid=$3; pkg=$4; app=$5; status_file=$6; orig_uid=$7; cleanup=${8:-}
 osascript_bin=${QDL_OSASCRIPT_BIN:-/usr/bin/osascript}
+open_bin=${QDL_OPEN_BIN:-/usr/bin/open}
 cleanup_wrapper() {
   if [ ! -f "$stage/keep_stage" ]; then
     /bin/rm -rf -- "$stage" 2>/dev/null || true
@@ -1118,6 +1127,12 @@ if [ "$rc" -ne 0 ]; then
   if [ ! -f "$status_file" ]; then
     /usr/bin/printf 'failed\n' > "$stage/result" 2>/dev/null &&
       /bin/mv -f "$stage/result" "$status_file" 2>/dev/null || true
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    status_val=$(/bin/cat "$status_file" 2>/dev/null || true)
+    if [ "$status_val" != "restored" ] && [ -d "$app" ]; then
+      "$open_bin" "$app" >/dev/null 2>&1 || true
+    fi
   fi
   exit "$rc"
 fi
@@ -1210,6 +1225,7 @@ fn install_deb_package(
         env!("CARGO_PKG_VERSION"),
         verified_manifest_version,
         allow_rollback,
+        LinuxPackageFormat::Deb,
     )?;
     if control("Package").as_deref() != Some(PACKAGE) {
         return Err(Error::new(
@@ -1306,6 +1322,7 @@ fn install_rpm_package(
         env!("CARGO_PKG_VERSION"),
         verified_manifest_version,
         allow_rollback,
+        LinuxPackageFormat::Rpm,
     )?;
     if query("%{NAME}").as_deref() != Some(PACKAGE) {
         return Err(Error::new(
@@ -1525,41 +1542,110 @@ mod tests {
     fn linux_package_version_allows_authorized_rollback_and_blocks_unauthorized_l04() {
         // Authorized Beta -> Stable rollback (DEB & RPM tilde)
         assert_eq!(
-            validate_linux_package_version("1.5.1", "1.6.0-beta.1", "1.5.1", true).unwrap(),
+            validate_linux_package_version(
+                "1.5.1",
+                "1.6.0-beta.1",
+                "1.5.1",
+                true,
+                LinuxPackageFormat::Deb
+            )
+            .unwrap(),
             LinuxPackageVersionDecision { is_downgrade: true }
         );
         assert_eq!(
-            validate_linux_package_version("1.5.1-1", "1.6.0~beta.1", "1.5.1", true).unwrap(),
+            validate_linux_package_version(
+                "1.5.1-1",
+                "1.6.0~beta.1",
+                "1.5.1",
+                true,
+                LinuxPackageFormat::Rpm
+            )
+            .unwrap(),
             LinuxPackageVersionDecision { is_downgrade: true }
         );
         // Unauthorized downgrade MUST be rejected
         assert_eq!(
-            validate_linux_package_version("1.5.1", "1.6.0-beta.1", "1.5.1", false)
-                .unwrap_err()
-                .code,
+            validate_linux_package_version(
+                "1.5.1",
+                "1.6.0-beta.1",
+                "1.5.1",
+                false,
+                LinuxPackageFormat::Deb
+            )
+            .unwrap_err()
+            .code,
             "INVALID_MANIFEST"
         );
         // Authorized rollback MUST match the signed manifest target version
         assert_eq!(
-            validate_linux_package_version("1.4.0", "1.6.0-beta.1", "1.5.1", true)
-                .unwrap_err()
-                .code,
+            validate_linux_package_version(
+                "1.4.0",
+                "1.6.0-beta.1",
+                "1.5.1",
+                true,
+                LinuxPackageFormat::Deb
+            )
+            .unwrap_err()
+            .code,
             "INVALID_MANIFEST"
         );
         // Normal upgrades including RPM tilde prereleases
         assert_eq!(
-            validate_linux_package_version("1.6.0~beta.1", "1.5.1", "1.6.0-beta.1", false).unwrap(),
+            validate_linux_package_version(
+                "1.6.0~beta.1",
+                "1.5.1",
+                "1.6.0-beta.1",
+                false,
+                LinuxPackageFormat::Rpm
+            )
+            .unwrap(),
             LinuxPackageVersionDecision { is_downgrade: false }
         );
         assert_eq!(
-            validate_linux_package_version("1.6.0~beta.2", "1.6.0-beta.1", "1.6.0-beta.2", false)
-                .unwrap(),
+            validate_linux_package_version(
+                "1.6.0~beta.2",
+                "1.6.0-beta.1",
+                "1.6.0-beta.2",
+                false,
+                LinuxPackageFormat::Rpm
+            )
+            .unwrap(),
             LinuxPackageVersionDecision { is_downgrade: false }
         );
-        // Same base version beta -> stable triggers package-manager downgrade flag for hyphenated beta
+        // Same base version beta -> stable: DEB hyphenated beta requires downgrade flag,
+        // while RPM tilde beta (1.6.0~beta.4 < 1.6.0) is a normal upgrade (NOT a downgrade).
         assert_eq!(
-            validate_linux_package_version("1.6.0", "1.6.0-beta.1", "1.6.0", false).unwrap(),
+            validate_linux_package_version(
+                "1.6.0",
+                "1.6.0-beta.1",
+                "1.6.0",
+                false,
+                LinuxPackageFormat::Deb
+            )
+            .unwrap(),
             LinuxPackageVersionDecision { is_downgrade: true }
+        );
+        assert_eq!(
+            validate_linux_package_version(
+                "1.6.0",
+                "1.6.0-beta.4",
+                "1.6.0",
+                false,
+                LinuxPackageFormat::Rpm
+            )
+            .unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: false }
+        );
+        assert_eq!(
+            validate_linux_package_version(
+                "1.6.0",
+                "1.6.0~beta.4",
+                "1.6.0",
+                false,
+                LinuxPackageFormat::Rpm
+            )
+            .unwrap(),
+            LinuxPackageVersionDecision { is_downgrade: false }
         );
     }
 
@@ -1603,6 +1689,14 @@ mod tests {
             let fake_osascript = tmp.path().join("fake-osascript.sh");
             std::fs::write(&fake_osascript, "#!/bin/sh\nexit 1\n").unwrap();
             std::fs::set_permissions(&fake_osascript, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let open_log = tmp.path().join("open.log");
+            let fake_open = tmp.path().join("fake-open.sh");
+            std::fs::write(
+                &fake_open,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n", open_log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
@@ -1617,6 +1711,7 @@ mod tests {
                 .arg(unsafe { libc::geteuid() }.to_string())
                 .arg("")
                 .env("QDL_OSASCRIPT_BIN", &fake_osascript)
+                .env("QDL_OPEN_BIN", &fake_open)
                 .output()
                 .unwrap();
 
@@ -1626,11 +1721,16 @@ mod tests {
                 std::fs::read_to_string(app.join("Contents/version.txt")).unwrap(),
                 "1.5.1"
             );
+            assert_eq!(
+                std::fs::read_to_string(&open_log).unwrap().trim(),
+                app.display().to_string(),
+                "denied auth wrapper must relaunch exited app once"
+            );
             assert!(!stage.exists(), "stage directory should be cleaned on auth denial");
         }
 
         // Case 2: Privileged helper swaps new app that exits immediately without writing ready ->
-        // MUST restore previous.app (1.5.1), write "restored", clean unpacked, and exit non-zero!
+        // MUST restore previous.app (1.5.1), write "restored", relaunch once via open, clean unpacked, and exit non-zero!
         {
             let tmp = tempfile::tempdir().unwrap();
             let app = make_dummy_app(tmp.path(), "1.5.1", "#!/bin/sh\nexit 0\n");
@@ -1652,6 +1752,14 @@ mod tests {
             std::fs::write(&helper, MACOS_PRIVILEGED_HELPER).unwrap();
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
             let status_file = tmp.path().join("update-result.txt");
+            let open_log = tmp.path().join("open-rollback.log");
+            let fake_open = tmp.path().join("fake-open-rollback.sh");
+            std::fs::write(
+                &fake_open,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n", open_log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let out = std::process::Command::new("/bin/sh")
                 .arg(&helper)
@@ -1663,6 +1771,7 @@ mod tests {
                 .arg(unsafe { libc::geteuid() }.to_string())
                 .arg("")
                 .env("QDL_SKIP_CODESIGN_FOR_TEST", "1")
+                .env("QDL_OPEN_BIN", &fake_open)
                 .output()
                 .unwrap();
 
@@ -1672,6 +1781,11 @@ mod tests {
                 std::fs::read_to_string(app.join("Contents/version.txt")).unwrap(),
                 "1.5.1",
                 "previous.app must be restored intact"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&open_log).unwrap().lines().count(),
+                1,
+                "rollback must relaunch previous app exactly once via open"
             );
             assert!(!stage.join("unpacked").exists(), "unpacked must be cleaned in cleanup_elevated");
             assert!(!stage.join("failed.app").exists(), "failed.app must be cleaned in cleanup_elevated");

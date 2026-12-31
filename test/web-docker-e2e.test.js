@@ -104,7 +104,7 @@ test('Docker/NAS Web E2E: real Chrome unlock, LAN clipboard, concurrent upload, 
     QDL_WEB_BIND: '0.0.0.0',
     QDL_WEB_PORT: '0',
     QDL_WEB_CONTAINER: '1',
-    QDL_WEB_ALLOWED_HOSTS: 'nas.local, 192.168.1.100',
+    QDL_WEB_ALLOWED_HOSTS: 'nas.local:8787, 192.168.1.100',
     QDL_WEB_ACCESS_KEY: accessKey,
   };
 
@@ -137,6 +137,19 @@ test('Docker/NAS Web E2E: real Chrome unlock, LAN clipboard, concurrent upload, 
   const proxyCookieHeader = String(okHttpsProxy.headers['set-cookie'] || '');
   assert.ok(proxyCookieHeader.includes('HttpOnly') && proxyCookieHeader.includes('SameSite=Strict') && proxyCookieHeader.includes('Secure'));
   const proxyCookie = proxyCookieHeader.split(';')[0];
+
+  // Verify QDL_WEB_ALLOWED_HOSTS with :port (nas.local:8787) and reverse proxy Host: nas.local:443 + Origin: https://nas.local
+  const okWithPort = await httpReq(srv1.port, 'GET', '/', { Host: 'nas.local:8787' });
+  assert.equal(okWithPort.status, 200);
+
+  const okProxyExplicit443 = await httpReq(srv1.port, 'POST', '/api/access', {
+    Host: 'nas.local:443',
+    Origin: 'https://nas.local',
+    'Content-Type': 'application/json',
+    'Content-Length': loginPayload.length,
+  }, loginPayload);
+  assert.equal(okProxyExplicit443.status, 200);
+  assert.ok(String(okProxyExplicit443.headers['set-cookie'] || '').includes('Secure'));
 
   // Verify L02 rejection of Windows drive path on Unix Docker host
   const badDirBody = Buffer.from(JSON.stringify({ method: 'settings.set', params: { downloadDir: 'C:\\Downloads' } }));

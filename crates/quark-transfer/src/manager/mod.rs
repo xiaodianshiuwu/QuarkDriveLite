@@ -1225,6 +1225,10 @@ impl TransferManager {
             }
         });
     }
+    #[cfg(test)]
+    pub(crate) fn disable_scheduler_for_test(&self) {
+        self.inner.started.store(true, Ordering::SeqCst);
+    }
     fn start_scheduler(&self) {
         self.start_flusher();
         if self.inner.started.swap(true, Ordering::SeqCst) {
@@ -2485,6 +2489,8 @@ impl TransferManager {
                         let mut dir_map = self.inner.download_dir_map.lock().unwrap();
                         dir_map.resolve_batch(&raw_rel_batch)?
                     };
+                    let mut seen_batch_entries: HashSet<(String, String, String)> =
+                        HashSet::with_capacity(items.len());
                     for (index, item) in items.iter().enumerate() {
                         let value = item
                             .as_str()
@@ -2507,17 +2513,24 @@ impl TransferManager {
                             None
                         };
                         let was_share = share_context.is_some();
-                        let ts = now();
-                        let id = Uuid::new_v4().to_string();
                         let (resolved_dir_path, resolved_sources) = &resolved_rel_dirs[index];
                         let local_dir = resolved_dir_path.to_string_lossy().into_owned();
+                        let name =
+                            crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
+                        if !seen_batch_entries.insert((
+                            value.to_owned(),
+                            local_dir.clone(),
+                            name.clone(),
+                        )) {
+                            continue;
+                        }
+                        let ts = now();
+                        let id = Uuid::new_v4().to_string();
                         let (download_rel_base, download_rel_sources) = if resolved_sources.is_empty() {
                             (None, None)
                         } else {
                             (Some(base_local_dir.clone()), Some(resolved_sources.clone()))
                         };
-                        let name =
-                            crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
                         let seeded_size_opt = params["sizes"].get(index).and_then(Value::as_u64);
                         let explicit_known = params["sizeKnowns"].get(index).and_then(Value::as_bool);
                         let seeded_size = seeded_size_opt.unwrap_or(0);
@@ -3302,3 +3315,104 @@ pub(crate) fn fixture(dir: &Path) -> (TransferManager, String) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_dedup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ui03_transfer_download_deduplicates_batch_entries_and_preserves_distinct_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        core.set_settings(json!({"shareLinksEnabled": true})).unwrap();
+        let manager = TransferManager::open(core).unwrap();
+        manager.inner.started.store(true, Ordering::SeqCst);
+
+        // 200 entries from a repeated 100-item share page collapse to 100 distinct pending tasks in order.
+        let fids: Vec<String> = (0..200).map(|i| format!("file-{}", i % 100)).collect();
+        let tokens: Vec<String> = (0..200).map(|i| format!("tok-{}", i % 100)).collect();
+        let batch = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": fids,
+                    "names": fids,
+                    "fidTokens": tokens,
+                    "share": { "pwdId": "sharePwd123", "stoken": "fake" },
+                    "localDir": dir.path(),
+                    "sizes": vec![3u64; 200],
+                    "sizeKnowns": vec![true; 200],
+                    "relDirs": vec![vec!["folder"]; 200],
+                    "relDirFids": vec![vec!["parent"]; 200],
+                }),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<String> = batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 100);
+        for (idx, id) in ids.iter().enumerate() {
+            let task = manager.task(id).unwrap();
+            assert_eq!(task.status, "pending");
+            assert!(task.was_share);
+            assert_eq!(task.fid.as_deref(), Some(format!("file-{idx}").as_str()));
+            assert_eq!(task.name, format!("file-{idx}"));
+        }
+
+        // Same fid targeting two different relDirs MUST remain 2 distinct tasks.
+        let diff_dirs = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["same-fid", "same-fid"],
+                    "names": ["doc.pdf", "doc.pdf"],
+                    "localDir": dir.path(),
+                    "sizes": [10u64, 10u64],
+                    "sizeKnowns": [true, true],
+                    "relDirs": [["dir-a"], ["dir-b"]],
+                    "relDirFids": [["fa"], ["fb"]],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_dirs.as_array().unwrap().len(), 2);
+
+        // Same fid targeting two different names in the same dir MUST remain 2 distinct tasks.
+        let diff_names = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["same-fid-2", "same-fid-2"],
+                    "names": ["first.pdf", "second.pdf"],
+                    "localDir": dir.path(),
+                    "sizes": [10u64, 10u64],
+                    "sizeKnowns": [true, true],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_names.as_array().unwrap().len(), 2);
+
+        // Two distinct fids sharing local_dir and name MUST remain 2 distinct tasks.
+        let diff_fids = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["fid-x", "fid-y"],
+                    "names": ["same.txt", "same.txt"],
+                    "localDir": dir.path(),
+                    "sizes": [10u64, 10u64],
+                    "sizeKnowns": [true, true],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_fids.as_array().unwrap().len(), 2);
+    }
+}

@@ -9,7 +9,7 @@
 **A lightweight, ad-free, fully open-source (AGPL-3.0-only) cross-platform Quark Cloud Drive client**  
 Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS (Borderless), Linux `x64`/`ARM64` (DEB · RPM · AppImage · AUR · Flatpak · Nix), Docker / NAS / Static Web, and Native Android 8.0–16 (3-ABI)**
 
-[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.4-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4)
+[![Beta](https://img.shields.io/badge/beta-v1.6.0--beta.5-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5)
 [![Release](https://img.shields.io/badge/stable-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -18,9 +18,12 @@ Built with **Tauri 2 + Rust + Jetpack Compose** for **Windows, macOS (Borderless
 [![Privacy](https://img.shields.io/badge/stable%20default-zero%20telemetry-10b981?style=flat-square)](#architecture--security)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**Try v1.6.0-beta.4**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Linux Guide**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
+[**Try v1.6.0-beta.5**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5) · [**Stable v1.5.1**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**Features**](#core-features) · [**Screenshots**](#screenshots) · [**Quick Start**](#quick-start) · [**Linux Guide**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android**](docs/ANDROID.md) · [**Changelog**](CHANGELOG.md)
 
 </div>
+
+> [!IMPORTANT]
+> **Mandatory Telemetry Notice for Official Beta Builds (Cannot Be Disabled)**: Official pre-release Beta builds **enforce anonymous runtime, error, and transfer-performance diagnostics that cannot be turned off in-app** (never collecting file contents, filenames, local paths, file IDs, direct URLs, cookies, tokens, share passcodes, account IDs, or client IP addresses). If you prefer strict zero-telemetry or opt-in control, use an **official Stable release** or build directly from this public source repository.
 
 ---
 
@@ -212,7 +215,7 @@ QuarkDriveLite/
 
 ### Security & Privacy Guarantees
 
-- **Strict zero telemetry by default in stable builds**: Official stable releases disable author-server connections by default. When explicitly enabled by the user, it is used solely for signed update checks, announcements, two-way feedback, and PII-stripped diagnostics (never filenames, paths, file contents, IDs, direct URLs, cookies, tokens, share passcodes, account IDs, or IP addresses). Public source builds compile an offline `hub.rs` stub with zero remote server endpoints.
+- **Strict zero telemetry by default in stable builds (mandatory in Beta)**: Official **Stable** releases disable author-server connections by default; when explicitly enabled, it is used solely for signed update checks, announcements, two-way feedback, and PII-stripped diagnostics. Official **Beta** pre-releases enforce anonymous diagnostic telemetry that **cannot be disabled in-app** (both strictly exclude filenames, paths, file contents, IDs, direct URLs, cookies, tokens, share passcodes, account IDs, and IP addresses). Public source builds compile an offline `hub.rs` stub with zero remote server endpoints.
 - **Local encrypted credentials**: Cookies, sessions, and temporary share credentials are stored locally in an isolated profile directory encrypted with **QCK2 AES-256-GCM**, never exposed to the renderer DOM; temporary direct-download share tokens are wiped upon completion.
 - **Strictly local clipboard detection**: Share-link detection runs in-memory on the first 4 KiB of clipboard text, never transmits clipboard contents, and can be disabled anytime.
 - **Process & origin isolation**: Remote login windows have zero local system IPC privileges; `quark-web` enforces loopback binding, `Host`/`Origin` validation, and access-key sessions.

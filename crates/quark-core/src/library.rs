@@ -243,7 +243,7 @@ impl Core {
                 }
                 "starred" => {
                     self.request(gen, Method::POST, "/2/clouddrive/file/advanced_sort", &[("kkkk", "1".into())],
-                        Some(json!({"_page": page, "_size": size, "label": "LIKE", "fetch_pdir_name": 1, "fetch_like": 1}))).await?
+                        Some(json!({"page": page, "size": size, "label": "LIKE", "fetch_pdir_name": 1, "fetch_like": 1, "fetch_recent_behavior": 1}))).await?
                 }
                 "shareCreate" => {
                     let fids = collect_unique_ids(p["fids"].as_array(), 256)?;
@@ -357,7 +357,9 @@ impl Core {
                         "fetch_update_files": 1,
                         "share_read_statues": [0, 1],
                         "filter_low_quality_file": 1,
-                        "filter_old_share": 1
+                        "filter_old_share": 1,
+                        "filter_share_when_empty_file": 1,
+                        "read_update_list": 1
                     })).await?
                 }
                 "deepRecycle" => {
@@ -428,9 +430,9 @@ impl Core {
                     for (idx, chunk) in chunks.iter().enumerate() {
                         self.ensure_session(gen)?;
                         let body = if is_remove {
-                            json!({"record_list": chunk, "only_recycle": true})
+                            json!({"select_mode": 2, "record_list": chunk, "only_recycle": true})
                         } else {
-                            json!({"record_list": chunk, "lock_concurr_op": 1})
+                            json!({"select_mode": 2, "record_list": chunk, "lock_concurr_op": 1})
                         };
                         let res = match self
                             .post_in_session(gen, "/1/clouddrive/file/deep_recycle/recover", body)
@@ -475,8 +477,10 @@ impl Core {
                 }
                 "series" => {
                     let env = self.get_in_session(gen, "/1/clouddrive/series/list", &[
-                        ("_page", page.to_string()),
-                        ("_size", size.to_string()),
+                        ("page", page.to_string()),
+                        ("size", size.to_string()),
+                        ("source", "save_as".into()),
+                        ("sort", "updated_at:desc".into()),
                     ]).await?;
                     let data = &env["data"];
                     let raw = data["series_list"]
@@ -511,11 +515,13 @@ impl Core {
                     }));
                 }
                 "devices" => {
+                    let backup_q = [("fetch_pad", "1".into()), ("fetch_smart", "1".into())];
+                    let insight_q = [("feature", "crowd_id".into())];
                     let (dev_res, storage_res, backup_res, insight_res) = tokio::join!(
                         self.post_in_session(gen, "/1/clouddrive/device/list", json!({})),
                         self.get_in_session(gen, "/1/clouddrive/storage/device", &[]),
-                        self.get_in_session(gen, "/1/clouddrive/backup/setting/list", &[]),
-                        self.get_in_session(gen, "/1/clouddrive/user/insight", &[]),
+                        self.get_in_session(gen, "/1/clouddrive/backup/setting/list", &backup_q),
+                        self.get_in_session(gen, "/1/clouddrive/user/insight", &insight_q),
                     );
                     let mut any_ok = false;
                     let mut last_error: Option<Error> = None;
@@ -597,10 +603,21 @@ impl Core {
                 "docConvert" => {
                     let fid = arg(&p, "fid", 256)?;
                     let origin_type = arg(&p, "originType", 32)?.to_ascii_uppercase();
-                    let target_type = arg(&p, "targetType", 32)?.to_ascii_uppercase();
-                    if !matches!(origin_type.as_str(), "PDF" | "WORD" | "DOC" | "DOCX" | "EXCEL" | "XLS" | "XLSX" | "PPT" | "PPTX")
-                        || !matches!(target_type.as_str(), "PDF" | "WORD" | "EXCEL" | "PPT" | "LONG_IMG" | "IMG")
-                    {
+                    let raw_target_type = arg(&p, "targetType", 32)?.to_ascii_uppercase();
+                    let target_type = match raw_target_type.as_str() {
+                        "WORD" | "DOC" => "DOC",
+                        "EXCEL" | "XLS" => "XLS",
+                        "IMG" | "PAGE_IMG" => "PAGE_IMG",
+                        "PPT" => "PPT",
+                        "PDF" => "PDF",
+                        "LONG_IMG" => "LONG_IMG",
+                        "TXT" => "TXT",
+                        _ => return Err(Error::new("INVALID_ARG", "暂不支持该文档转换格式")),
+                    };
+                    if !matches!(
+                        origin_type.as_str(),
+                        "PDF" | "WORD" | "DOC" | "DOCX" | "EXCEL" | "XLS" | "XLSX" | "PPT" | "PPTX" | "TXT"
+                    ) {
                         return Err(Error::new("INVALID_ARG", "暂不支持该文档转换格式"));
                     }
                     let pwd = p["pwd"].as_str().map(str::trim).unwrap_or("");
@@ -627,11 +644,19 @@ impl Core {
                         &extra,
                     ).await?;
                     let data = &env["data"];
+                    let target_fid = {
+                        let direct = text(&data["fid"]);
+                        if !direct.is_empty() {
+                            direct
+                        } else {
+                            text(&data["save_as"]["save_as_top_fids"][0])
+                        }
+                    };
                     return Ok(json!({
                         "ok": true,
                         "taskId": text(&data["task_id"]),
                         "done": truth(&data["finish"]),
-                        "targetFid": text(&data["save_as"]["save_as_top_fids"][0]),
+                        "targetFid": target_fid,
                     }));
                 }
                 "docConvertTask" => {
@@ -642,13 +667,21 @@ impl Core {
                         ("retry_index", retry.to_string()),
                     ]).await?;
                     let data = &env["data"];
+                    let target_fid = {
+                        let direct = text(&data["fid"]);
+                        if !direct.is_empty() {
+                            direct
+                        } else {
+                            text(&data["save_as"]["save_as_top_fids"][0])
+                        }
+                    };
                     return Ok(json!({
                         "taskId": task_id,
                         "status": number(&data["status"], 0),
                         "progress": number(&data["progress"], 0),
                         "done": number(&data["status"], 0) == 2,
                         "failed": number(&data["status"], 0) == 3,
-                        "targetFid": text(&data["save_as"]["save_as_top_fids"][0]),
+                        "targetFid": target_fid,
                     }));
                 }
                 _=>return Err(invalid())

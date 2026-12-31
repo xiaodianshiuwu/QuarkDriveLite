@@ -654,6 +654,17 @@
     clearBanner('auth');
   }
 
+  function isAccountAlreadyApplied(next) {
+    var cur = state.account;
+    if (!cur || !next || typeof next !== 'object') return false;
+    if (Number.isSafeInteger(cur.sessionGeneration) && Number.isSafeInteger(next.sessionGeneration)) {
+      return cur.sessionGeneration === next.sessionGeneration &&
+        !!cur.loggedIn === !!next.loggedIn &&
+        !!cur.expired === !!next.expired;
+    }
+    return false;
+  }
+
   var loginViewGeneration = 0;
   async function doLogin() {
     // Focusing an existing login must not invalidate its pending success.
@@ -662,13 +673,15 @@
       var s = await API.auth.login();
       if (current !== loginViewGeneration || (s && s.loginPending)) return;
       loginViewGeneration += 1;
+      var alreadyApplied = isAccountAlreadyApplied(s);
       invalidateDirCache();
-      resetSessionViews();
+      if (!alreadyApplied) resetSessionViews();
       if (state.chat) state.chat.loaded = false;
-      applyAccount(s);
+      applyAccount(s, { skipReset: !alreadyApplied });
       clearExpiredBanner();
       toast('ok', '登录成功');
       refreshQuota();
+      refreshTransfers();
       if (state.view === 'files') reloadCurrent();
       else pendingFilesRefresh = true;
     } catch (err) {
@@ -837,16 +850,18 @@
               if (p && p.state === 'canceled') { qrResult = 'QR_CANCELED'; statusEl.textContent = '扫码已取消，请刷新二维码'; svgWrap.style.opacity = '0.35'; return; }
               if (p && p.state === 'ok') {
                 var acct = p.account || { loggedIn: true, expired: false };
+                var alreadyApplied = isAccountAlreadyApplied(acct);
                 invalidateDirCache();
-                resetSessionViews();
+                if (!alreadyApplied) resetSessionViews();
                 if (state.chat) state.chat.loaded = false;
-                applyAccount(acct);
+                applyAccount(acct, { skipReset: !alreadyApplied });
                 clearExpiredBanner();
                 state.betaMetrics.qrLoginOk += 1;
                 qrResult = 'QR_OK';
                 activeToken = '';
                 toast('ok', '登录成功');
                 refreshQuota();
+                refreshTransfers();
                 if (state.view === 'files') reloadCurrent();
                 else pendingFilesRefresh = true;
                 if (state.view === 'recycle') loadRecycle({ reset: true });
@@ -1010,14 +1025,20 @@
     if (!ok) return;
     loginViewGeneration += 1;
     try {
-      await API.auth.logout();
+      var logoutRes = await API.auth.logout();
+      var nextAcct = { loggedIn: false, expired: false };
+      if (logoutRes && Number.isSafeInteger(logoutRes.sessionGeneration)) {
+        nextAcct.sessionGeneration = logoutRes.sessionGeneration;
+      }
+      var alreadyApplied = isAccountAlreadyApplied(nextAcct);
       invalidateDirCache();
       scrollPosMap.clear();
       state.history = [];
       state.historyIndex = -1;
-      resetSessionViews();
-      applyAccount({ loggedIn: false, expired: false });
+      if (!alreadyApplied) resetSessionViews();
+      applyAccount(nextAcct, { skipReset: !alreadyApplied });
       clearExpiredBanner();
+      refreshTransfers();
       toast('info', '已退出登录');
     } catch (err) {
       reportError(err, '退出登录失败');
@@ -1078,8 +1099,9 @@
    * 账号区
    * ================================================================== */
 
-  function applyAccount(s) {
+  function applyAccount(s, opts) {
     if (!s || typeof s !== 'object') return;
+    var skipReset = !!(opts && opts.skipReset);
     var previous = state.account;
     if (previous && Number.isSafeInteger(previous.sessionGeneration) &&
         Number.isSafeInteger(s.sessionGeneration) && s.sessionGeneration < previous.sessionGeneration) return;
@@ -1128,7 +1150,10 @@
       resetList();
       renderCrumbs();
       updateFilterPills();
-      resetSessionViews();
+      if (!skipReset) {
+        resetSessionViews();
+        refreshTransfers();
+      }
       if (s.loggedIn && !s.expired) {
         pendingFilesRefresh = true;
       } else {
@@ -1139,6 +1164,10 @@
       state.loadedOnce = false;
       pendingFilesRefresh = true;
       if (state.chat) state.chat.loaded = false;
+      if (!skipReset && previous && Number.isSafeInteger(previous.sessionGeneration)) {
+        resetSessionViews();
+        refreshTransfers();
+      }
     }
     if (s.expired === true) showExpiredBanner();
     else if (s.loggedIn === true) clearExpiredBanner();
@@ -2966,7 +2995,9 @@
   var OPS = _fileOpsMod.OPS, currentDirName = _fileOpsMod.currentDirName,
     previewType = _fileOpsMod.previewType, previewKey = _fileOpsMod.previewKey,
     previewLabel = _fileOpsMod.previewLabel, openItem = _fileOpsMod.openItem,
-    awaitTask = _fileOpsMod.awaitTask, sleep = _fileOpsMod.sleep,
+    awaitTask = _fileOpsMod.awaitTask, removeItemsLocally = _fileOpsMod.removeItemsLocally,
+    isPartialBatchResult = _fileOpsMod.isPartialBatchResult,
+    describePartialBatch = _fileOpsMod.describePartialBatch, sleep = _fileOpsMod.sleep,
     ensureLoggedInForWrite = _fileOpsMod.ensureLoggedInForWrite,
     extractQuarkShareLinks = _fileOpsMod.extractQuarkShareLinks,
     downloadItems = _fileOpsMod.downloadItems, onUploadClick = _fileOpsMod.onUploadClick,
@@ -3085,7 +3116,7 @@
   function shareUi() {
     return getOptional('share', { API, sameAccountSession, sanitizeDownloadSize, shareTaskOrigin, trimMapLimit, maybeOfferCouponBanner, DEFAULT_SORT, ROOT_FID, awaitTask, el,
       ensureLoggedInForWrite, extractQuarkShareLinks, fmtSize, fmtTime, friendlyErrorMessage, h,
-      hasActiveOverlay, icon, iconFor, invalidateDirCache, openOverlay, pickDirDialog,
+      hasActiveOverlay, icon, iconFor, invalidateDirCache, isPartialBatchResult, describePartialBatch, openOverlay, pickDirDialog,
       refreshQuota, refreshTransfers, reloadCurrent, saveSettings, state, toast });
   }
 
@@ -3232,7 +3263,8 @@
     }
     var tools = await getOptional('library', { API, h, icon, openOverlay, fmtTime, fmtSize, copyText, toast,
       state, openItem, previewKey, previewType, navigate, resetLayout, toolNames, currentDirName, confirmDialog,
-      pickDirDialog, promptDialog, reloadCurrent, openShareImportModal, downloadItems, updateShortcuts });
+      pickDirDialog, promptDialog, reloadCurrent, openShareImportModal, downloadItems, updateShortcuts,
+      sameAccountSession, awaitTask, invalidateDirCache });
     if (tools && !needsLoginState()) tools.open(keys, target);
   }
 
@@ -4292,10 +4324,25 @@
     renderSettingsAccountHint();
   }
 
+  var SETTING_LIMITS = {
+    uploadConcurrency: { min: 1, max: 16, dflt: 3, label: '同时上传的文件数' },
+    uploadPartConcurrency: { min: 1, max: 32, dflt: 4, label: '上传分片并发' },
+    downloadConcurrency: { min: 1, max: 16, dflt: 2, label: '同时下载的文件数' },
+    downloadParallel: { min: 1, max: 64, dflt: 16, label: '单文件下载连接上限' },
+    backgroundMetadataTimeoutSeconds: { min: 0, max: 600, dflt: 10, label: '后台刷新等待时间' }
+  };
+
   async function saveSettings(patch) {
     try {
       var s = await API.settings.set(patch);
       acceptSettings(s);
+      if (patch && typeof patch === 'object' && s && typeof s === 'object') {
+        Object.keys(SETTING_LIMITS).forEach(function (key) {
+          if (typeof patch[key] === 'number' && typeof s[key] === 'number' && s[key] !== patch[key]) {
+            toast('info', SETTING_LIMITS[key].label + '已按系统范围调整为 ' + s[key]);
+          }
+        });
+      }
       return true;
     } catch (err) {
       renderSettings();
@@ -4899,9 +4946,25 @@
           label: '加入云端星标',
           icon: 'check',
           run: function () {
-            API.fs.library({ action: 'star', fids: sel.map(function (x) { return String(x.fid); }) })
-              .then(function () { toast('ok', '已加入云端星标'); })
-              .catch(function (err) { reportError(err, '星标失败'); });
+            var writeAccount = state.account;
+            if (!ensureLoggedInForWrite('星标')) return;
+            API.fs.library({
+              action: 'star',
+              fids: sel.map(function (x) { return String(x.fid); }),
+              _expectedSessionGeneration: writeAccount && writeAccount.sessionGeneration
+            })
+              .then(function (res) {
+                if (!sameAccountSession(writeAccount)) return;
+                if (isPartialBatchResult(res)) {
+                  toast('warn', describePartialBatch('加入云端星标', res, sel.length));
+                } else {
+                  toast('ok', '已加入云端星标');
+                }
+              })
+              .catch(function (err) {
+                if (!sameAccountSession(writeAccount)) return;
+                reportError(err, '星标失败');
+              });
           }
         });
       }
@@ -4910,14 +4973,38 @@
           label: '移入隐私空间',
           icon: 'lock',
           run: async function () {
+            var writeAccount = state.account;
+            var originFid = state.fid;
+            var fids = sel.map(function (x) { return String(x.fid); });
+            if (!ensureLoggedInForWrite('移入隐私空间')) return;
             if (!await confirmDialog({ title: '移入隐私空间', message: '将选中的 ' + sel.length + ' 个项目移入隐私空间？移入后可在「工具 → 隐私空间」解锁查看。', confirmText: '移入' })) return;
+            if (!sameAccountSession(writeAccount)) return;
             try {
-              var res = await API.secret.move({ fids: sel.map(function (x) { return String(x.fid); }), direction: 'in' });
-              invalidateDirCache(state.fid);
-              clearSelection();
-              toast('ok', res && res.done ? '已移入隐私空间' : '已提交移入隐私空间任务');
-              reloadCurrent();
-            } catch (err) { reportError(err, '移入隐私空间失败'); }
+              var res = await API.secret.move({
+                _expectedSessionGeneration: writeAccount.sessionGeneration,
+                fids: fids,
+                direction: 'in'
+              });
+              if (!sameAccountSession(writeAccount)) return;
+              invalidateDirCache(originFid);
+              var partial = isPartialBatchResult(res);
+              var effectiveFids = partial
+                ? (Array.isArray(res.succeededIds) ? res.succeededIds.map(String) : [])
+                : fids;
+              if (partial) {
+                toast('warn', describePartialBatch('移入隐私空间', res, fids.length));
+              } else {
+                clearSelection();
+                toast('ok', res && res.done ? '已移入隐私空间' : '已提交移入隐私空间任务');
+              }
+              if (state.mode === 'browse' && String(originFid) === String(state.fid) && effectiveFids.length) {
+                removeItemsLocally(effectiveFids);
+              }
+              await awaitTask(res, '移入隐私空间', originFid, undefined, { removedFids: effectiveFids, partial: partial });
+            } catch (err) {
+              if (!sameAccountSession(writeAccount)) return;
+              reportError(err, '移入隐私空间失败');
+            }
           }
         });
       }
@@ -5089,7 +5176,7 @@
     }
     el.upConc.addEventListener('input', updatePerfWarning);
     el.upConc.addEventListener('change', function () {
-      var v = minInt(el.upConc.value, 1, 3);
+      var v = clampInt(el.upConc.value, SETTING_LIMITS.uploadConcurrency.min, SETTING_LIMITS.uploadConcurrency.max, SETTING_LIMITS.uploadConcurrency.dflt);
       el.upConc.value = v;
       updatePerfWarning();
       saveSettings({ uploadConcurrency: v });
@@ -5097,7 +5184,7 @@
     if (el.upPart) {
       el.upPart.addEventListener('input', updatePerfWarning);
       el.upPart.addEventListener('change', function () {
-        var v = minInt(el.upPart.value, 1, 4);
+        var v = clampInt(el.upPart.value, SETTING_LIMITS.uploadPartConcurrency.min, SETTING_LIMITS.uploadPartConcurrency.max, SETTING_LIMITS.uploadPartConcurrency.dflt);
         el.upPart.value = v;
         updatePerfWarning();
         saveSettings({ uploadPartConcurrency: v });
@@ -5105,7 +5192,7 @@
     }
     el.downConc.addEventListener('input', updatePerfWarning);
     el.downConc.addEventListener('change', function () {
-      var v = minInt(el.downConc.value, 1, 2);
+      var v = clampInt(el.downConc.value, SETTING_LIMITS.downloadConcurrency.min, SETTING_LIMITS.downloadConcurrency.max, SETTING_LIMITS.downloadConcurrency.dflt);
       el.downConc.value = v;
       updatePerfWarning();
       saveSettings({ downloadConcurrency: v });
@@ -5113,14 +5200,16 @@
     if (el.downParallel) {
       el.downParallel.addEventListener('input', updatePerfWarning);
       el.downParallel.addEventListener('change', function () {
-        var v = minInt(el.downParallel.value, 1, 16);
+        var v = clampInt(el.downParallel.value, SETTING_LIMITS.downloadParallel.min, SETTING_LIMITS.downloadParallel.max, SETTING_LIMITS.downloadParallel.dflt);
         el.downParallel.value = v;
         updatePerfWarning();
         saveSettings({ downloadParallel: v });
       });
     }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
-      saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 10) });
+      var v = clampInt(el.metadataTimeout.value, SETTING_LIMITS.backgroundMetadataTimeoutSeconds.min, SETTING_LIMITS.backgroundMetadataTimeoutSeconds.max, SETTING_LIMITS.backgroundMetadataTimeoutSeconds.dflt);
+      el.metadataTimeout.value = v;
+      saveSettings({ backgroundMetadataTimeoutSeconds: v });
     });
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });
@@ -5544,6 +5633,12 @@
     var n = parseInt(v, 10);
     if (!isFinite(n)) return dflt;
     return Math.max(min, n);
+  }
+
+  function clampInt(v, min, max, dflt) {
+    var n = parseInt(v, 10);
+    if (!isFinite(n)) return dflt;
+    return Math.max(min, Math.min(max, n));
   }
 
   function runRowOp(op, item) {

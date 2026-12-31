@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import cn.quarkdrive.lite.MainActivity
 import cn.quarkdrive.lite.QuarkApplication
 import cn.quarkdrive.lite.data.Formatters
+import cn.quarkdrive.lite.data.QuarkRepository
 import cn.quarkdrive.lite.data.TransferSummary
 import cn.quarkdrive.lite.data.TransferTask
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +27,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -42,6 +42,117 @@ data class TransferNotificationSnapshot(
     val indeterminate: Boolean,
     val isUploadOnly: Boolean,
 )
+
+sealed class PauseAllOutcome {
+    data object ConfirmedPaused : PauseAllOutcome()
+    data class PauseFailed(val message: String) : PauseAllOutcome()
+    data class SyncFailedAfterPause(val message: String) : PauseAllOutcome()
+    data class StillActiveAfterPause(val activeCount: Int) : PauseAllOutcome()
+}
+
+internal data class PauseNotificationSpec(
+    val title: String,
+    val text: String,
+    val withResumeAction: Boolean,
+    val withRetryPauseAction: Boolean,
+    val stopForeground: Boolean,
+)
+
+internal suspend fun executePauseAllAndVerify(
+    pauseAll: suspend () -> Unit,
+    syncTransfers: suspend () -> List<TransferTask>,
+): PauseAllOutcome {
+    val pauseResult = runCatching { pauseAll() }
+    if (pauseResult.isFailure) {
+        val msg = pauseResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "请打开应用重试"
+        return PauseAllOutcome.PauseFailed(msg)
+    }
+    val syncResult = runCatching { syncTransfers() }
+    if (syncResult.isFailure) {
+        val msg = syncResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "请打开应用核对传输状态"
+        return PauseAllOutcome.SyncFailedAfterPause(msg)
+    }
+    val remainingActive = syncResult.getOrThrow().count { it.isActive }
+    return if (remainingActive == 0) {
+        PauseAllOutcome.ConfirmedPaused
+    } else {
+        PauseAllOutcome.StillActiveAfterPause(remainingActive)
+    }
+}
+
+internal fun notificationSpecForPauseOutcome(
+    outcome: PauseAllOutcome,
+    fromTimeout: Boolean = false,
+): PauseNotificationSpec = when (outcome) {
+    PauseAllOutcome.ConfirmedPaused -> if (fromTimeout) {
+        PauseNotificationSpec(
+            title = "已达系统后台时长上限，传输已暂停",
+            text = "点此回到应用一键续传（已保存断点进度）",
+            withResumeAction = true,
+            withRetryPauseAction = false,
+            stopForeground = true,
+        )
+    } else {
+        PauseNotificationSpec(
+            title = "传输已全部暂停",
+            text = "点击打开应用或直接恢复传输",
+            withResumeAction = true,
+            withRetryPauseAction = false,
+            stopForeground = true,
+        )
+    }
+    is PauseAllOutcome.PauseFailed -> if (fromTimeout) {
+        PauseNotificationSpec(
+            title = "已达系统后台时长上限，暂停传输失败",
+            text = "错误：${outcome.message}（点此打开应用核对）",
+            withResumeAction = false,
+            withRetryPauseAction = false,
+            stopForeground = true,
+        )
+    } else {
+        PauseNotificationSpec(
+            title = "暂停全部传输失败",
+            text = "${outcome.message}（可点击重试或打开应用）",
+            withResumeAction = false,
+            withRetryPauseAction = true,
+            stopForeground = false,
+        )
+    }
+    is PauseAllOutcome.SyncFailedAfterPause -> if (fromTimeout) {
+        PauseNotificationSpec(
+            title = "已达系统后台时长上限，已发送暂停请求",
+            text = "状态待同步（${outcome.message}），请打开应用确认",
+            withResumeAction = true,
+            withRetryPauseAction = false,
+            stopForeground = true,
+        )
+    } else {
+        PauseNotificationSpec(
+            title = "已发送暂停请求，状态待同步",
+            text = "${outcome.message}（点击打开应用核对队列）",
+            withResumeAction = false,
+            withRetryPauseAction = true,
+            stopForeground = false,
+        )
+    }
+    is PauseAllOutcome.StillActiveAfterPause -> if (fromTimeout) {
+        PauseNotificationSpec(
+            title = "已达系统后台时长上限，仍有 ${outcome.activeCount} 项未暂停",
+            text = "请打开应用查看并手动暂停",
+            withResumeAction = false,
+            withRetryPauseAction = false,
+            stopForeground = true,
+        )
+    } else {
+        PauseNotificationSpec(
+            title = "部分任务未能暂停（仍有 ${outcome.activeCount} 项运行中）",
+            text = "请点击重试或打开应用处理",
+            withResumeAction = false,
+            withRetryPauseAction = true,
+            stopForeground = false,
+        )
+    }
+}
 
 object TransferNotificationFormatter {
     fun formatActive(activeTasks: List<TransferTask>, summary: TransferSummary): TransferNotificationSnapshot {
@@ -115,10 +226,9 @@ object TransferNotificationFormatter {
 class TransferForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var resumeJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    @Volatile
-    private var isInForeground: Boolean = false
     @Volatile
     private var latestStartId: Int = 0
 
@@ -171,34 +281,48 @@ class TransferForegroundService : Service() {
         when (intent?.action) {
             ACTION_PAUSE_ALL -> {
                 val pauseStartId = startId
+                resumeJob?.cancel()
+                resumeJob = null
                 monitorJob?.cancel()
                 monitorJob = null
                 serviceScope.launch {
-                    runCatching {
-                        app.ensureCoreInitialized()
-                        repo.transferAction("transfer.pauseAll")
-                    }
+                    val outcome = executePauseAllAndVerify(
+                        pauseAll = {
+                            app.ensureCoreInitialized()
+                            repo.transferActionRaw("transfer.pauseAll")
+                        },
+                        syncTransfers = {
+                            repo.syncTransfers(force = true)
+                        },
+                    )
                     if (latestStartId != pauseStartId) {
                         // A newer start/resume request superseded this pause request.
                         return@launch
                     }
+                    val spec = notificationSpecForPauseOutcome(outcome, fromTimeout = false)
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(
                         DONE_NOTIFICATION_ID,
                         buildStatusNotification(
-                            title = "传输已全部暂停",
-                            text = "点击打开应用或直接恢复传输",
-                            withResumeAction = true,
+                            title = spec.title,
+                            text = spec.text,
+                            withResumeAction = spec.withResumeAction,
+                            withRetryPauseAction = spec.withRetryPauseAction,
                         ),
                     )
-                    isInForeground = false
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(pauseStartId)
+                    if (spec.stopForeground) {
+                        isInForeground = false
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(pauseStartId)
+                    } else {
+                        ensureMonitorRunning(app, repo)
+                    }
                 }
                 return START_NOT_STICKY
             }
             ACTION_RESUME_ALL -> {
-                serviceScope.launch {
+                resumeJob?.cancel()
+                resumeJob = serviceScope.launch {
                     runCatching {
                         app.ensureCoreInitialized()
                         repo.transferAction("transfer.resumeAll")
@@ -207,87 +331,113 @@ class TransferForegroundService : Service() {
             }
         }
 
-        if (monitorJob?.isActive != true) {
-            monitorJob = serviceScope.launch {
-                runCatching { app.ensureCoreInitialized() }
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                var idleTicks = 0
-                var lastWakeRenewAt = SystemClock.elapsedRealtime()
-                val trackedActiveIds = LinkedHashSet<String>()
-                while (isActive) {
-                    val tasks = runCatching { repo.syncTransfers(force = false) }.getOrElse { repo.transfers.value }
-                    val summary = repo.transferSummary.value
-                    val activeTasks = tasks.filter { it.isActive }
-                    activeTasks.forEach { trackedActiveIds.add(it.id) }
+        ensureMonitorRunning(app, repo)
+        return START_NOT_STICKY
+    }
 
-                    if (activeTasks.isEmpty()) {
-                        idleTicks++
-                        if (idleTicks >= 3) {
-                            if (trackedActiveIds.isNotEmpty()) {
-                                val doneInSession = tasks.count { it.id in trackedActiveIds && it.status == "done" }
-                                val failedInSession = tasks.count { it.id in trackedActiveIds && it.status == "error" }
-                                if (doneInSession > 0 || failedInSession > 0) {
-                                    val title = if (failedInSession > 0 && doneInSession == 0) {
-                                        "传输未全部完成"
-                                    } else {
-                                        "后台传输已完成"
-                                    }
-                                    val msg = buildList {
-                                        if (doneInSession > 0) add("成功 $doneInSession 项")
-                                        if (failedInSession > 0) add("失败 $failedInSession 项（点此重试）")
-                                    }.joinToString(" · ")
-                                    nm.notify(
-                                        DONE_NOTIFICATION_ID,
-                                        buildStatusNotification(title, msg, withResumeAction = false),
-                                    )
+    private fun ensureMonitorRunning(app: QuarkApplication, repo: QuarkRepository) {
+        if (monitorJob?.isActive == true) return
+        monitorJob = serviceScope.launch {
+            runCatching { app.ensureCoreInitialized() }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            var idleTicks = 0
+            var lastWakeRenewAt = SystemClock.elapsedRealtime()
+            val trackedActiveIds = LinkedHashSet<String>()
+            while (isActive) {
+                // Wait for any in-flight ACTION_RESUME_ALL dispatch before counting idle ticks.
+                resumeJob?.join()
+                val tasks = runCatching { repo.syncTransfers(force = false) }.getOrElse { repo.transfers.value }
+                val summary = repo.transferSummary.value
+                val activeTasks = tasks.filter { it.isActive }
+                activeTasks.forEach { trackedActiveIds.add(it.id) }
+
+                if (activeTasks.isEmpty()) {
+                    idleTicks++
+                    if (idleTicks >= 3) {
+                        if (trackedActiveIds.isNotEmpty()) {
+                            val doneInSession = tasks.count { it.id in trackedActiveIds && it.status == "done" }
+                            val failedInSession = tasks.count { it.id in trackedActiveIds && it.status == "error" }
+                            if (doneInSession > 0 || failedInSession > 0) {
+                                val title = if (failedInSession > 0 && doneInSession == 0) {
+                                    "传输未全部完成"
+                                } else {
+                                    "后台传输已完成"
                                 }
+                                val msg = buildList {
+                                    if (doneInSession > 0) add("成功 $doneInSession 项")
+                                    if (failedInSession > 0) add("失败 $failedInSession 项（点此重试）")
+                                }.joinToString(" · ")
+                                nm.notify(
+                                    DONE_NOTIFICATION_ID,
+                                    buildStatusNotification(title, msg, withResumeAction = false),
+                                )
                             }
-                            isInForeground = false
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf(latestStartId)
-                            break
                         }
-                    } else {
-                        idleTicks = 0
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastWakeRenewAt >= WAKE_LOCK_RENEW_INTERVAL_MS) {
-                            renewWakeLock()
-                            lastWakeRenewAt = now
-                        }
-                        val snapshot = TransferNotificationFormatter.formatActive(activeTasks, summary)
-                        nm.notify(NOTIFICATION_ID, buildActiveNotification(snapshot))
+                        isInForeground = false
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(latestStartId)
+                        break
                     }
-                    delay(1000L)
+                } else {
+                    idleTicks = 0
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastWakeRenewAt >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+                        renewWakeLock()
+                        lastWakeRenewAt = now
+                    }
+                    val snapshot = TransferNotificationFormatter.formatActive(activeTasks, summary)
+                    nm.notify(NOTIFICATION_ID, buildActiveNotification(snapshot))
                 }
+                delay(1000L)
             }
         }
-        return START_NOT_STICKY
     }
 
     // Android 15 (API 35) enforces a 6h/24h quota on dataSync foreground services; pause & notify gracefully.
     override fun onTimeout(startId: Int, fgsType: Int) {
+        resumeJob?.cancel()
+        resumeJob = null
         monitorJob?.cancel()
         monitorJob = null
         val app = application as QuarkApplication
         val repo = app.repository
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runBlocking(Dispatchers.IO) {
-            withTimeoutOrNull(3000L) {
-                runCatching {
-                    app.ensureCoreInitialized()
-                    repo.transferAction("transfer.pauseAll")
-                }
+        // Dispatch pause asynchronously on an independent IO scope so Main thread never blocks
+        // and stopSelf()/onDestroy() does not cancel the pause call prematurely.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val outcome = withTimeoutOrNull(3000L) {
+                executePauseAllAndVerify(
+                    pauseAll = {
+                        app.ensureCoreInitialized()
+                        repo.transferActionRaw("transfer.pauseAll")
+                    },
+                    syncTransfers = {
+                        repo.syncTransfers(force = true)
+                    },
+                )
             }
-        }
-        runCatching {
-            nm.notify(
-                DONE_NOTIFICATION_ID,
-                buildStatusNotification(
-                    title = "已达系统后台时长上限，传输已暂停",
-                    text = "点此回到应用一键续传（已保存断点进度）",
-                    withResumeAction = true,
-                ),
-            )
+            val spec = if (outcome != null) {
+                notificationSpecForPauseOutcome(outcome, fromTimeout = true)
+            } else {
+                PauseNotificationSpec(
+                    title = "已达系统后台时长上限，后台服务已停止",
+                    text = "暂停请求超时，请打开应用确认传输状态",
+                    withResumeAction = false,
+                    withRetryPauseAction = false,
+                    stopForeground = true,
+                )
+            }
+            runCatching {
+                nm.notify(
+                    DONE_NOTIFICATION_ID,
+                    buildStatusNotification(
+                        title = spec.title,
+                        text = spec.text,
+                        withResumeAction = spec.withResumeAction,
+                        withRetryPauseAction = spec.withRetryPauseAction,
+                    ),
+                )
+            }
         }
         isInForeground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -386,6 +536,7 @@ class TransferForegroundService : Service() {
         title: String,
         text: String,
         withResumeAction: Boolean,
+        withRetryPauseAction: Boolean = false,
     ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -403,13 +554,27 @@ class TransferForegroundService : Service() {
             .setAutoCancel(true)
             .setContentIntent(openIntent)
         if (withResumeAction) {
-            val resumeIntent = PendingIntent.getForegroundService(
+            // Open MainActivity in foreground to resume transfers so Android 15+ never rejects FGS starts.
+            val resumeIntent = PendingIntent.getActivity(
                 this,
                 3,
-                Intent(this, TransferForegroundService::class.java).setAction(ACTION_RESUME_ALL),
+                Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(MainActivity.EXTRA_OPEN_TAB, "transfers")
+                    putExtra(MainActivity.EXTRA_RESUME_TRANSFERS, true)
+                },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.addAction(android.R.drawable.ic_media_play, "继续传输", resumeIntent)
+        }
+        if (withRetryPauseAction) {
+            val retryPauseIntent = PendingIntent.getService(
+                this,
+                4,
+                Intent(this, TransferForegroundService::class.java).setAction(ACTION_PAUSE_ALL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(android.R.drawable.ic_media_pause, "重试暂停", retryPauseIntent)
         }
         return builder.build()
     }
@@ -427,8 +592,11 @@ class TransferForegroundService : Service() {
         var isRunning: Boolean = false
             private set
 
+        @Volatile
+        private var isInForeground: Boolean = false
+
         fun ensureStarted(context: Context) {
-            if (isRunning) return
+            if (isRunning && isInForeground) return
             val intent = Intent(context, TransferForegroundService::class.java).setAction(ACTION_START)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

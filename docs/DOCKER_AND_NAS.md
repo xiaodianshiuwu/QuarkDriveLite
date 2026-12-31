@@ -20,7 +20,7 @@
 |---|---|---|
 | `:latest` | 正式稳定版 | 指向最新正式发布版本（推荐生产与 NAS 日常使用） |
 | `:beta` | 预览 / 测试版 | 指向最新预发布版本，适合尝鲜新特性 |
-| `:<版本号>` | 固定版本（如 `:1.6.0`、`:1.6.0-beta.1`） | 锁定具体版本，便于灰度验证与回滚 |
+| `:<版本号>` | 固定版本（如 `:1.6.0`、`:1.6.0-beta.5`） | 锁定具体版本，便于灰度验证与回滚 |
 
 ### 1.2 三步启动（正式版 / Beta / 本地构建）
 
@@ -33,7 +33,7 @@ curl -fsSLO https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/main
 ```
 
 - **正式版（默认）**：直接使用 `image: ghcr.io/xiaodianshiuwu/quark-drive-lite:latest`。
-- **Beta 预览版**：将 `image:` 改为 `ghcr.io/xiaodianshiuwu/quark-drive-lite:beta`（或具体版本如 `:1.6.0-beta.1`）。
+- **Beta 预览版**：将 `image:` 改为 `ghcr.io/xiaodianshiuwu/quark-drive-lite:beta`（或具体版本如 `:1.6.0-beta.5`）。
 - **本地源码构建**：克隆仓库后，在仓库根目录 [`docker-compose.yml`](../docker-compose.yml) 中注释 `image:`、取消 `build: .` 注释，执行 `docker compose up -d --build`（多阶段 `Dockerfile` 基于 `rust:1.98-alpine` 静态编译 `quark-web`）。
 
 2. **启动容器并查看首次访问密钥**

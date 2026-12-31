@@ -126,12 +126,14 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.ok(!stdout.includes(key), 'startup output must not include Web access key');
 
   const browserPath = process.env.QDL_WEB_BROWSER;
+  const requireBrowser = process.env.QDL_WEB_REQUIRE_BROWSER === '1' || process.env.QDL_REQUIRE_BROWSER === '1';
   if (!browserPath) {
-    assert.notEqual(process.env.QDL_WEB_REQUIRE_BROWSER, '1', 'QDL_WEB_REQUIRE_BROWSER=1 requires QDL_WEB_BROWSER to be set');
+    assert.ok(!requireBrowser, 'QDL_WEB_REQUIRE_BROWSER=1 (or QDL_REQUIRE_BROWSER=1) requires QDL_WEB_BROWSER to be set');
+    t.diagnostic('QDL_WEB_BROWSER not set; skipped headless Chrome Web E2E phase');
     return;
   }
   const { existsSync } = require('node:fs');
-  if (process.env.QDL_WEB_REQUIRE_BROWSER === '1') {
+  if (requireBrowser) {
     assert.ok(existsSync(browserPath), 'QDL_WEB_BROWSER does not exist: ' + browserPath);
   }
   // Start a local mock OpenAI server to verify Web chat flow (W03/W04/W08) end-to-end
@@ -305,8 +307,9 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   // Another client ends the session while this tab remains open.
   const generation = (await rpc('auth.status')).result.sessionGeneration;
   assert.equal(await evaluate('QKUI.state.account.sessionGeneration'), generation);
-  assert.equal((await rpc('auth.logout')).result, null);
+  const loggedOut = (await rpc('auth.logout')).result;
   const next = (await rpc('auth.status')).result.sessionGeneration;
+  assert.deepEqual(loggedOut, { ok: true, sessionGeneration: next });
   assert.notEqual(next, generation);
   assert.equal((await rpc('fs.mkdir', { _expectedSessionGeneration: old })).error.code, 'ABORTED');
   const afterLogout = await fetch(base+'/api/events?after=0&transfers=revision',{headers:{Cookie}}).then(r => r.json());

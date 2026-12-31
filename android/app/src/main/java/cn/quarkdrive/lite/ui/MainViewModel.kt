@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cn.quarkdrive.lite.QuarkApplication
@@ -15,21 +16,32 @@ import cn.quarkdrive.lite.storage.ApkUpdater
 import cn.quarkdrive.lite.storage.GitHubAndroidRelease
 import cn.quarkdrive.lite.storage.PublicExportResult
 import cn.quarkdrive.lite.storage.ShareLinkDetector
+import cn.quarkdrive.lite.storage.StagedUploadBatch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Collections
+import kotlin.coroutines.resume
 
 sealed class PendingIntentAction {
     data class OpenTab(val tab: MainTab) : PendingIntentAction()
     data class OpenShareLink(val url: String, val passcode: String = "") : PendingIntentAction()
     data class UploadUris(val uris: List<Uri>) : PendingIntentAction()
+    data object ResumeTransfers : PendingIntentAction()
 }
 
 data class DownloadDirRecoveryPrompt(
@@ -37,6 +49,162 @@ data class DownloadDirRecoveryPrompt(
     val dirPath: String,
     val reason: String,
 )
+
+data class IncompleteFolderScan(
+    val fid: String,
+    val folderName: String,
+    val relPath: String,
+    val discoveredCount: Int,
+    val expectedTotal: Int?,
+    val reason: String,
+)
+
+data class FolderDownloadScanResult(
+    val entries: List<Pair<DriveFile, String>>,
+    val incompleteFolders: List<IncompleteFolderScan>,
+) {
+    val isComplete: Boolean get() = incompleteFolders.isEmpty()
+}
+
+data class PendingIncompleteDownload(
+    val originalTargets: List<DriveFile>,
+    val discoveredEntries: List<Pair<DriveFile, String>>,
+    val incompleteFolders: List<IncompleteFolderScan>,
+)
+
+internal enum class StagedUploadOutcome {
+    COMMITTED,
+    SESSION_MISMATCH,
+}
+
+internal fun isUncertainUploadEnqueueError(err: Throwable): Boolean =
+    err is QuarkApiException && err.code in setOf("COMMIT_UNCERTAIN", "OUTCOME_UNKNOWN", "PARTIAL_COMMIT")
+
+internal suspend fun commitStagedUpload(
+    stageBatch: suspend () -> StagedUploadBatch,
+    isSessionValid: () -> Boolean,
+    enqueue: suspend (StagedUploadBatch) -> Unit,
+    postCommit: suspend (StagedUploadBatch) -> Unit,
+): StagedUploadOutcome {
+    var stagedBatch: StagedUploadBatch? = null
+    var handedOff = false
+    try {
+        val batch = stageBatch()
+        stagedBatch = batch
+        currentCoroutineContext().ensureActive()
+        if (!isSessionValid()) {
+            return StagedUploadOutcome.SESSION_MISMATCH
+        }
+        val commitResult = withContext(NonCancellable) {
+            if (!isSessionValid()) {
+                return@withContext StagedUploadOutcome.SESSION_MISMATCH
+            }
+            try {
+                enqueue(batch)
+                handedOff = true
+                stagedBatch = null
+                StagedUploadOutcome.COMMITTED
+            } catch (err: Throwable) {
+                if (isUncertainUploadEnqueueError(err)) {
+                    handedOff = true
+                    stagedBatch = null
+                }
+                throw err
+            }
+        }
+        if (commitResult != StagedUploadOutcome.COMMITTED) {
+            return commitResult
+        }
+        currentCoroutineContext().ensureActive()
+        if (isSessionValid()) {
+            runCatching { postCommit(batch) }
+        }
+        return StagedUploadOutcome.COMMITTED
+    } finally {
+        if (!handedOff) {
+            stagedBatch?.let { runCatching { it.batchDir.deleteRecursively() } }
+            stagedBatch = null
+        }
+    }
+}
+
+internal suspend fun scanDownloadTargets(
+    files: List<DriveFile>,
+    checkSession: () -> Unit = {},
+    listFiles: suspend (fid: String, page: Int, size: Int) -> FilesPage,
+): FolderDownloadScanResult {
+    val expanded = mutableListOf<Pair<DriveFile, String>>()
+    val incompleteFolders = mutableListOf<IncompleteFolderScan>()
+    val plainFiles = files.filter { !it.isDir }
+    val dirs = files.filter { it.isDir }
+    plainFiles.forEach { expanded.add(it to "") }
+    if (dirs.isNotEmpty()) {
+        val visitedFids = HashSet<String>()
+        val queue = ArrayDeque<Pair<DriveFile, String>>()
+        for (dir in dirs) {
+            val rootSeg = AndroidStorageHelper.sanitizeFilename(dir.name)
+            if (visitedFids.add(dir.fid)) {
+                queue.addLast(dir to rootSeg)
+            }
+        }
+        while (queue.isNotEmpty()) {
+            checkSession()
+            val (dir, relPath) = queue.removeFirst()
+            var page = 1
+            val seenInDir = HashSet<String>()
+            var maxReportedTotal = 0
+            while (true) {
+                checkSession()
+                val filesPage = listFiles(dir.fid, page, 200)
+                if (filesPage.total > maxReportedTotal) {
+                    maxReportedTotal = filesPage.total
+                }
+                val batch = filesPage.items
+                var added = 0
+                for (child in batch) {
+                    if (child.fid.isBlank()) continue
+                    if (!seenInDir.add(child.fid)) continue
+                    added++
+                    if (child.isDir) {
+                        if (visitedFids.add(child.fid)) {
+                            val childSeg = AndroidStorageHelper.sanitizeFilename(child.name)
+                            queue.addLast(child to "$relPath/$childSeg")
+                        }
+                    } else {
+                        expanded.add(child to relPath)
+                    }
+                }
+                val stalledEmpty = filesPage.hasMore && batch.isEmpty()
+                val stalledRepeated = filesPage.hasMore && batch.isNotEmpty() && added == 0
+                val stalledShortfall = !filesPage.hasMore &&
+                    maxReportedTotal > 0 &&
+                    seenInDir.size < maxReportedTotal &&
+                    ((batch.isEmpty() && page > 1) || (batch.isNotEmpty() && added == 0))
+                if (stalledEmpty || stalledRepeated || stalledShortfall) {
+                    val reason = when {
+                        stalledEmpty -> "第 $page 页返回空列表但仍标记有更多内容"
+                        stalledRepeated -> "第 $page 页返回重复条目，分页未继续推进"
+                        else -> "第 $page 页未返回剩余条目"
+                    }
+                    incompleteFolders.add(
+                        IncompleteFolderScan(
+                            fid = dir.fid,
+                            folderName = dir.name,
+                            relPath = relPath,
+                            discoveredCount = seenInDir.size,
+                            expectedTotal = maxReportedTotal.takeIf { it > 0 },
+                            reason = reason,
+                        ),
+                    )
+                    break
+                }
+                if (!filesPage.hasMore) break
+                page++
+            }
+        }
+    }
+    return FolderDownloadScanResult(entries = expanded, incompleteFolders = incompleteFolders)
+}
 
 internal fun mergeAndroidUpdateResult(
     currentVer: String,
@@ -103,6 +271,7 @@ data class FilesUiState(
     val items: List<DriveFile> = emptyList(),
     val total: Int = 0,
     val page: Int = 1,
+    val hasMore: Boolean = false,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     val gridMode: Boolean = false,
@@ -113,7 +282,6 @@ data class FilesUiState(
     val error: String? = null,
 ) {
     val currentFid: String get() = breadcrumbs.lastOrNull()?.fid ?: "0"
-    val hasMore: Boolean get() = items.size < total
     val selectionMode: Boolean get() = selectedFids.isNotEmpty()
 }
 
@@ -152,6 +320,7 @@ data class CloudToolsUiState(
     val archiveFile: DriveFile? = null,
     val archivePassword: String = "",
     val archivePath: String = "/",
+    val archivePathStack: List<Pair<String, String>> = listOf("/" to "根目录"),
     val archiveEntries: List<ArchiveEntry> = emptyList(),
     val diagLogs: List<DiagLogEntry> = emptyList(),
     val loading: Boolean = false,
@@ -236,6 +405,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _downloadDirRecoveryPrompt = MutableStateFlow<DownloadDirRecoveryPrompt?>(null)
     val downloadDirRecoveryPrompt: StateFlow<DownloadDirRecoveryPrompt?> = _downloadDirRecoveryPrompt.asStateFlow()
 
+    private val _pendingIncompleteDownload = MutableStateFlow<PendingIncompleteDownload?>(null)
+    val pendingIncompleteDownload: StateFlow<PendingIncompleteDownload?> = _pendingIncompleteDownload.asStateFlow()
+
     private val _fileDetail = MutableStateFlow<Pair<DriveFile, JSONObject?>?>(null)
     val fileDetail: StateFlow<Pair<DriveFile, JSONObject?>?> = _fileDetail.asStateFlow()
 
@@ -253,6 +425,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var shareRequestSeq: Long = 0L
     private var previewOpenJob: Job? = null
     private var previewRequestSeq: Long = 0L
+    @Volatile
+    private var secretPreviewActiveOrPending: Boolean = false
+    @Volatile
+    private var logoutEpoch: Long = 0L
     private val activeStagingJobs: MutableSet<Job> = Collections.synchronizedSet(mutableSetOf())
     private val pendingIntentQueue: MutableList<PendingIntentAction> = Collections.synchronizedList(mutableListOf())
     private var lastDetectedClipboardUrl: String? = null
@@ -317,6 +493,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 uploadUris(action.uris)
                 selectTab(MainTab.TRANSFERS)
             }
+            PendingIntentAction.ResumeTransfers -> {
+                selectTab(MainTab.TRANSFERS)
+                transferAction("transfer.resumeAll")
+                TransferForegroundService.ensureStarted(app)
+            }
         }
     }
 
@@ -345,6 +526,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toast(msg: String) {
         _snackbar.tryEmit(msg)
+    }
+
+    private fun handleApiError(err: Throwable): Boolean {
+        if (err is QuarkApiException && err.code == "NEED_LOGIN") {
+            viewModelScope.launch {
+                repo.handleAuthExpiredIfNeeded(err)
+            }
+            toast("登录状态已失效，请重新登录")
+            return true
+        }
+        return false
+    }
+
+    fun hasActiveOrPendingSecretPreview(): Boolean =
+        secretPreviewActiveOrPending || _previewSession.value?.secret == true
+
+    fun onAppBackgrounded() {
+        if (hasActiveOrPendingSecretPreview()) {
+            closePreview()
+        }
     }
 
     fun checkClipboardForShare() {
@@ -508,16 +709,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun clearWebViewCookies() {
-        runCatching {
-            val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
+    private suspend fun clearWebViewCookies() {
+        withTimeoutOrNull(1500L) {
+            runCatching {
+                withContext(Dispatchers.Main.immediate) {
+                    val cm = CookieManager.getInstance()
+                    suspendCancellableCoroutine<Unit> { cont ->
+                        cm.removeAllCookies {
+                            runCatching { cm.flush() }
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    }
+                    runCatching { WebStorage.getInstance().deleteAllData() }
+                }
+            }
         }
     }
 
     fun logout() {
         // Invalidate all in-flight account-scoped requests immediately before async logout RPC.
+        logoutEpoch++
         filesRequestSeq++
         filesLoadJob?.cancel()
         filesLoadMoreJob?.cancel()
@@ -525,7 +736,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         shareInspectJob?.cancel()
         previewRequestSeq++
         previewOpenJob?.cancel()
+        secretPreviewActiveOrPending = false
         cancelQrLogin()
+        synchronized(pendingIntentQueue) {
+            pendingIntentQueue.clear()
+        }
         synchronized(activeStagingJobs) {
             activeStagingJobs.toList().forEach { it.cancel() }
             activeStagingJobs.clear()
@@ -535,15 +750,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingExportTask = null
         lastDetectedClipboardUrl = null
         _downloadDirRecoveryPrompt.value = null
+        _pendingIncompleteDownload.value = null
         _fileDetail.value = null
         _clipboardShare.value = null
         _featurePrompt.value = null
         _cloudTools.value = CloudToolsUiState()
         _chatUi.value = ChatUiState()
         _hubUi.update { it.copy(coupon = CouponInfo()) }
-        clearWebViewCookies()
 
         viewModelScope.launch {
+            clearWebViewCookies()
             if (activePreviewTicket.isNotBlank()) {
                 repo.closePreview(activePreviewTicket)
             }
@@ -593,6 +809,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 breadcrumbs = newCrumbs,
                 items = if (switchingDir) emptyList() else it.items,
                 total = if (switchingDir) 0 else it.total,
+                hasMore = if (switchingDir) false else it.hasMore,
                 loading = true,
                 loadingMore = false,
                 isSearchMode = false,
@@ -604,14 +821,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         filesLoadJob = viewModelScope.launch {
             runCatching { repo.listFiles(fid, page = 1, sort = sortSpec) }
-                .onSuccess { (items, total) ->
+                .onSuccess { page ->
                     if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                         return@onSuccess
                     }
-                    _files.update { it.copy(items = items, total = total, loading = false, page = 1, error = null) }
+                    val uniqueItems = deduplicateDriveFiles(page.items)
+                    _files.update {
+                        it.copy(
+                            items = uniqueItems,
+                            total = page.total,
+                            hasMore = page.hasMore && uniqueItems.isNotEmpty(),
+                            loading = false,
+                            page = 1,
+                            error = null,
+                        )
+                    }
                 }
                 .onFailure { err ->
                     if (err is CancellationException) return@onFailure
+                    if (handleApiError(err)) return@onFailure
                     if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                         return@onFailure
                     }
@@ -643,17 +871,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (state.isSearchMode) repo.searchFiles(state.searchQuery, page = nextPage)
                 else repo.listFiles(state.currentFid, page = nextPage, sort = state.sortSpec)
             }
-            result.onSuccess { (more, total) ->
+            result.onSuccess { page ->
                 if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                     return@onSuccess
                 }
                 _files.update { cur ->
-                    val existingIds = cur.items.map { it.fid }.toHashSet()
-                    val dedup = cur.items + more.filter { it.fid !in existingIds }
-                    cur.copy(items = dedup, total = total, page = nextPage, loadingMore = false)
+                    val dedup = deduplicateDriveFiles(cur.items, page.items)
+                    val added = dedup.size - cur.items.size
+                    cur.copy(
+                        items = dedup,
+                        total = maxOf(page.total, dedup.size),
+                        page = if (added > 0) nextPage else cur.page,
+                        hasMore = page.hasMore && page.items.isNotEmpty() && added > 0,
+                        loadingMore = false,
+                    )
                 }
             }.onFailure { err ->
                 if (err is CancellationException) return@onFailure
+                if (handleApiError(err)) return@onFailure
                 if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                     return@onFailure
                 }
@@ -696,6 +931,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isSearchMode = true,
                 items = emptyList(),
                 total = 0,
+                hasMore = false,
                 loading = true,
                 loadingMore = false,
                 selectedFids = emptySet(),
@@ -705,14 +941,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         filesLoadJob = viewModelScope.launch {
             runCatching { repo.searchFiles(trimmed, page = 1) }
-                .onSuccess { (items, total) ->
+                .onSuccess { page ->
                     if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                         return@onSuccess
                     }
-                    _files.update { it.copy(items = items, total = total, loading = false, page = 1, error = null) }
+                    val uniqueItems = deduplicateDriveFiles(page.items)
+                    _files.update {
+                        it.copy(
+                            items = uniqueItems,
+                            total = page.total,
+                            hasMore = page.hasMore && uniqueItems.isNotEmpty(),
+                            loading = false,
+                            page = 1,
+                            error = null,
+                        )
+                    }
                 }
                 .onFailure { err ->
                     if (err is CancellationException) return@onFailure
+                    if (handleApiError(err)) return@onFailure
                     if (seq != filesRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                         return@onFailure
                     }
@@ -760,7 +1007,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     toast("已创建文件夹「$clean」")
                     refreshCurrentDirectory()
                 }
-                .onFailure { toast("创建失败：${it.message}") }
+                .onFailure { err -> if (!handleApiError(err)) toast("创建失败：${err.message}") }
         }
     }
 
@@ -774,7 +1021,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clearSelection()
                     refreshCurrentDirectory()
                 }
-                .onFailure { toast("重命名失败：${it.message}") }
+                .onFailure { err -> if (!handleApiError(err)) toast("重命名失败：${err.message}") }
         }
     }
 
@@ -785,7 +1032,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         successToast: String,
         unconfirmedToast: String,
         failurePrefix: String,
+        onCompleted: (() -> Unit)? = null,
     ) {
+        val finish: () -> Unit = onCompleted ?: {
+            clearSelection()
+            refreshCurrentDirectory()
+        }
         val done = res.optBoolean("done", false)
         val taskIds = extractAsyncTaskIds(res)
         if (!done && taskIds.isNotEmpty()) {
@@ -794,10 +1046,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess {
                     if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
                     toast(successToast)
-                    clearSelection()
-                    refreshCurrentDirectory()
+                    finish()
                 }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
                     if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onFailure
                     toast("$failurePrefix：${err.message ?: "云端任务执行失败"}")
                     refreshCurrentDirectory()
@@ -809,8 +1061,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return
             toast(successToast)
-            clearSelection()
-            refreshCurrentDirectory()
+            finish()
         }
     }
 
@@ -829,7 +1080,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         failurePrefix = "删除失败",
                     )
                 }
-                .onFailure { toast("删除失败：${it.message}") }
+                .onFailure { err -> if (!handleApiError(err)) toast("删除失败：${err.message}") }
         }
     }
 
@@ -848,7 +1099,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         failurePrefix = "移动失败",
                     )
                 }
-                .onFailure { toast("移动失败：${it.message}") }
+                .onFailure { err -> if (!handleApiError(err)) toast("移动失败：${err.message}") }
         }
     }
 
@@ -867,7 +1118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         failurePrefix = "复制失败",
                     )
                 }
-                .onFailure { toast("复制失败：${it.message}") }
+                .onFailure { err -> if (!handleApiError(err)) toast("复制失败：${err.message}") }
         }
     }
 
@@ -893,73 +1144,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val capturedGen = repo.sessionGeneration
-        val plainFiles = files.filter { !it.isDir }
+        val capturedLogoutEpoch = logoutEpoch
         val dirs = files.filter { it.isDir }
         viewModelScope.launch {
             if (dirs.isNotEmpty()) {
                 toast("正在扫描所选的 ${dirs.size} 个文件夹…")
             }
             runCatching {
-                val expanded = mutableListOf<Pair<DriveFile, String>>()
-                plainFiles.forEach { expanded.add(it to "") }
-                if (dirs.isNotEmpty()) {
-                    val visitedFids = HashSet<String>()
-                    val queue = ArrayDeque<Pair<DriveFile, String>>()
-                    for (dir in dirs) {
-                        val rootSeg = AndroidStorageHelper.sanitizeFilename(dir.name)
-                        if (visitedFids.add(dir.fid)) {
-                            queue.addLast(dir to rootSeg)
-                        }
-                    }
-                    while (queue.isNotEmpty()) {
-                        if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
+                val scanResult = scanDownloadTargets(
+                    files = files,
+                    checkSession = {
+                        if (logoutEpoch != capturedLogoutEpoch || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                             throw CancellationException("账号已切换")
                         }
-                        val (dir, relPath) = queue.removeFirst()
-                        var page = 1
-                        var fetched = 0
-                        val seenInDir = HashSet<String>()
-                        while (true) {
-                            val (batch, total) = repo.listFiles(dir.fid, page = page, size = 200)
-                            var added = 0
-                            for (child in batch) {
-                                if (!seenInDir.add(child.fid)) continue
-                                added++
-                                if (child.isDir) {
-                                    if (visitedFids.add(child.fid)) {
-                                        val childSeg = AndroidStorageHelper.sanitizeFilename(child.name)
-                                        queue.addLast(child to "$relPath/$childSeg")
-                                    }
-                                } else {
-                                    expanded.add(child to relPath)
-                                }
-                            }
-                            fetched += batch.size
-                            if (batch.isEmpty() || added == 0 || fetched >= total) break
-                            page++
-                        }
-                    }
-                }
-                if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
+                    },
+                    listFiles = { fid, page, size -> repo.listFiles(fid, page = page, size = size) },
+                )
+                if (logoutEpoch != capturedLogoutEpoch || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                     throw CancellationException("账号已切换")
                 }
-                if (expanded.isEmpty()) {
+                if (!scanResult.isComplete) {
+                    _pendingIncompleteDownload.value = PendingIncompleteDownload(
+                        originalTargets = files,
+                        discoveredEntries = scanResult.entries,
+                        incompleteFolders = scanResult.incompleteFolders,
+                    )
+                    return@runCatching -1
+                }
+                if (scanResult.entries.isEmpty()) {
                     error("所选文件夹内暂无可下载文件")
                 }
-                val targetFiles = expanded.map { it.first }
-                val relDirs = expanded.map { it.second }
-                repo.enqueueDownload(
-                    files = targetFiles,
-                    relDirs = if (relDirs.any { it.isNotBlank() }) relDirs else null,
-                    expectedSessionGeneration = capturedGen,
-                )
-                targetFiles.size
+                enqueueScannedEntries(scanResult.entries, capturedGen)
+            }.onSuccess { count ->
+                if (count < 0) {
+                    val pending = _pendingIncompleteDownload.value
+                    val affected = pending?.incompleteFolders?.size ?: 1
+                    val found = pending?.discoveredEntries?.size ?: 0
+                    toast("文件夹扫描未完整（$affected 个目录缺页，仅发现 $found 项），请确认重试或仅下载已发现项")
+                } else {
+                    TransferForegroundService.ensureStarted(app)
+                    toast("已添加 $count 个下载任务")
+                    clearSelection()
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                if (handleApiError(err)) return@onFailure
+                toast("添加下载失败：${err.message}")
+            }
+        }
+    }
+
+    private suspend fun enqueueScannedEntries(
+        entries: List<Pair<DriveFile, String>>,
+        capturedGen: Long?,
+    ): Int {
+        val targetFiles = entries.map { it.first }
+        val relDirs = entries.map { it.second }
+        repo.enqueueDownload(
+            files = targetFiles,
+            relDirs = if (relDirs.any { it.isNotBlank() }) relDirs else null,
+            expectedSessionGeneration = capturedGen,
+        )
+        return targetFiles.size
+    }
+
+    fun dismissPendingIncompleteDownload() {
+        _pendingIncompleteDownload.value = null
+    }
+
+    fun retryPendingIncompleteDownload() {
+        val pending = _pendingIncompleteDownload.value ?: return
+        _pendingIncompleteDownload.value = null
+        downloadFiles(pending.originalTargets)
+    }
+
+    fun confirmDownloadDiscoveredOnly() {
+        val pending = _pendingIncompleteDownload.value ?: return
+        _pendingIncompleteDownload.value = null
+        if (pending.discoveredEntries.isEmpty()) {
+            toast("暂未发现可下载的文件，请重试扫描")
+            return
+        }
+        val capturedGen = repo.sessionGeneration
+        val capturedLogoutEpoch = logoutEpoch
+        viewModelScope.launch {
+            runCatching {
+                if (logoutEpoch != capturedLogoutEpoch || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
+                    throw CancellationException("账号已切换")
+                }
+                enqueueScannedEntries(pending.discoveredEntries, capturedGen)
             }.onSuccess { count ->
                 TransferForegroundService.ensureStarted(app)
-                toast("已添加 $count 个下载任务")
+                toast("已添加 $count 个已发现文件的下载任务")
                 clearSelection()
             }.onFailure { err ->
                 if (err is CancellationException) return@onFailure
+                if (handleApiError(err)) return@onFailure
                 toast("添加下载失败：${err.message}")
             }
         }
@@ -968,73 +1248,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun uploadUris(uris: List<Uri>, targetPdirFid: String = _files.value.currentFid) {
         if (uris.isEmpty()) return
         val capturedGen = repo.sessionGeneration
+        val capturedLogoutEpoch = logoutEpoch
         if (!repo.auth.value.loggedIn || capturedGen == null) {
             toast("请先登录网盘后再上传")
             return
         }
         lateinit var job: Job
-        job = viewModelScope.launch {
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             toast("正在准备上传 ${uris.size} 个文件…")
             val stagingRoot = File(appInfo.value.stagingDir.ifBlank { File(app.cacheRootDir, "upload-staging").absolutePath })
-            var stagedBatch: cn.quarkdrive.lite.storage.StagedUploadBatch? = null
             try {
-                val batch = storage.stageUrisForUploadBatch(uris, stagingRoot)
-                stagedBatch = batch
-                if (repo.sessionGeneration != capturedGen || !repo.auth.value.loggedIn) {
-                    runCatching { batch.batchDir.deleteRecursively() }
+                val outcome = commitStagedUpload(
+                    stageBatch = { storage.stageUrisForUploadBatch(uris, stagingRoot) },
+                    isSessionValid = {
+                        logoutEpoch == capturedLogoutEpoch &&
+                            repo.sessionGeneration == capturedGen &&
+                            repo.auth.value.loggedIn
+                    },
+                    enqueue = { batch ->
+                        repo.enqueueUpload(batch.paths, targetPdirFid, expectedSessionGeneration = capturedGen)
+                    },
+                    postCommit = { batch ->
+                        runCatching { repo.syncTransfers(force = true) }
+                        TransferForegroundService.ensureStarted(app)
+                        toast("已加入上传队列（${batch.fileCount} 个文件）")
+                    },
+                )
+                if (outcome == StagedUploadOutcome.SESSION_MISMATCH) {
                     toast("账号已切换或已退出，已取消本次上传")
-                    return@launch
                 }
-                repo.enqueueUpload(batch.paths, targetPdirFid, expectedSessionGeneration = capturedGen)
-                TransferForegroundService.ensureStarted(app)
-                toast("已加入上传队列（${batch.fileCount} 个文件）")
             } catch (e: CancellationException) {
-                stagedBatch?.let { runCatching { it.batchDir.deleteRecursively() } }
                 throw e
             } catch (err: Throwable) {
-                stagedBatch?.let { runCatching { it.batchDir.deleteRecursively() } }
-                toast("准备上传失败：${err.message}")
+                if (!handleApiError(err)) toast("准备上传失败：${err.message}")
             } finally {
                 activeStagingJobs.remove(job)
             }
         }
         activeStagingJobs.add(job)
+        job.start()
     }
 
     fun uploadDocumentTree(treeUri: Uri, targetPdirFid: String = _files.value.currentFid) {
         val capturedGen = repo.sessionGeneration
+        val capturedLogoutEpoch = logoutEpoch
         if (!repo.auth.value.loggedIn || capturedGen == null) {
             toast("请先登录网盘后再上传")
             return
         }
         lateinit var job: Job
-        job = viewModelScope.launch {
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             toast("正在扫描文件夹准备上传…")
             val stagingRoot = File(appInfo.value.stagingDir.ifBlank { File(app.cacheRootDir, "upload-staging").absolutePath })
-            var stagedBatch: cn.quarkdrive.lite.storage.StagedUploadBatch? = null
             try {
-                val batch = storage.stageDocumentTreeForUploadBatch(treeUri, stagingRoot)
-                    ?: error("无法读取所选文件夹")
-                stagedBatch = batch
-                if (repo.sessionGeneration != capturedGen || !repo.auth.value.loggedIn) {
-                    runCatching { batch.batchDir.deleteRecursively() }
+                val outcome = commitStagedUpload(
+                    stageBatch = {
+                        storage.stageDocumentTreeForUploadBatch(treeUri, stagingRoot)
+                            ?: error("无法读取所选文件夹")
+                    },
+                    isSessionValid = {
+                        logoutEpoch == capturedLogoutEpoch &&
+                            repo.sessionGeneration == capturedGen &&
+                            repo.auth.value.loggedIn
+                    },
+                    enqueue = { batch ->
+                        repo.enqueueUpload(batch.paths, targetPdirFid, expectedSessionGeneration = capturedGen)
+                    },
+                    postCommit = { batch ->
+                        runCatching { repo.syncTransfers(force = true) }
+                        TransferForegroundService.ensureStarted(app)
+                        toast("文件夹已加入上传队列（共 ${batch.fileCount} 个文件）")
+                    },
+                )
+                if (outcome == StagedUploadOutcome.SESSION_MISMATCH) {
                     toast("账号已切换或已退出，已取消本次文件夹上传")
-                    return@launch
                 }
-                repo.enqueueUpload(batch.paths, targetPdirFid, expectedSessionGeneration = capturedGen)
-                TransferForegroundService.ensureStarted(app)
-                toast("文件夹已加入上传队列（共 ${batch.fileCount} 个文件）")
             } catch (e: CancellationException) {
-                stagedBatch?.let { runCatching { it.batchDir.deleteRecursively() } }
                 throw e
             } catch (err: Throwable) {
-                stagedBatch?.let { runCatching { it.batchDir.deleteRecursively() } }
-                toast("文件夹上传失败：${err.message}")
+                if (!handleApiError(err)) toast("文件夹上传失败：${err.message}")
             } finally {
                 activeStagingJobs.remove(job)
             }
         }
         activeStagingJobs.add(job)
+        job.start()
     }
 
     fun transferAction(action: String, id: String? = null, ids: List<String>? = null) {
@@ -1192,6 +1490,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openPreview(file: DriveFile, quality: String? = null, closePreviousTicket: String? = null) {
         val seq = ++previewRequestSeq
         previewOpenJob?.cancel()
+        if (file.secret) {
+            secretPreviewActiveOrPending = true
+        }
         val capturedGen = repo.sessionGeneration
         previewOpenJob = viewModelScope.launch {
             runCatching { repo.openPreview(file, quality) }
@@ -1201,7 +1502,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return@onSuccess
                     }
                     val prevTicket = closePreviousTicket ?: _previewSession.value?.ticket
-                    val siblingImages = if (session.kind == "image" &&
+                    val siblingImages = if (!file.secret &&
+                        session.kind == "image" &&
                         settings.value.optBoolean("imageGallery", true) &&
                         _files.value.items.any { it.fid == file.fid }
                     ) {
@@ -1220,8 +1522,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 .onFailure { err ->
                     if (err is CancellationException) return@onFailure
+                    if (handleApiError(err)) {
+                        if (file.secret && _previewSession.value?.secret != true) {
+                            secretPreviewActiveOrPending = false
+                        }
+                        return@onFailure
+                    }
                     if (seq != previewRequestSeq || capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) {
                         return@onFailure
+                    }
+                    if (file.secret && _previewSession.value?.secret != true) {
+                        secretPreviewActiveOrPending = false
+                        repo.lockPrivacySpace()
                     }
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                         val (key, title) = when {
@@ -1247,7 +1559,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchPreviewQuality(quality: String) {
         val cur = _previewSession.value ?: return
-        val file = DriveFile(cur.fid, "0", cur.name, false, cur.size, 0, 0, 0, cur.mime, "")
+        val file = DriveFile(cur.fid, "0", cur.name, false, cur.size, 0, 0, 0, cur.mime, "", secret = cur.secret)
         openPreview(file, quality, closePreviousTicket = cur.ticket)
     }
 
@@ -1259,6 +1571,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playNextMediaInFolder() {
         val cur = _previewSession.value ?: return
+        if (cur.secret) return
         if (cur.kind != "video" && cur.kind != "audio") return
         val current = _files.value.items.find { it.fid == cur.fid } ?: return
         val siblings = _files.value.items.filter { it.pdirFid == current.pdirFid && (if (cur.kind == "video") it.isVideo else it.isAudio) }
@@ -1266,17 +1579,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = if (idx >= 0) siblings.getOrNull(idx + 1) else null
         if (next != null) {
             toast("即将连播：${next.name}")
-            openPreview(next, cur.activeQuality.ifBlank { null }, closePreviousTicket = cur.ticket)
+            val preferredQuality = cur.activeQuality.takeIf { it.isNotBlank() && !it.equals("origin", ignoreCase = true) }
+            openPreview(next, preferredQuality, closePreviousTicket = cur.ticket)
         }
     }
 
     fun closePreview() {
+        val wasSecret = secretPreviewActiveOrPending || _previewSession.value?.secret == true
+        secretPreviewActiveOrPending = false
         previewRequestSeq++
         previewOpenJob?.cancel()
         previewOpenJob = null
-        val cur = _previewSession.value ?: return
+        val cur = _previewSession.value
         _previewSession.value = null
-        viewModelScope.launch { repo.closePreview(cur.ticket) }
+        if (cur == null && !wasSecret) return
+        viewModelScope.launch {
+            if (cur != null) repo.closePreview(cur.ticket)
+            if (wasSecret) repo.lockPrivacySpace()
+        }
     }
 
     fun dismissFeaturePrompt() {
@@ -1400,6 +1720,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 if (err is CancellationException) return@onFailure
+                if (handleApiError(err)) return@onFailure
                 if (seq != shareRequestSeq || capturedGen != repo.sessionGeneration) return@onFailure
                 if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                     _share.update {
@@ -1511,11 +1832,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     expectedSessionGeneration = capturedGen,
                 )
             }
-                .onSuccess {
-                    toast("已提交 ${targets.size} 项转存请求")
-                    refreshCurrentDirectory()
+                .onSuccess { res ->
+                    awaitCloudFileOp(
+                        res = res,
+                        capturedGen = capturedGen,
+                        pendingToast = "已提交 ${targets.size} 项转存请求，正在等待云端完成…",
+                        successToast = "已转存 ${targets.size} 项到网盘",
+                        unconfirmedToast = "转存请求已提交，暂未确认完成，请稍后刷新核对",
+                        failurePrefix = "转存失败",
+                        onCompleted = { refreshCurrentDirectory() },
+                    )
                 }
-                .onFailure { toast("转存失败：${it.message}") }
+                .onFailure { err ->
+                    if (!handleApiError(err)) toast("转存失败：${err.message}")
+                }
         }
     }
 
@@ -1567,6 +1897,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
                     if (capturedGen != repo.sessionGeneration) return@onFailure
                     _share.update { it.copy(loadingMyShares = false, mySharesError = err.message) }
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
@@ -1617,12 +1948,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun createShareForSelected(title: String, expiredType: Int, passcode: String) {
-        val selected = _files.value.selectedFids.toList()
-        if (selected.isEmpty()) return
+        createShareForFids(
+            fids = _files.value.selectedFids.toList(),
+            title = title,
+            expiredType = expiredType,
+            passcode = passcode,
+            clearSelectionAfter = true,
+        )
+    }
+
+    fun createShareForFids(
+        fids: List<String>,
+        title: String,
+        expiredType: Int,
+        passcode: String,
+        clearSelectionAfter: Boolean = false,
+    ) {
+        if (fids.isEmpty()) return
         val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
-            runCatching { repo.createShareLink(selected, title, expiredType, passcode, expectedSessionGeneration = capturedGen) }
+            runCatching { repo.createShareLink(fids, title, expiredType, passcode, expectedSessionGeneration = capturedGen) }
                 .onSuccess { res ->
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
                     val url = res.optNonNullString("url")
                     if (url.isBlank()) {
                         toast("分享已提交，请到「我的分享」查看链接")
@@ -1636,9 +1983,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         toast("分享创建成功")
                     }
-                    clearSelection()
+                    if (clearSelectionAfter) clearSelection()
                 }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                         _featurePrompt.value = FeatureEnablePrompt(
                             featureKey = "myShares",
@@ -1656,11 +2004,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Cloud Tools & Settings ----
 
     fun openStorageBreakdown() {
+        val capturedGen = repo.sessionGeneration
         _cloudTools.value = CloudToolsUiState(activeModal = "storage", loading = true)
         viewModelScope.launch {
             runCatching { repo.storageBreakdown() }
-                .onSuccess { list -> _cloudTools.update { it.copy(storageCategories = list, loading = false) } }
+                .onSuccess { list ->
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                    _cloudTools.update { it.copy(storageCategories = list, loading = false) }
+                }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onFailure
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                         _cloudTools.value = CloudToolsUiState()
                         _featurePrompt.value = FeatureEnablePrompt(
@@ -1695,6 +2049,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
                     if (capturedGen != repo.sessionGeneration) return@onFailure
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                         _cloudTools.value = CloudToolsUiState()
@@ -1749,12 +2104,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
             runCatching { repo.restoreRecycle(recordIds, expectedSessionGeneration = capturedGen) }
-                .onSuccess {
-                    toast("已提交 ${recordIds.size} 项还原请求")
-                    openRecycleBin()
-                    refreshCurrentDirectory()
+                .onSuccess { res ->
+                    awaitCloudFileOp(
+                        res = res,
+                        capturedGen = capturedGen,
+                        pendingToast = "已提交 ${recordIds.size} 项还原请求，正在等待云端完成…",
+                        successToast = "已还原 ${recordIds.size} 项文件",
+                        unconfirmedToast = "还原请求已提交，暂未确认完成，请稍后刷新核对",
+                        failurePrefix = "还原失败",
+                        onCompleted = {
+                            openRecycleBin()
+                            refreshCurrentDirectory()
+                        },
+                    )
                 }
-                .onFailure { toast("还原失败：${it.message}") }
+                .onFailure { err ->
+                    if (!handleApiError(err)) toast("还原失败：${err.message}")
+                }
         }
     }
 
@@ -1762,11 +2128,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
             runCatching { repo.clearRecycle(expectedSessionGeneration = capturedGen) }
-                .onSuccess {
-                    toast("已提交清空请求")
-                    openRecycleBin()
+                .onSuccess { res ->
+                    awaitCloudFileOp(
+                        res = res,
+                        capturedGen = capturedGen,
+                        pendingToast = "已提交清空请求，正在等待云端完成…",
+                        successToast = "回收站已清空",
+                        unconfirmedToast = "清空请求已提交，暂未确认完成，请稍后刷新核对",
+                        failurePrefix = "清空失败",
+                        onCompleted = { openRecycleBin() },
+                    )
                 }
-                .onFailure { toast("清空失败：${it.message}") }
+                .onFailure { err ->
+                    if (!handleApiError(err)) toast("清空失败：${err.message}")
+                }
         }
     }
 
@@ -1774,31 +2149,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _cloudTools.update { it.copy(archivePassword = pwd) }
     }
 
-    fun openArchive(file: DriveFile, pwd: String = "", path: String = "/") {
+    fun openArchive(
+        file: DriveFile,
+        pwd: String = "",
+        path: String = "/",
+        pathName: String? = null,
+        resetStack: Boolean = false,
+    ) {
+        val capturedGen = repo.sessionGeneration
+        val prev = _cloudTools.value
+        val nextStack = when {
+            resetStack || prev.archiveFile?.fid != file.fid || path == "/" || path == "0" ->
+                listOf("/" to "根目录")
+            pathName != null -> {
+                val existingIdx = prev.archivePathStack.indexOfFirst { it.first == path }
+                if (existingIdx >= 0) prev.archivePathStack.take(existingIdx + 1)
+                else prev.archivePathStack + (path to pathName)
+            }
+            else -> prev.archivePathStack
+        }
         _cloudTools.value = CloudToolsUiState(
             activeModal = "archive",
             archiveFile = file,
             archivePassword = pwd,
             archivePath = path,
+            archivePathStack = nextStack,
             loading = true,
         )
         viewModelScope.launch {
             runCatching { repo.listArchive(file.fid, pwd, path) }
-                .onSuccess { list -> _cloudTools.update { it.copy(archiveEntries = list, loading = false) } }
+                .onSuccess { list ->
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                    _cloudTools.update { it.copy(archiveEntries = list, loading = false) }
+                }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onFailure
                     if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                         _cloudTools.value = CloudToolsUiState()
                         _featurePrompt.value = FeatureEnablePrompt(
                             featureKey = "cloudArchiveEnabled",
                             featureTitle = "压缩包云解压",
                             reason = "是否开启「压缩包云解压」在线浏览并解压压缩包？",
-                            onConfirm = { enableFeatureAndRun("cloudArchiveEnabled") { openArchive(file, pwd, path) } },
+                            onConfirm = { enableFeatureAndRun("cloudArchiveEnabled") { openArchive(file, pwd, path, pathName, resetStack) } },
                         )
                     } else {
                         _cloudTools.update { it.copy(loading = false, error = err.message) }
                     }
                 }
         }
+    }
+
+    fun navigateArchiveUp(): Boolean {
+        val st = _cloudTools.value
+        val file = st.archiveFile ?: return false
+        if (st.archivePathStack.size <= 1) return false
+        val parentStack = st.archivePathStack.dropLast(1)
+        val target = parentStack.last()
+        openArchive(file, pwd = st.archivePassword, path = target.first, pathName = target.second)
+        return true
+    }
+
+    fun navigateArchiveRoot() {
+        val st = _cloudTools.value
+        val file = st.archiveFile ?: return
+        openArchive(file, pwd = st.archivePassword, path = "/", resetStack = true)
     }
 
     fun extractCurrentArchive(toPdirFid: String, passwordOverride: String? = null) {
@@ -1818,12 +2233,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     expectedSessionGeneration = capturedGen,
                 )
             }
-                .onSuccess {
-                    toast("已提交云端解压任务")
-                    closeCloudToolsModal()
-                    refreshCurrentDirectory()
+                .onSuccess { res ->
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                    val doneImmediately = res.optBoolean("done", false)
+                    val taskId = extractAsyncTaskIds(res).firstOrNull().orEmpty()
+                    if (doneImmediately || taskId.isBlank()) {
+                        toast(if (doneImmediately) "云端解压已完成" else "已提交云端解压任务，请稍后刷新网盘查看")
+                        if (_cloudTools.value.activeModal == "archive") closeCloudToolsModal()
+                        refreshCurrentDirectory()
+                        return@onSuccess
+                    }
+                    toast("已提交云端解压任务，正在等待云端完成…")
+                    var finished = false
+                    var failedMessage: String? = null
+                    for (attempt in 0 until 60) {
+                        if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                        delay(1000L)
+                        val poll = runCatching {
+                            repo.queryArchiveTask(taskId, expectedSessionGeneration = capturedGen)
+                        }
+                        val taskRes = poll.getOrNull()
+                        if (taskRes != null) {
+                            if (taskRes.optBoolean("done", false)) {
+                                finished = true
+                                break
+                            }
+                        } else {
+                            val pollErr = poll.exceptionOrNull()
+                            if (pollErr != null && handleApiError(pollErr)) return@onSuccess
+                            if (pollErr is QuarkApiException && pollErr.code == "TASK_FAILED") {
+                                failedMessage = pollErr.message ?: "云解压任务失败"
+                                break
+                            }
+                        }
+                    }
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                    when {
+                        failedMessage != null -> toast("云解压失败：$failedMessage")
+                        finished -> {
+                            toast("云端解压已完成")
+                            if (_cloudTools.value.activeModal == "archive") closeCloudToolsModal()
+                            refreshCurrentDirectory()
+                        }
+                        else -> {
+                            toast("云端解压仍在进行中，请稍后刷新网盘目录查看")
+                            if (_cloudTools.value.activeModal == "archive") closeCloudToolsModal()
+                        }
+                    }
                 }
-                .onFailure { toast("云解压失败：${it.message}") }
+                .onFailure { err ->
+                    if (!handleApiError(err)) toast("云解压失败：${err.message}")
+                }
         }
     }
 
@@ -1951,6 +2411,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (state.downloading) return
         viewModelScope.launch {
+            // Reuse a previously downloaded & verified APK if it matches the target asset.
+            val existingApk = withContext(Dispatchers.IO) {
+                val cachedPath = state.downloadedApkPath
+                if (cachedPath.isBlank()) return@withContext null
+                val candidate = File(cachedPath)
+                if (!candidate.isFile) return@withContext null
+                val expectedName = AndroidStorageHelper.sanitizeFilename(asset.filename).let {
+                    if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk"
+                }
+                val nameMatches = asset.filename.isBlank() || candidate.name == expectedName
+                val shaMatches = asset.sha256.isBlank() || ApkUpdater.verifySha256(candidate, asset.sha256)
+                if (nameMatches && shaMatches) candidate else null
+            }
+            if (existingApk != null) {
+                ApkUpdater.launchInstall(app, existingApk)
+                    .onFailure { err -> toast(err.message ?: "无法拉起系统安装器") }
+                return@launch
+            }
             _hubUi.update {
                 it.copy(
                     downloading = true,
@@ -1977,7 +2455,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     try {
                         val res = repo.hubDownloadUpdate(asset.assetKey, updateDir.absolutePath)
-                        val path = res.optString("path", "")
+                        val path = res.optNonNullString("path")
                         require(path.isNotBlank()) { "更新包下载返回路径为空" }
                         File(path)
                     } finally {
@@ -2061,7 +2539,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { repo.submitFeedback(category, message, contact, includeLogs) }
                 .onSuccess { res ->
                     _hubUi.update { it.copy(feedbackSubmitting = false) }
-                    val id = res.optString("id", "")
+                    val id = res.optNonNullString("id")
                     toast(if (id.isNotBlank()) "反馈已加密送达（编号 #$id）" else "反馈已加密送达")
                     onSubmitted()
                     refreshFeedback()
@@ -2087,14 +2565,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---- AI Assistant ----
 
     fun refreshChatState() {
+        val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
             runCatching {
                 val st = repo.chatStatus()
                 val hist = repo.chatHistory()
                 st to hist
             }.onSuccess { (st, hist) ->
+                if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
                 _chatUi.update { it.copy(status = st, messages = hist, error = null) }
             }.onFailure { err ->
+                if (handleApiError(err)) return@onFailure
+                if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onFailure
                 if (err is QuarkApiException && err.code == "FEATURE_DISABLED") {
                     if (_cloudTools.value.activeModal == "ai_chat") {
                         _cloudTools.value = CloudToolsUiState()
@@ -2155,6 +2637,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendChatMessage(text: String) {
         if (_chatUi.value.sending) return
+        val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
             _chatUi.update {
                 it.copy(
@@ -2164,11 +2647,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             runCatching { repo.chatSend(text) }
                 .onSuccess {
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
                     val hist = runCatching { repo.chatHistory() }.getOrElse { _chatUi.value.messages }
                     val st = runCatching { repo.chatStatus() }.getOrElse { _chatUi.value.status }
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
                     _chatUi.update { it.copy(sending = false, status = st, messages = hist) }
                 }
                 .onFailure { err ->
+                    if (handleApiError(err)) return@onFailure
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onFailure
                     _chatUi.update { it.copy(sending = false) }
                     toast("助手回复失败：${err.message}")
                     refreshChatState()
@@ -2197,9 +2684,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Download Accel Coupon ----
 
     fun refreshCoupon() {
+        val capturedGen = repo.sessionGeneration
         viewModelScope.launch {
             runCatching { repo.checkCoupon() }
-                .onSuccess { c -> _hubUi.update { it.copy(coupon = c) } }
+                .onSuccess { c ->
+                    if (capturedGen != repo.sessionGeneration || !repo.auth.value.loggedIn) return@onSuccess
+                    _hubUi.update { it.copy(coupon = c) }
+                }
+                .onFailure { err ->
+                    handleApiError(err)
+                }
         }
     }
 

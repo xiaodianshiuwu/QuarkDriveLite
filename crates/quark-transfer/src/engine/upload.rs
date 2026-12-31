@@ -41,6 +41,9 @@ const HIGH_UPLINK_PROMOTE_BPS: f64 = 15.0 * 1024.0 * 1024.0;
 const PREFETCH_AUTH_MAX_AGE: Duration = Duration::from_secs(600);
 /// Cap concurrent `/file/upload/auth` RPCs in the lookahead prefetcher to avoid API bursts.
 const PREFETCH_AUTH_MAX_INFLIGHT: usize = 3;
+const EMPTY_FILE_SHA1: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+const EMPTY_FILE_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const STD_FALLBACK_RETRY_CODE: &str = "STD_FALLBACK_LEGACY_RETRY";
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Checkpoint {
     #[serde(default)]
@@ -74,6 +77,8 @@ struct Checkpoint {
     #[serde(default)]
     std_mode: bool,
     #[serde(default)]
+    std_disabled: bool,
+    #[serde(default)]
     legacy_part_size: u64,
 }
 const SMALL_CHECKPOINT_DISK_SKIP_BYTES: u64 = 4 * 1024 * 1024;
@@ -99,6 +104,7 @@ fn should_write_checkpoint_sidecar(cp: &Checkpoint) -> bool {
     cp.size >= SMALL_CHECKPOINT_DISK_SKIP_BYTES
         || cp.parts.len() > 1
         || cp.pre.is_some()
+        || cp.std_disabled
         || is_durable_checkpoint_phase(&cp.phase)
 }
 
@@ -126,11 +132,17 @@ fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("SERVER", format!("上传信息缺少 {key}")))
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 struct FileStamp {
     size: u64,
     modified: u128,
     identity: Option<String>,
+    created_ms: Option<u64>,
+}
+impl PartialEq for FileStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.modified == other.modified && self.identity == other.identity
+    }
 }
 impl FileStamp {
     fn from(metadata: &std::fs::Metadata) -> Result<Self> {
@@ -144,6 +156,12 @@ impl FileStamp {
         };
         #[cfg(not(unix))]
         let identity = None;
+        let created_ms = metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .filter(|&ms| ms > 0);
         Ok(Self {
             size: metadata.len(),
             modified: metadata
@@ -153,7 +171,23 @@ impl FileStamp {
                 .unwrap_or_default()
                 .as_nanos(),
             identity,
+            created_ms,
         })
+    }
+
+    fn updated_at_ms(&self) -> u64 {
+        let ms = (self.modified / 1_000_000) as u64;
+        if ms > 0 {
+            ms
+        } else {
+            now()
+        }
+    }
+
+    fn created_at_ms(&self) -> u64 {
+        self.created_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| self.updated_at_ms())
     }
 }
 type Sha1InspectOutput = (String, BTreeMap<u64, String>, BTreeMap<u64, StdSha1Ctx>);
@@ -360,6 +394,316 @@ fn parse_oss_error_code(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn is_upload_session_reset_biz(biz: Option<i64>) -> bool {
+    matches!(biz, Some(43001 | 43005 | 43006 | 43008))
+}
+
+fn is_upload_session_reset_error(e: &quark_core::Error) -> bool {
+    is_upload_session_reset_biz(e.biz_code)
+        || e.http_status == Some(404)
+        || e.code == "NO_SUCH_UPLOAD"
+}
+
+fn is_complete_session_reset_error(e: &quark_core::Error) -> bool {
+    is_upload_session_reset_error(e) || e.code == "NOT_FOUND"
+}
+
+/// Resolve the cloud filename to upload under: prefer `task.cloud_name` (disambiguated/sanitized
+/// by `upload_plan` for conflicts, illegal characters, or overlong names), falling back to the
+/// local file's basename when unset or empty.
+fn resolve_upload_cloud_name<'a>(
+    cloud_name: Option<&'a str>,
+    local: &'a Path,
+) -> Result<&'a str> {
+    cloud_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            local
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| err("UPLOAD_SOURCE_NAME", "上传文件名不可用，请更名后重新选择"))
+}
+
+fn reset_dead_upload_session(cp: &mut Checkpoint) {
+    cp.pre = None;
+    cp.parts.clear();
+    cp.phase.clear();
+    cp.returned_fid = None;
+    cp.std_mode = false;
+    cp.part_size = 0;
+    cp.legacy_part_size = 0;
+}
+
+fn finalize_dead_upload_session(
+    m: &TransferManager,
+    id: &str,
+    cp: &mut Checkpoint,
+    allow_std_legacy_fallback: bool,
+    original_err: quark_core::Error,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
+    let fallback_legacy = allow_std_legacy_fallback
+        && cp.std_mode
+        && !cp.std_disabled
+        && matches!(original_err.biz_code, Some(43001 | 43006 | 43008));
+    reset_dead_upload_session(cp);
+    if fallback_legacy {
+        cp.std_disabled = true;
+    }
+    store_timed(m, id, cp, Some(tel))?;
+    if fallback_legacy {
+        Err(err(
+            STD_FALLBACK_RETRY_CODE,
+            "标准上传提交返回服务端状态异常，自动切换传统通道重试",
+        ))
+    } else {
+        Err(original_err)
+    }
+}
+
+#[derive(Debug)]
+enum DeadSessionConfirmOutcome {
+    Present(String),
+    Absent,
+    Uncertain(quark_core::Error),
+}
+
+fn has_unconfirmed_new_same_name_item(files: &[Value], checkpoint: &Checkpoint) -> bool {
+    let baseline = checkpoint.baseline.as_deref().unwrap_or(&[]);
+    files.iter().any(|item| {
+        if item.get("dir").and_then(Value::as_bool) == Some(true)
+            || item.get("file").and_then(Value::as_bool) == Some(false)
+        {
+            return false;
+        }
+        let is_unchanged_baseline = baseline.iter().any(|old| {
+            old["fid"] == item["fid"]
+                && old["size"] == item["size"]
+                && item["updatedAt"].as_u64().unwrap_or(0)
+                    <= old["updatedAt"].as_u64().unwrap_or(0)
+        });
+        !is_unchanged_baseline
+    })
+}
+
+fn classify_dead_session_folder_items(
+    files: &[Value],
+    parent: &str,
+    cp: &Checkpoint,
+    info_uncertain_err: Option<quark_core::Error>,
+    saw_unverified_info_candidate: bool,
+) -> DeadSessionConfirmOutcome {
+    let changed = select_changed_items_in_parent(files, Some(parent), cp);
+    if changed.len() == 1 {
+        return match verified_result(changed[0], cp, true) {
+            Ok(true) => match changed[0]["fid"].as_str().filter(|s| !s.is_empty()) {
+                Some(fid) => DeadSessionConfirmOutcome::Present(fid.to_string()),
+                None => DeadSessionConfirmOutcome::Uncertain(err("TASK_FAILED", "上传结果缺少fid")),
+            },
+            Ok(false) => DeadSessionConfirmOutcome::Uncertain(err(
+                "COMMIT_UNCERTAIN",
+                "目标目录已出现同名同大小文件，但缺少摘要无法确认归属，已保留上传进度",
+            )),
+            Err(e) => DeadSessionConfirmOutcome::Uncertain(e),
+        };
+    }
+    if changed.len() > 1 {
+        return DeadSessionConfirmOutcome::Uncertain(err(
+            "CONFLICT",
+            "出现多个同名上传结果，请核对归属",
+        ));
+    }
+    if has_unconfirmed_new_same_name_item(files, cp) {
+        return DeadSessionConfirmOutcome::Uncertain(err(
+            "COMMIT_UNCERTAIN",
+            "目标目录已出现同名新文件，暂时无法确认是否已落盘，已保留上传进度",
+        ));
+    }
+    if saw_unverified_info_candidate {
+        return DeadSessionConfirmOutcome::Uncertain(err(
+            "COMMIT_UNCERTAIN",
+            "服务端返回了待确认的文件记录，暂时无法确认是否已落盘，已保留上传进度",
+        ));
+    }
+    if let Some(info_err) = info_uncertain_err {
+        return DeadSessionConfirmOutcome::Uncertain(info_err);
+    }
+    DeadSessionConfirmOutcome::Absent
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn confirm_dead_upload_session(
+    m: &TransferManager,
+    parent: &str,
+    name: &str,
+    cp: &Checkpoint,
+    timeout: Duration,
+    token: &CancellationToken,
+    generation: u64,
+    tel: &Arc<RunTelemetry>,
+) -> DeadSessionConfirmOutcome {
+    let pub_started = Instant::now();
+    let outcome = async {
+        if let Err(e) = check(token) {
+            return DeadSessionConfirmOutcome::Uncertain(e);
+        }
+        if let Err(e) = m.inner.core.ensure_session(generation) {
+            return DeadSessionConfirmOutcome::Uncertain(e);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut info_uncertain_err: Option<quark_core::Error> = None;
+        let mut saw_unverified_info_candidate = false;
+
+        if let Some(fid) = cp.returned_fid.as_deref().filter(|s| !s.is_empty()) {
+            let info_res = match tokio::time::timeout_at(
+                deadline,
+                cancellable(
+                    token,
+                    m.inner.core.call(
+                        "fs.info",
+                        json!({ "fid": fid, "_expectedSessionGeneration": generation }),
+                    ),
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return DeadSessionConfirmOutcome::Uncertain(err(
+                        "TIMEOUT",
+                        "确认上传结果超时；已保留进度",
+                    ));
+                }
+            };
+            if let Err(e) = m.inner.core.ensure_session(generation) {
+                return DeadSessionConfirmOutcome::Uncertain(e);
+            }
+            match info_res {
+                Ok(item) => {
+                    if matches_upload_candidate(&item, Some(parent), cp) {
+                        match verified_result(&item, cp, true) {
+                            Ok(true) => {
+                                return DeadSessionConfirmOutcome::Present(fid.to_string());
+                            }
+                            Ok(false) => {
+                                saw_unverified_info_candidate = true;
+                            }
+                            Err(e) => return DeadSessionConfirmOutcome::Uncertain(e),
+                        }
+                    } else if item.get("fid").and_then(Value::as_str) == Some(fid) {
+                        saw_unverified_info_candidate = true;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "ABORTED" | "NEED_LOGIN" | "ACCOUNT_MISMATCH"
+                    ) =>
+                {
+                    return DeadSessionConfirmOutcome::Uncertain(e);
+                }
+                Err(e) if e.code == "NOT_FOUND" || e.http_status == Some(404) => {}
+                Err(e) => {
+                    info_uncertain_err = Some(e);
+                }
+            }
+        }
+
+        if let Err(e) = check(token) {
+            return DeadSessionConfirmOutcome::Uncertain(e);
+        }
+        let files = match tokio::time::timeout_at(
+            deadline,
+            matching(m, parent, name, token, generation),
+        )
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(e)) => return DeadSessionConfirmOutcome::Uncertain(e),
+            Err(_) => {
+                return DeadSessionConfirmOutcome::Uncertain(err(
+                    "TIMEOUT",
+                    "确认上传结果超时；已保留进度",
+                ));
+            }
+        };
+        classify_dead_session_folder_items(
+            &files,
+            parent,
+            cp,
+            info_uncertain_err,
+            saw_unverified_info_candidate,
+        )
+    }
+    .await;
+    tel.add_publish_ms(pub_started.elapsed().as_millis() as u64);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_dead_upload_session_outcome(
+    m: &TransferManager,
+    id: &str,
+    cp: &mut Checkpoint,
+    allow_std_legacy_fallback: bool,
+    original_err: quark_core::Error,
+    outcome: DeadSessionConfirmOutcome,
+    token: &CancellationToken,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
+    match outcome {
+        DeadSessionConfirmOutcome::Present(fid) => {
+            m.update(id, |t| t.fid = Some(fid), false)?;
+            cp.phase = "result".into();
+            store_timed(m, id, cp, Some(tel))?;
+            m.progress_with_telemetry(id, cp.size, cp.size, Some(tel))
+        }
+        DeadSessionConfirmOutcome::Absent => {
+            check(token)?;
+            finalize_dead_upload_session(m, id, cp, allow_std_legacy_fallback, original_err, tel)
+        }
+        DeadSessionConfirmOutcome::Uncertain(confirm_err) => Err(confirm_err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dead_upload_session(
+    m: &TransferManager,
+    id: &str,
+    parent: &str,
+    name: &str,
+    cp: &mut Checkpoint,
+    allow_std_legacy_fallback: bool,
+    original_err: quark_core::Error,
+    token: &CancellationToken,
+    generation: u64,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
+    let outcome = confirm_dead_upload_session(
+        m,
+        parent,
+        name,
+        cp,
+        Duration::from_secs(4),
+        token,
+        generation,
+        tel,
+    )
+    .await;
+    apply_dead_upload_session_outcome(
+        m,
+        id,
+        cp,
+        allow_std_legacy_fallback,
+        original_err,
+        outcome,
+        token,
+        tel,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_confirm_published(
     m: &TransferManager,
@@ -427,6 +771,21 @@ async fn finish_api_and_confirm(
             }
         }
         Err(e) => {
+            if is_upload_session_reset_error(&e) {
+                return handle_dead_upload_session(
+                    m,
+                    id,
+                    parent,
+                    name,
+                    cp,
+                    false,
+                    e,
+                    token,
+                    generation,
+                    tel,
+                )
+                .await;
+            }
             if is_definitive_rejection(&e) {
                 cp.phase = fallback_phase.into();
                 store_timed(m, id, cp, Some(tel))?;
@@ -453,6 +812,7 @@ async fn finish_api_and_confirm(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_std_single_pre_body(
     sha1: &str,
     md5: &str,
@@ -460,7 +820,8 @@ fn build_std_single_pre_body(
     size: u64,
     name: &str,
     mime: &str,
-    ts: u64,
+    created_at: u64,
+    updated_at: u64,
 ) -> Value {
     json!({
         "pds_version": "std",
@@ -474,8 +835,8 @@ fn build_std_single_pre_body(
         "file_name": name,
         "format_type": mime,
         "parallel_upload": true,
-        "l_created_at": ts,
-        "l_updated_at": ts,
+        "l_created_at": created_at,
+        "l_updated_at": updated_at,
         "part_info_list": [
             {
                 "content_type": "application/json",
@@ -486,13 +847,15 @@ fn build_std_single_pre_body(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_std_multi_pre_body(
     parent: &str,
     size: u64,
     name: &str,
     mime: &str,
     parallel_upload: bool,
-    ts: u64,
+    created_at: u64,
+    updated_at: u64,
 ) -> Value {
     json!({
         "pds_version": "std",
@@ -503,11 +866,39 @@ fn build_std_multi_pre_body(
         "dir_name": "",
         "file_name": name,
         "format_type": mime,
-        "l_created_at": ts,
-        "l_updated_at": ts,
+        "l_created_at": created_at,
+        "l_updated_at": updated_at,
         "pdir_fid": parent,
         "size": size
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_legacy_pre_body(
+    parent: &str,
+    size: u64,
+    name: &str,
+    mime: &str,
+    parallel_upload: bool,
+    created_at: u64,
+    updated_at: u64,
+) -> Value {
+    let mut body = json!({
+        "ccp_hash_update": true,
+        "parallel_upload": parallel_upload,
+        "dir_name": "",
+        "file_name": name,
+        "format_type": mime,
+        "l_created_at": created_at,
+        "l_updated_at": updated_at,
+        "pdir_fid": parent,
+        "size": size
+    });
+    if size == 0 {
+        body["sha1"] = json!(EMPTY_FILE_SHA1);
+        body["md5"] = json!(EMPTY_FILE_MD5);
+    }
+    body
 }
 
 fn build_std_get_upload_urls_body(
@@ -548,8 +939,9 @@ fn build_std_finish_body(task_id: &str, parts: &BTreeMap<u64, String>) -> Value 
     let part_info_list: Vec<Value> = parts
         .iter()
         .map(|(&part_number, etag)| {
+            let clean = etag.trim_matches('"');
             json!({
-                "etag": etag,
+                "etag": format!("\"{clean}\""),
                 "part_number": part_number,
             })
         })
@@ -654,8 +1046,7 @@ struct StdSignedPart {
     headers: Vec<(String, String)>,
 }
 
-fn parse_std_single_signed_part(data: &Value) -> Option<StdSignedPart> {
-    let entry = data["upload_urls"].as_array()?.first()?;
+fn parse_std_signed_part_entry(data: &Value, entry: &Value) -> Option<StdSignedPart> {
     let raw_url = entry["upload_url"]
         .as_str()
         .filter(|s| !s.is_empty())?
@@ -672,13 +1063,25 @@ fn parse_std_single_signed_part(data: &Value) -> Option<StdSignedPart> {
     })
 }
 
-fn parse_std_batch_signed_parts(
+fn parse_std_single_signed_part(data: &Value) -> Option<StdSignedPart> {
+    for key in ["part_info_list", "upload_urls"] {
+        if let Some(list) = data.get(key).and_then(Value::as_array) {
+            if let Some(parsed) = list
+                .iter()
+                .find_map(|entry| parse_std_signed_part_entry(data, entry))
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_std_batch_signed_parts_list(
     data: &Value,
+    list: &[Value],
     requested: &[(u64, u64)],
 ) -> Result<HashMap<u64, StdSignedPart>> {
-    let list = data["upload_urls"]
-        .as_array()
-        .ok_or_else(|| err("SERVER", "标准上传签名响应缺少 upload_urls"))?;
     let mut out = HashMap::with_capacity(requested.len());
     for (idx, entry) in list.iter().enumerate() {
         let pno = entry["part_number"]
@@ -716,6 +1119,26 @@ fn parse_std_batch_signed_parts(
     Ok(out)
 }
 
+fn parse_std_batch_signed_parts(
+    data: &Value,
+    requested: &[(u64, u64)],
+) -> Result<HashMap<u64, StdSignedPart>> {
+    let mut first_err: Option<quark_core::Error> = None;
+    for key in ["upload_urls", "part_info_list"] {
+        if let Some(list) = data.get(key).and_then(Value::as_array) {
+            match parse_std_batch_signed_parts_list(data, list, requested) {
+                Ok(parsed) => return Ok(parsed),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| err("SERVER", "标准上传签名响应缺少 upload_urls")))
+}
+
 fn has_legacy_oss_fields(data: &Value) -> bool {
     ["task_id", "bucket", "obj_key", "upload_url", "upload_id"]
         .iter()
@@ -726,7 +1149,16 @@ fn is_std_fallback_rejection(e: &quark_core::Error) -> bool {
     is_definitive_rejection(e)
         && !matches!(
             e.code.as_str(),
-            "NEED_LOGIN" | "NO_SPACE" | "FORBIDDEN" | "RATE_LIMIT" | "CONFLICT" | "ABORTED"
+            "NEED_LOGIN"
+                | "NO_SPACE"
+                | "QUOTA_EXCEEDED"
+                | "FORBIDDEN"
+                | "RATE_LIMIT"
+                | "CONFLICT"
+                | "NAME_CONFLICT"
+                | "ABORTED"
+                | "SECRET_LOCKED"
+                | "SECRET_NOT_SET"
         )
 }
 
@@ -853,26 +1285,20 @@ async fn finish_std_and_confirm(
                             break;
                         }
                         Err(retry_err) => {
-                            if (retry_err.http_status == Some(404)
-                                || retry_err.code == "NOT_FOUND")
-                                && finish_confirm_published(
+                            if is_complete_session_reset_error(&retry_err) {
+                                return handle_dead_upload_session(
                                     m,
                                     id,
                                     parent,
                                     name,
                                     cp,
                                     true,
-                                    Duration::from_secs(12),
+                                    retry_err,
                                     token,
                                     generation,
                                     tel,
                                 )
-                                .await
-                                .is_ok()
-                            {
-                                cp.phase = "result".into();
-                                store_timed(m, id, cp, Some(tel))?;
-                                return m.progress_with_telemetry(id, cp.size, cp.size, Some(tel));
+                                .await;
                             }
                             if !is_transient_recovery_error(&retry_err) {
                                 if is_definitive_rejection(&retry_err)
@@ -890,6 +1316,20 @@ async fn finish_std_and_confirm(
                 if !finished_ok {
                     return Err(last_err);
                 }
+            } else if is_upload_session_reset_error(&first_err) {
+                return handle_dead_upload_session(
+                    m,
+                    id,
+                    parent,
+                    name,
+                    cp,
+                    true,
+                    first_err,
+                    token,
+                    generation,
+                    tel,
+                )
+                .await;
             } else {
                 if is_definitive_rejection(&first_err) {
                     cp.phase = fallback_phase.into();
@@ -1002,7 +1442,7 @@ async fn run_std_single_part_upload(
                 if e.code == "SIGNATURE_EXPIRED" {
                     if let Some(uid) = upload_id.filter(|s| !s.is_empty()) {
                         let auth_started = Instant::now();
-                        let refreshed = fetch_std_upload_urls(
+                        let refreshed = match fetch_std_upload_urls(
                             m,
                             task_id,
                             uid,
@@ -1012,7 +1452,26 @@ async fn run_std_single_part_upload(
                             token,
                             generation,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(urls) => urls,
+                            Err(refresh_err) if is_upload_session_reset_error(&refresh_err) => {
+                                return handle_dead_upload_session(
+                                    m,
+                                    id,
+                                    parent,
+                                    name,
+                                    cp,
+                                    true,
+                                    refresh_err,
+                                    token,
+                                    generation,
+                                    tel,
+                                )
+                                .await;
+                            }
+                            Err(refresh_err) => return Err(refresh_err),
+                        };
                         tel.add_upload_part_auth_time(auth_started.elapsed());
                         if let Some(next_signed) = refreshed.get(&1) {
                             signed = next_signed.clone();
@@ -1039,6 +1498,21 @@ async fn run_std_single_part_upload(
                     Ok(())
                 })
                 .await?;
+            }
+            Err(e) if is_upload_session_reset_error(&e) => {
+                return handle_dead_upload_session(
+                    m,
+                    id,
+                    parent,
+                    name,
+                    cp,
+                    true,
+                    e,
+                    token,
+                    generation,
+                    tel,
+                )
+                .await;
             }
             Err(e) => return Err(e),
         }
@@ -1093,42 +1567,40 @@ async fn run_std_multipart_upload(
     tel: &Arc<RunTelemetry>,
 ) -> Result<StdMultipartOutcome> {
     let size = stamp.size;
-    loop {
-        let base_concurrency = compute_upload_concurrency(
-            cp.parallel_requested,
-            cp.parallel_disabled,
-            m.inner.core.settings()["uploadPartConcurrency"].as_u64(),
-            cp.part_thread,
-            part_size,
-        );
-        let mut adaptive_concurrency = base_concurrency;
-        tel.set_parallel(adaptive_concurrency);
-        tel.set_strategy(if cp.parallel_disabled {
-            "std_seq_fallback"
-        } else if adaptive_concurrency > 1 {
-            "std_parallel"
-        } else {
-            "std_seq"
-        });
-        tel.set_stage("put_parts");
-        let with_context = cp.parallel_requested && !cp.parallel_disabled;
-        let shared_file = Arc::new(std::fs::File::open(local).map_err(io_err)?);
-        let local_arc = Arc::new(local.to_path_buf());
-        let stamp_owned = stamp.clone();
-        let task_id_arc = Arc::new(task_id.to_string());
-        let upload_id_arc = Arc::new(upload_id.to_string());
-        let pending = (1..=count)
-            .filter(|n| !cp.parts.contains_key(n))
-            .collect::<Vec<_>>();
-        let mut uploaded = cp
-            .parts
-            .keys()
-            .map(|n| part_size.min(size - (n - 1) * part_size))
-            .sum::<u64>();
-        m.progress_with_telemetry(id, uploaded, size, Some(tel))?;
+    let base_concurrency = compute_upload_concurrency(
+        cp.parallel_requested,
+        cp.parallel_disabled,
+        m.inner.core.settings()["uploadPartConcurrency"].as_u64(),
+        cp.part_thread,
+        part_size,
+    );
+    let mut adaptive_concurrency = base_concurrency;
+    tel.set_parallel(adaptive_concurrency);
+    tel.set_strategy(if cp.parallel_disabled {
+        "std_seq_fallback"
+    } else if adaptive_concurrency > 1 {
+        "std_parallel"
+    } else {
+        "std_seq"
+    });
+    tel.set_stage("put_parts");
+    let with_context = cp.parallel_requested && !cp.parallel_disabled;
+    let shared_file = Arc::new(std::fs::File::open(local).map_err(io_err)?);
+    let local_arc = Arc::new(local.to_path_buf());
+    let stamp_owned = stamp.clone();
+    let task_id_arc = Arc::new(task_id.to_string());
+    let upload_id_arc = Arc::new(upload_id.to_string());
+    let pending = (1..=count)
+        .filter(|n| !cp.parts.contains_key(n))
+        .collect::<Vec<_>>();
+    let mut uploaded = cp
+        .parts
+        .keys()
+        .map(|n| part_size.min(size - (n - 1) * part_size))
+        .sum::<u64>();
+    m.progress_with_telemetry(id, uploaded, size, Some(tel))?;
 
-        let mut parallel_unsupported = false;
-        for batch in pending.chunks(STD_GET_UPLOAD_URLS_BATCH) {
+    for batch in pending.chunks(STD_GET_UPLOAD_URLS_BATCH) {
             check(token)?;
             let batch_parts: Vec<(u64, u64)> = batch
                 .iter()
@@ -1364,19 +1836,18 @@ async fn run_std_multipart_upload(
                         && !cp.parallel_disabled =>
                 {
                     check(token)?;
+                    reset_dead_upload_session(cp);
                     cp.parallel_disabled = true;
-                    cp.parts.clear();
+                    cp.std_disabled = true;
                     store_timed(m, id, cp, Some(tel))?;
-                    parallel_unsupported = true;
-                    break;
+                    return Err(err(
+                        STD_FALLBACK_RETRY_CODE,
+                        "标准并行上传不支持，自动切换传统顺序上传",
+                    ));
                 }
                 Err(error) => return Err(error),
             }
         }
-        if !parallel_unsupported {
-            break;
-        }
-    }
     if cp.parts.len() as u64 != count {
         return Err(err("CONTENT_MISMATCH", "上传分片未完整提交"));
     }
@@ -1388,20 +1859,36 @@ async fn run_std_multipart_upload(
     Ok(StdMultipartOutcome::Completed)
 }
 
+fn is_definitive_business_rejection(e: &quark_core::Error) -> bool {
+    matches!(
+        e.code.as_str(),
+        "NEED_LOGIN"
+            | "INVALID_ARG"
+            | "FORBIDDEN"
+            | "NO_SPACE"
+            | "QUOTA_EXCEEDED"
+            | "NAME_CONFLICT"
+            | "CONFLICT"
+            | "RATE_LIMIT"
+            | "NOT_FOUND"
+            | "SECRET_LOCKED"
+            | "SECRET_NOT_SET"
+    ) || matches!(e.biz_code, Some(32003 | 25003 | 25004 | 32004))
+}
+
 fn is_definitive_rejection(e: &quark_core::Error) -> bool {
     if let Some(status) = e.http_status {
-        return (400..500).contains(&status) && !retryable_upload_status(status);
+        if retryable_upload_status(status) {
+            return false;
+        }
+        if (400..500).contains(&status) {
+            return true;
+        }
+        if !(200..300).contains(&status) {
+            return false;
+        }
     }
-    matches!(
-            e.code.as_str(),
-            "NEED_LOGIN"
-                | "INVALID_ARG"
-                | "FORBIDDEN"
-                | "NO_SPACE"
-                | "CONFLICT"
-                | "RATE_LIMIT"
-                | "NOT_FOUND"
-        )
+    is_definitive_business_rejection(e)
 }
 
 fn checkpoint_invariants_valid(cp: &Checkpoint) -> bool {
@@ -1434,6 +1921,26 @@ pub(crate) async fn run(
     token: &CancellationToken,
     tel: &Arc<RunTelemetry>,
 ) -> Result<()> {
+    for pass in 0..2u8 {
+        match run_once(m, id, token, tel).await {
+            Ok(()) => return Ok(()),
+            Err(e) if pass == 0 && e.code == STD_FALLBACK_RETRY_CODE => {
+                check(token)?;
+                tel.inc_upload_recovery_retries();
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+async fn run_once(
+    m: &TransferManager,
+    id: &str,
+    token: &CancellationToken,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
     tel.set_stage("init");
     let generation = m.bound_generation()?;
     let task = m.task(id)?;
@@ -1446,10 +1953,7 @@ pub(crate) async fn run(
         .filter(|path| path.is_absolute())
         .ok_or_else(|| err("UPLOAD_SOURCE_PATH", "上传文件路径不可用，请重新选择文件"))?;
     let parent = task.pdir_fid.as_deref().unwrap_or("0");
-    let name = local
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| err("UPLOAD_SOURCE_NAME", "上传文件名不可用，请更名后重新选择"))?;
+    let name = resolve_upload_cloud_name(task.cloud_name.as_deref(), &local)?;
     tel.set_stage("init_checkpoint");
     let mut cp: Checkpoint = if task.checkpoint.as_object().is_some_and(|o| o.is_empty()) {
         Checkpoint::default()
@@ -1517,7 +2021,9 @@ pub(crate) async fn run(
         // can complete rather than dead-ending on `COMMIT_UNCERTAIN`.
         if cp.phase == "hash_started" && cp.pre.is_some() && !token.is_cancelled() {
             if let Ok(files) = matching(m, parent, name, token, generation).await {
-                if select_changed_items(&files, &cp).is_empty() {
+                if select_changed_items_in_parent(&files, Some(parent), &cp).is_empty()
+                    && !has_unconfirmed_new_same_name_item(&files, &cp)
+                {
                     cp.phase = "prepared".into();
                     store_timed(m, id, &cp, Some(tel))?;
                     tel.inc_upload_recovery_retries();
@@ -1620,7 +2126,11 @@ pub(crate) async fn run(
         .or_else(|| {
             // G21: Predict the upgraded std part size (e.g. 8 MiB for 32–64 MiB files)
             // so fresh uploads avoid hashing the entire file from disk twice.
-            let predicted = choose_std_part_size(size, OBSERVED_PART_BYTES);
+            let predicted = if cp.std_disabled {
+                OBSERVED_PART_BYTES
+            } else {
+                choose_std_part_size(size, OBSERVED_PART_BYTES)
+            };
             (size > 0 && size.div_ceil(predicted) <= 10_000).then_some(predicted)
         });
     let defer_initial_inspect =
@@ -1704,7 +2214,7 @@ pub(crate) async fn run(
             > 1;
 
         // M5.2: Small-file 3-RPC fast path (`pds_version="std"`, `upload_type="single_part"`).
-        if cp.phase.is_empty() && size > 0 && size <= STD_SINGLE_PART_MAX_BYTES {
+        if !cp.std_disabled && cp.phase.is_empty() && size > 0 && size <= STD_SINGLE_PART_MAX_BYTES {
             if cp.md5.is_empty() {
                 tel.set_stage("inspect_initial");
                 let started = Instant::now();
@@ -1725,7 +2235,16 @@ pub(crate) async fn run(
                 .post_in_session(
                     generation,
                     "/1/clouddrive/file/upload/pre",
-                    build_std_single_pre_body(&cp.sha1, &cp.md5, parent, size, name, &mime, now()),
+                    build_std_single_pre_body(
+                        &cp.sha1,
+                        &cp.md5,
+                        parent,
+                        size,
+                        name,
+                        &mime,
+                        stamp.created_at_ms(),
+                        stamp.updated_at_ms(),
+                    ),
                 )
                 .await;
             tel.add_link_ms(pre_start.elapsed().as_millis() as u64);
@@ -1841,7 +2360,7 @@ pub(crate) async fn run(
         }
 
         // M5.3: Large-file `pds_version="std"` `multi_part` pre-registration (with seamless legacy fallback).
-        if cp.pre.is_none() && size > STD_SINGLE_PART_MAX_BYTES {
+        if !cp.std_disabled && cp.pre.is_none() && size > STD_SINGLE_PART_MAX_BYTES {
             cp.phase = "pre_started".into();
             store_timed(m, id, &cp, Some(tel))?;
             let pre_start = Instant::now();
@@ -1856,8 +2375,9 @@ pub(crate) async fn run(
                         size,
                         name,
                         &mime,
-                        cp.parallel_requested,
-                        now(),
+                        cp.parallel_requested && !cp.parallel_disabled,
+                        stamp.created_at_ms(),
+                        stamp.updated_at_ms(),
                     ),
                 )
                 .await;
@@ -1930,7 +2450,15 @@ pub(crate) async fn run(
                 .post_in_session(
                     generation,
                     "/1/clouddrive/file/upload/pre",
-                    json!({"ccp_hash_update":true,"parallel_upload":cp.parallel_requested,"dir_name":"","file_name":name,"format_type":mime,"l_created_at":now(),"l_updated_at":now(),"pdir_fid":parent,"size":size}),
+                    build_legacy_pre_body(
+                        parent,
+                        size,
+                        name,
+                        &mime,
+                        cp.parallel_requested && !cp.parallel_disabled,
+                        stamp.created_at_ms(),
+                        stamp.updated_at_ms(),
+                    ),
                 )
                 .await;
             tel.add_link_ms(pre_start.elapsed().as_millis() as u64);
@@ -2043,7 +2571,7 @@ pub(crate) async fn run(
                 })
                 .await;
                 if let Ok(files) = matching(m, parent, name, token, generation).await {
-                    let changed = select_changed_items(&files, &cp);
+                    let changed = select_changed_items_in_parent(&files, Some(parent), &cp);
                     if changed.len() == 1 && verified_result(changed[0], &cp, true)? {
                         if let Some(fid) = changed[0]["fid"].as_str().filter(|s| !s.is_empty()) {
                             cp.returned_fid = Some(fid.to_string());
@@ -2068,7 +2596,10 @@ pub(crate) async fn run(
                         )
                         .await;
                     }
-                    if changed.is_empty() && !token.is_cancelled() {
+                    if changed.is_empty()
+                        && !has_unconfirmed_new_same_name_item(&files, &cp)
+                        && !token.is_cancelled()
+                    {
                         tel.inc_upload_recovery_retries();
                         let retry_start = Instant::now();
                         hash_result = m
@@ -2108,6 +2639,21 @@ pub(crate) async fn run(
             }
             Ok(_) => {}
             Err(e) => {
+                if is_upload_session_reset_error(&e) {
+                    return handle_dead_upload_session(
+                        m,
+                        id,
+                        parent,
+                        name,
+                        &mut cp,
+                        false,
+                        e,
+                        token,
+                        generation,
+                        tel,
+                    )
+                    .await;
+                }
                 if is_definitive_rejection(&e) {
                     cp.phase = "prepared".into();
                     store_timed(m, id, &cp, Some(tel))?;
@@ -2238,10 +2784,10 @@ pub(crate) async fn run(
                 generation,
                 tel,
             )
-            .await?
+            .await
             {
-                StdMultipartOutcome::Completed => {}
-                StdMultipartOutcome::FallbackToLegacy => {
+                Ok(StdMultipartOutcome::Completed) => {}
+                Ok(StdMultipartOutcome::FallbackToLegacy) => {
                     // G21: Restore server-specified legacy part_size instead of keeping the
                     // client-upgraded std part size (8/16 MiB) when falling back to legacy OSS.
                     cp.std_mode = false;
@@ -2267,6 +2813,22 @@ pub(crate) async fn run(
                     store_timed(m, id, &cp, Some(tel))?;
                     run_legacy_parts = true;
                 }
+                Err(error) if is_upload_session_reset_error(&error) => {
+                    return handle_dead_upload_session(
+                        m,
+                        id,
+                        parent,
+                        name,
+                        &mut cp,
+                        true,
+                        error,
+                        token,
+                        generation,
+                        tel,
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
             }
         }
         if run_legacy_parts {
@@ -2492,6 +3054,21 @@ pub(crate) async fn run(
                     cp.parts.clear();
                     store_timed(m, id, &cp, Some(tel))?;
                 }
+                Err(error) if is_upload_session_reset_error(&error) => {
+                    return handle_dead_upload_session(
+                        m,
+                        id,
+                        parent,
+                        name,
+                        &mut cp,
+                        false,
+                        error,
+                        token,
+                        generation,
+                        tel,
+                    )
+                    .await;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -2553,6 +3130,9 @@ pub(crate) async fn run(
                     if is_definitive_rejection(&error) {
                         let text = small_response(resp).await?;
                         if let Some(code) = parse_oss_error_code(&text) {
+                            if status == 404 && code.eq_ignore_ascii_case("NoSuchUpload") {
+                                error.code = "NO_SUCH_UPLOAD".into();
+                            }
                             error.message.push_str(&format!(" ({code})"));
                         }
                     }
@@ -2609,28 +3189,25 @@ pub(crate) async fn run(
                             break;
                         }
                         Err(retry_err) => {
-                            if retry_err.http_status == Some(404)
-                                && finish_confirm_published(
+                            if is_complete_session_reset_error(&retry_err) {
+                                return handle_dead_upload_session(
                                     m,
                                     id,
                                     parent,
                                     name,
-                                    &cp,
-                                    true,
-                                    Duration::from_secs(12),
+                                    &mut cp,
+                                    false,
+                                    retry_err,
                                     token,
                                     generation,
                                     tel,
                                 )
-                                .await
-                                .is_ok()
-                            {
-                                cp.phase = "result".into();
-                                store_timed(m, id, &cp, Some(tel))?;
-                                return m.progress_with_telemetry(id, cp.size, cp.size, Some(tel));
+                                .await;
                             }
                             if !is_transient_recovery_error(&retry_err) {
-                                if is_definitive_rejection(&retry_err) && retry_err.http_status != Some(404) {
+                                if is_definitive_rejection(&retry_err)
+                                    && retry_err.http_status != Some(404)
+                                {
                                     cp.phase = "parts".into();
                                     store_timed(m, id, &cp, Some(tel))?;
                                 }
@@ -2643,6 +3220,20 @@ pub(crate) async fn run(
                 if !completed_ok {
                     return Err(last_err);
                 }
+            } else if is_upload_session_reset_error(&first_err) {
+                return handle_dead_upload_session(
+                    m,
+                    id,
+                    parent,
+                    name,
+                    &mut cp,
+                    false,
+                    first_err,
+                    token,
+                    generation,
+                    tel,
+                )
+                .await;
             } else {
                 if is_definitive_rejection(&first_err) {
                     cp.phase = "parts".into();
@@ -3554,6 +4145,17 @@ async fn put_std_part(
                 }
             }
             403 => "SIGNATURE_EXPIRED",
+            404 => {
+                let text = small_response(response).await?;
+                let is_no_such_upload = parse_oss_error_code(&text)
+                    .is_some_and(|c| c.eq_ignore_ascii_case("NoSuchUpload"))
+                    || text.to_ascii_lowercase().contains("nosuchupload");
+                if is_no_such_upload {
+                    "NO_SUCH_UPLOAD"
+                } else {
+                    "SERVER"
+                }
+            }
             429 => "RATE_LIMIT",
             status if retryable_upload_status(status) => "NETWORK",
             _ => "SERVER",
@@ -3707,7 +4309,7 @@ async fn put_request_streaming(
         .body(body)
         .timeout(Duration::from_secs(timeout));
     if let Some(context) = hash_context {
-        request = request.header("X-Oss-Hash-Ctx", context);
+        request = request.header("x-oss-hash-ctx", context);
     }
     // This client has no cookie store; cloud-account cookies are never sent to OSS.
     let response = request.send().await.map_err(net_err)?;
@@ -3733,6 +4335,17 @@ async fn put_request_streaming(
                 }
             }
             403 => "SIGNATURE_EXPIRED",
+            404 => {
+                let text = small_response(response).await?;
+                let is_no_such_upload = parse_oss_error_code(&text)
+                    .is_some_and(|c| c.eq_ignore_ascii_case("NoSuchUpload"))
+                    || text.to_ascii_lowercase().contains("nosuchupload");
+                if is_no_such_upload {
+                    "NO_SUCH_UPLOAD"
+                } else {
+                    "SERVER"
+                }
+            }
             429 => "RATE_LIMIT",
             status if retryable_upload_status(status) => "NETWORK",
             _ => "SERVER",
@@ -3937,16 +4550,71 @@ async fn resolve_upload_baseline(
         .map(|items| (items, 0))
 }
 
-fn select_changed_items<'a>(files: &'a [Value], checkpoint: &Checkpoint) -> Vec<&'a Value> {
+fn verified_upload_item_size(item: &Value) -> Option<u64> {
+    if item.get("sizeKnown").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let size = item.get("size").and_then(Value::as_u64)?;
+    if size == 0 && item.get("sizeKnown").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(size)
+}
+
+fn matches_upload_candidate(
+    item: &Value,
+    expected_parent: Option<&str>,
+    checkpoint: &Checkpoint,
+) -> bool {
+    if item.get("dir").and_then(Value::as_bool) == Some(true)
+        || item.get("file").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    let actual_fid = item
+        .get("fid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if actual_fid.is_none() {
+        return false;
+    }
+    if checkpoint
+        .returned_fid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .is_some_and(|expected_fid| actual_fid != Some(expected_fid))
+    {
+        return false;
+    }
+    if verified_upload_item_size(item) != Some(checkpoint.size) {
+        return false;
+    }
+    if let Some(expected_parent) = expected_parent.filter(|s| !s.is_empty()) {
+        let actual_parent = item
+            .get("pdirFid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("pdir_fid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        if actual_parent.is_some_and(|actual| actual != expected_parent) {
+            return false;
+        }
+    }
+    true
+}
+
+fn select_changed_items_in_parent<'a>(
+    files: &'a [Value],
+    expected_parent: Option<&str>,
+    checkpoint: &Checkpoint,
+) -> Vec<&'a Value> {
     files
         .iter()
         .filter(|item| {
-            let fid_ok = match checkpoint.returned_fid.as_deref().filter(|s| !s.is_empty()) {
-                Some(expected) => item["fid"].as_str() == Some(expected),
-                None => true,
-            };
-            fid_ok
-                && item["size"].as_u64() == Some(checkpoint.size)
+            matches_upload_candidate(item, expected_parent, checkpoint)
                 && checkpoint
                     .baseline
                     .as_deref()
@@ -3960,6 +4628,11 @@ fn select_changed_items<'a>(files: &'a [Value], checkpoint: &Checkpoint) -> Vec<
                     })
         })
         .collect()
+}
+
+#[cfg(test)]
+fn select_changed_items<'a>(files: &'a [Value], checkpoint: &Checkpoint) -> Vec<&'a Value> {
+    select_changed_items_in_parent(files, None, checkpoint)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3978,8 +4651,17 @@ async fn confirm_with_timeout(
     // instead of walking the destination directory.
     if let Some(fid) = checkpoint.returned_fid.as_deref().filter(|s| !s.is_empty()) {
         m.inner.core.ensure_session(generation)?;
-        if let Ok(item) = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await {
-            if item["size"].as_u64() == Some(checkpoint.size)
+        if let Ok(item) = cancellable(
+            token,
+            m.inner.core.call(
+                "fs.info",
+                json!({ "fid": fid, "_expectedSessionGeneration": generation }),
+            ),
+        )
+        .await
+        {
+            m.inner.core.ensure_session(generation)?;
+            if matches_upload_candidate(&item, Some(parent), checkpoint)
                 && verified_result(&item, checkpoint, require_digest)?
             {
                 m.update(id, |t| t.fid = Some(fid.to_string()), false)?;
@@ -3998,7 +4680,7 @@ async fn confirm_with_timeout(
                     "确认上传结果超时；重试只核对结果，不重复上传",
                 )
             })??;
-        let changed = select_changed_items(&files, checkpoint);
+        let changed = select_changed_items_in_parent(&files, Some(parent), checkpoint);
         if changed.len() == 1 && verified_result(changed[0], checkpoint, require_digest)? {
             let fid = changed[0]["fid"]
                 .as_str()
@@ -5260,6 +5942,7 @@ mod tests {
             "photo.jpg",
             "image/jpeg",
             1_700_000_000_000,
+            1_700_000_123_456,
         );
         assert_eq!(single["pds_version"], "std");
         assert_eq!(single["header_ver"], "std");
@@ -5273,7 +5956,7 @@ mod tests {
         assert_eq!(single["format_type"], "image/jpeg");
         assert_eq!(single["parallel_upload"], true);
         assert_eq!(single["l_created_at"], 1_700_000_000_000_u64);
-        assert_eq!(single["l_updated_at"], 1_700_000_000_000_u64);
+        assert_eq!(single["l_updated_at"], 1_700_000_123_456_u64);
         assert_eq!(
             single["part_info_list"],
             json!([{
@@ -5321,9 +6004,9 @@ mod tests {
             assert!(item.get("parallel_sha1_ctx").is_none());
         }
 
-        // Finish body orders parts by ascending part_number and sets pds_version="std".
+        // Finish body orders parts by ascending part_number, quotes ETags once, and sets pds_version="std".
         let mut done = BTreeMap::new();
-        done.insert(2, "etag-2".to_string());
+        done.insert(2, "\"etag-2\"".to_string());
         done.insert(1, "etag-1".to_string());
         let fin = build_std_finish_body("task-9", &done);
         assert_eq!(
@@ -5332,11 +6015,264 @@ mod tests {
                 "task_id": "task-9",
                 "pds_version": "std",
                 "part_info_list": [
-                    { "etag": "etag-1", "part_number": 1 },
-                    { "etag": "etag-2", "part_number": 2 }
+                    { "etag": "\"etag-1\"", "part_number": 1 },
+                    { "etag": "\"etag-2\"", "part_number": 2 }
                 ]
             })
         );
+    }
+
+    #[test]
+    fn parse_std_single_signed_part_prefers_official_part_info_list_with_mock_fallback() {
+        let official = json!({
+            "task_id": "t-real",
+            "headers": { "x-oss-date": "Tue, 15 Oct 2026 00:00:00 GMT" },
+            "part_info_list": [{
+                "part_number": 1,
+                "upload_url": "https://ul-sz.pds.quark.cn/real-part-1",
+                "signature_info": { "signature": "OSS real-sig" },
+                "headers": { "x-oss-user-agent": OSS_USER_AGENT }
+            }]
+        });
+        let parsed = parse_std_single_signed_part(&official).expect("must parse part_info_list[0]");
+        assert_eq!(parsed.raw_url, "https://ul-sz.pds.quark.cn/real-part-1");
+        assert_eq!(parsed.signature, "OSS real-sig");
+        assert!(parsed.headers.iter().any(|(k, _)| k == "x-oss-date"));
+        assert!(parsed.headers.iter().any(|(k, _)| k == "x-oss-user-agent"));
+
+        let legacy_mock = json!({
+            "task_id": "t-mock",
+            "upload_urls": [{
+                "part_number": 1,
+                "upload_url": "https://ul-sz.pds.quark.cn/mock-part-1",
+                "signature_info": { "signature": "OSS mock-sig" }
+            }]
+        });
+        let parsed_mock =
+            parse_std_single_signed_part(&legacy_mock).expect("must preserve upload_urls fallback");
+        assert_eq!(parsed_mock.raw_url, "https://ul-sz.pds.quark.cn/mock-part-1");
+        assert_eq!(parsed_mock.signature, "OSS mock-sig");
+    }
+
+    #[test]
+    fn upload_session_reset_biz_codes_and_checkpoint_reset_behavior() {
+        for code in [43001, 43005, 43006, 43008] {
+            assert!(is_upload_session_reset_biz(Some(code)), "biz {code} must reset session");
+        }
+        for other in [None, Some(0), Some(31001), Some(41060), Some(43002)] {
+            assert!(!is_upload_session_reset_biz(other));
+        }
+
+        // Old checkpoints without std_disabled deserialize cleanly with std_disabled=false.
+        let legacy_cp: Checkpoint = serde_json::from_value(json!({
+            "size": 1024,
+            "std_mode": true,
+            "phase": "completed"
+        }))
+        .unwrap();
+        assert!(!legacy_cp.std_disabled);
+
+        let mut cp = Checkpoint {
+            size: 2048,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+            baseline: Some(Vec::new()),
+            pre: Some(json!({"task_id": "dead-task"})),
+            part_size: 4 * 1024 * 1024,
+            legacy_part_size: 4 * 1024 * 1024,
+            phase: "finish_started".into(),
+            returned_fid: Some("fid-dead".into()),
+            std_mode: true,
+            ..Default::default()
+        };
+        cp.parts.insert(1, "0123456789abcdef0123456789abcdef".into());
+        reset_dead_upload_session(&mut cp);
+        cp.std_disabled = true;
+        assert!(cp.pre.is_none());
+        assert!(cp.parts.is_empty());
+        assert!(cp.phase.is_empty());
+        assert!(cp.returned_fid.is_none());
+        assert!(!cp.std_mode);
+        assert!(cp.std_disabled);
+        assert!(checkpoint_invariants_valid(&cp));
+        assert!(should_write_checkpoint_sidecar(&cp));
+        // Content digests and baseline stay preserved for immediate legacy retry.
+        assert_eq!(cp.md5, "0123456789abcdef0123456789abcdef");
+        assert!(cp.baseline.is_some());
+    }
+
+    #[test]
+    fn legacy_pre_body_includes_empty_file_hashes_and_actual_file_timestamps() {
+        let empty = build_legacy_pre_body(
+            "pdir-0",
+            0,
+            "empty.txt",
+            "text/plain",
+            true,
+            1_700_000_000_000,
+            1_700_000_005_000,
+        );
+        assert_eq!(empty["sha1"], EMPTY_FILE_SHA1);
+        assert_eq!(empty["md5"], EMPTY_FILE_MD5);
+        assert_eq!(empty["l_created_at"], 1_700_000_000_000_u64);
+        assert_eq!(empty["l_updated_at"], 1_700_000_005_000_u64);
+
+        let non_empty = build_legacy_pre_body(
+            "pdir-0",
+            128,
+            "data.bin",
+            "application/octet-stream",
+            false,
+            1_700_000_000_000,
+            1_700_000_005_000,
+        );
+        assert!(non_empty.get("sha1").is_none());
+        assert!(non_empty.get("md5").is_none());
+        assert_eq!(non_empty["parallel_upload"], false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ts.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_712_345_678);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        let stamp = FileStamp::from(&std::fs::metadata(&path).unwrap()).unwrap();
+        assert_eq!(stamp.updated_at_ms(), 1_712_345_678_000);
+        assert!(stamp.created_at_ms() > 0);
+    }
+
+    #[tokio::test]
+    async fn put_404_no_such_upload_maps_to_no_such_upload_on_both_std_and_legacy() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = bytes::Bytes::from_static(b"part-data");
+        let md5 = format!("{:x}", Md5::digest(&payload));
+
+        let (url, handle) = fixture(
+            "404 Not Found",
+            "<?xml version=\"1.0\"?><Error><Code>NoSuchUpload</Code></Error>",
+            None,
+        );
+        let std_err = put_std_part(
+            &client,
+            url,
+            &[],
+            "OSS sig",
+            payload.clone(),
+            &md5,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(std_err.code, "NO_SUCH_UPLOAD");
+        assert_eq!(std_err.http_status, Some(404));
+
+        let (url, handle) = fixture(
+            "404 Not Found",
+            "<?xml version=\"1.0\"?><Error><Code>NoSuchUpload</Code></Error>",
+            None,
+        );
+        let legacy_err = put_request(
+            &client,
+            url,
+            "application/octet-stream",
+            "date",
+            "fixture-auth",
+            payload,
+            None,
+        )
+        .await
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(legacy_err.code, "NO_SUCH_UPLOAD");
+        assert_eq!(legacy_err.http_status, Some(404));
+    }
+
+    #[tokio::test]
+    async fn dead_upload_session_handler_triggers_std_fallback_and_respects_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, task_id) = crate::manager::fixture(dir.path());
+        let gen = manager.bound_generation().unwrap();
+        let tel = Arc::new(RunTelemetry::new(1, 1, false));
+
+        // 1. Cancelled token must NOT wipe checkpoint.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut cp_cancel = Checkpoint {
+            size: 11,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+            baseline: Some(Vec::new()),
+            pre: Some(json!({"task_id": "keep-me"})),
+            phase: "finish_started".into(),
+            std_mode: true,
+            ..Default::default()
+        };
+        let mut err_43001 = err("SERVER", "43001");
+        err_43001.biz_code = Some(43001);
+        let cancel_res = handle_dead_upload_session(
+            &manager,
+            &task_id,
+            "0",
+            "archive.zip",
+            &mut cp_cancel,
+            true,
+            err_43001.clone(),
+            &cancelled,
+            gen,
+            &tel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancel_res.code, "ABORTED");
+        assert!(cp_cancel.pre.is_some());
+
+        // 2. std_mode + biz 43001 resets dead session, sets std_disabled=true, returns STD_FALLBACK_RETRY_CODE.
+        let mut cp_std = cp_cancel.clone();
+        cp_std.parts.insert(1, "0123456789abcdef0123456789abcdef".into());
+        let fallback_err = finalize_dead_upload_session(
+            &manager,
+            &task_id,
+            &mut cp_std,
+            true,
+            err_43001,
+            &tel,
+        )
+        .unwrap_err();
+        assert_eq!(fallback_err.code, STD_FALLBACK_RETRY_CODE);
+        assert!(cp_std.pre.is_none());
+        assert!(cp_std.parts.is_empty());
+        assert!(cp_std.phase.is_empty());
+        assert!(!cp_std.std_mode);
+        assert!(cp_std.std_disabled);
+        let persisted: Checkpoint =
+            serde_json::from_value(manager.task(&task_id).unwrap().checkpoint).unwrap();
+        assert!(persisted.std_disabled);
+        assert!(persisted.pre.is_none());
+
+        // 3. biz 43005 resets dead session without forcing std_disabled and returns original error.
+        let mut cp_43005 = cp_cancel;
+        let mut err_43005 = err("SERVER", "43005");
+        err_43005.biz_code = Some(43005);
+        let res_43005 = finalize_dead_upload_session(
+            &manager,
+            &task_id,
+            &mut cp_43005,
+            true,
+            err_43005,
+            &tel,
+        )
+        .unwrap_err();
+        assert_eq!(res_43005.biz_code, Some(43005));
+        assert!(cp_43005.pre.is_none());
+        assert!(!cp_43005.std_disabled);
     }
 
     #[tokio::test]
@@ -5463,5 +6399,489 @@ mod tests {
         assert_eq!(choose_std_part_size(2048 * mib, 4 * mib), 16 * mib);
         // Non-4MiB server sizes are preserved untouched.
         assert_eq!(choose_std_part_size(3072 * mib, 20 * mib), 20 * mib);
+    }
+
+    #[test]
+    fn resolve_upload_cloud_name_prefers_non_empty_cloud_name_over_local_filename() {
+        let local = Path::new("/tmp/raw:bad*name.txt");
+        assert_eq!(
+            resolve_upload_cloud_name(Some("raw_bad_name (1).txt"), local).unwrap(),
+            "raw_bad_name (1).txt"
+        );
+        // Empty or missing cloud_name falls back to the local basename.
+        assert_eq!(
+            resolve_upload_cloud_name(Some(""), local).unwrap(),
+            "raw:bad*name.txt"
+        );
+        assert_eq!(
+            resolve_upload_cloud_name(None, local).unwrap(),
+            "raw:bad*name.txt"
+        );
+        // Missing both cloud_name and local basename fails with UPLOAD_SOURCE_NAME.
+        let root_only = Path::new("/");
+        assert_eq!(
+            resolve_upload_cloud_name(None, root_only).unwrap_err().code,
+            "UPLOAD_SOURCE_NAME"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_session_reset_matching_covers_biz_codes_404_not_found_and_std_fallback() {
+        for biz in [43001_i64, 43005, 43006, 43008] {
+            let mut e = err("SERVER", format!("biz {biz}"));
+            e.biz_code = Some(biz);
+            assert!(is_upload_session_reset_error(&e), "expected biz {biz} to reset");
+            assert!(is_complete_session_reset_error(&e));
+        }
+
+        let mut http_404 = err("SERVER", "missing upload");
+        http_404.http_status = Some(404);
+        assert!(is_upload_session_reset_error(&http_404));
+        assert!(is_complete_session_reset_error(&http_404));
+
+        let no_such = err("NO_SUCH_UPLOAD", "NoSuchUpload");
+        assert!(is_upload_session_reset_error(&no_such));
+        assert!(is_complete_session_reset_error(&no_such));
+
+        // NOT_FOUND resets complete/finish retry paths without resetting unrelated calls.
+        let not_found = err("NOT_FOUND", "not found");
+        assert!(!is_upload_session_reset_error(&not_found));
+        assert!(is_complete_session_reset_error(&not_found));
+
+        // Transient / auth / non-404 errors must NOT wipe the upload session.
+        let mut http_500 = err("SERVER", "internal");
+        http_500.http_status = Some(500);
+        let sig_exp = err("SIGNATURE_EXPIRED", "expired");
+        let rate = err("RATE_LIMIT", "429");
+        for keep in [http_500, sig_exp, rate] {
+            assert!(!is_upload_session_reset_error(&keep));
+            assert!(!is_complete_session_reset_error(&keep));
+        }
+
+        // Verify std_mode fallback triggers for 43006 / 43008 when allow_std_legacy_fallback = true,
+        // and resets without disabling std when allow_std_legacy_fallback = false.
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, task_id) = crate::manager::fixture(dir.path());
+        let tel = Arc::new(RunTelemetry::new(1, 1, false));
+        for biz in [43006_i64, 43008] {
+            let mut cp = Checkpoint {
+                size: 16,
+                md5: "0123456789abcdef0123456789abcdef".into(),
+                sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+                pre: Some(json!({ "task_id": "dead-task" })),
+                phase: "parts".into(),
+                std_mode: true,
+                ..Default::default()
+            };
+            let mut e = err("SERVER", format!("biz {biz}"));
+            e.biz_code = Some(biz);
+            let out = finalize_dead_upload_session(&manager, &task_id, &mut cp, true, e, &tel)
+                .unwrap_err();
+            assert_eq!(out.code, STD_FALLBACK_RETRY_CODE);
+            assert!(cp.pre.is_none());
+            assert!(cp.phase.is_empty());
+            assert!(cp.std_disabled);
+        }
+
+        // Legacy complete_oss 404 resets phase & pre instead of stranding in complete_started.
+        let mut cp_legacy = Checkpoint {
+            size: 16,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+            pre: Some(json!({ "task_id": "legacy-dead" })),
+            phase: "complete_started".into(),
+            std_mode: false,
+            ..Default::default()
+        };
+        let mut err_404 = err("SERVER", "HTTP 404");
+        err_404.http_status = Some(404);
+        let out =
+            finalize_dead_upload_session(&manager, &task_id, &mut cp_legacy, false, err_404, &tel)
+                .unwrap_err();
+        assert_eq!(out.http_status, Some(404));
+        assert!(cp_legacy.pre.is_none());
+        assert!(cp_legacy.phase.is_empty());
+        assert!(!cp_legacy.std_disabled);
+    }
+
+    #[test]
+    fn t1_definitive_rejection_accepts_http_200_business_errors_and_rejects_ambiguous_failures() {
+        // HTTP 200 carrying Quark's JSON capacity rejection (code 32003 -> NO_SPACE) must be definitive.
+        let mut http_200_no_space = err("NO_SPACE", "网盘容量不足");
+        http_200_no_space.http_status = Some(200);
+        http_200_no_space.biz_code = Some(32003);
+        assert!(is_definitive_rejection(&http_200_no_space));
+        assert!(!is_std_fallback_rejection(&http_200_no_space));
+
+        // HTTP 400 carrying the same capacity rejection must also be definitive.
+        let mut http_400_no_space = err("NO_SPACE", "网盘容量不足");
+        http_400_no_space.http_status = Some(400);
+        http_400_no_space.biz_code = Some(32003);
+        assert!(is_definitive_rejection(&http_400_no_space));
+
+        // Other definitive business rejections wrapped in HTTP 200 must return true.
+        for code in ["INVALID_ARG", "FORBIDDEN", "NAME_CONFLICT", "CONFLICT", "QUOTA_EXCEEDED"] {
+            let mut e = err(code, "business rejection");
+            e.http_status = Some(200);
+            assert!(is_definitive_rejection(&e), "HTTP 200 + {code} should be definitive");
+        }
+
+        // Network/timeout/5xx/SERVER/COMMIT_UNCERTAIN/UNKNOWN must NOT be treated as definitive rejections.
+        for (status, code) in [
+            (None, "NETWORK"),
+            (None, "TIMEOUT"),
+            (None, "SERVER"),
+            (None, "COMMIT_UNCERTAIN"),
+            (Some(200), "SERVER"),
+            (Some(200), "UNKNOWN"),
+            (Some(200), "COMMIT_UNCERTAIN"),
+            (Some(408), "TIMEOUT"),
+            (Some(429), "RATE_LIMIT"),
+            (Some(500), "NO_SPACE"),
+            (Some(502), "SERVER"),
+            (Some(503), "SERVER"),
+            (Some(504), "TIMEOUT"),
+        ] {
+            let mut e = err(code, "uncertain");
+            e.http_status = status;
+            assert!(
+                !is_definitive_rejection(&e),
+                "status={status:?} code={code} must not be definitive"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn t2_dead_upload_session_three_state_classification_and_checkpoint_preservation() {
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        let sha1 = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        let base_cp = || {
+            let mut cp = Checkpoint {
+                size: 3,
+                md5: md5.into(),
+                sha1: sha1.into(),
+                baseline: Some(Vec::new()),
+                pre: Some(json!({ "task_id": "first" })),
+                phase: "finish_started".into(),
+                std_mode: true,
+                part_size: OBSERVED_PART_BYTES,
+                ..Default::default()
+            };
+            cp.parts.insert(1, md5.into());
+            cp
+        };
+
+        // 1. Verified present in folder -> Present(fid)
+        let cp = base_cp();
+        let present_files = vec![json!({
+            "fid": "fid-ok",
+            "pdirFid": "0",
+            "name": "chosen.bin",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+            "md5": md5,
+        })];
+        match classify_dead_session_folder_items(&present_files, "0", &cp, None, false) {
+            DeadSessionConfirmOutcome::Present(fid) => assert_eq!(fid, "fid-ok"),
+            other => panic!("expected Present, got {other:?}"),
+        }
+
+        // 2. Cleanly empty folder with no errors -> Absent
+        assert!(matches!(
+            classify_dead_session_folder_items(&[], "0", &cp, None, false),
+            DeadSessionConfirmOutcome::Absent
+        ));
+
+        // 3. Multiple matching candidates -> Uncertain(CONFLICT)
+        let dup_files = vec![
+            json!({"fid": "f1", "pdirFid": "0", "dir": false, "size": 3, "sizeKnown": true, "md5": md5}),
+            json!({"fid": "f2", "pdirFid": "0", "dir": false, "size": 3, "sizeKnown": true, "md5": md5}),
+        ];
+        match classify_dead_session_folder_items(&dup_files, "0", &cp, None, false) {
+            DeadSessionConfirmOutcome::Uncertain(e) => assert_eq!(e.code, "CONFLICT"),
+            other => panic!("expected Uncertain(CONFLICT), got {other:?}"),
+        }
+
+        // 4. New same-name candidate with unknown size -> Uncertain(COMMIT_UNCERTAIN)
+        let unknown_size_files = vec![json!({
+            "fid": "f-new",
+            "pdirFid": "0",
+            "dir": false,
+            "size": 0,
+            "sizeKnown": false,
+        })];
+        match classify_dead_session_folder_items(&unknown_size_files, "0", &cp, None, false) {
+            DeadSessionConfirmOutcome::Uncertain(e) => assert_eq!(e.code, "COMMIT_UNCERTAIN"),
+            other => panic!("expected Uncertain(COMMIT_UNCERTAIN), got {other:?}"),
+        }
+
+        // 5. Apply Uncertain (e.g., folder 22001 / timeout / conflict) -> checkpoint preserved untouched!
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, task_id) = crate::manager::fixture(dir.path());
+        let tel = Arc::new(RunTelemetry::new(1, 1, false));
+        let token = CancellationToken::new();
+
+        let mut err_43001 = err("SERVER", "43001");
+        err_43001.biz_code = Some(43001);
+
+        let mut err_22001 = err("FORBIDDEN", "folder inaccessible");
+        err_22001.biz_code = Some(22001);
+        for uncertain in [
+            err_22001,
+            err("TIMEOUT", "confirm timeout"),
+            err("CONFLICT", "ambiguous conflict"),
+        ] {
+            let expected_code = uncertain.code.clone();
+            let mut cp_keep = base_cp();
+            store_timed(&manager, &task_id, &cp_keep, None).unwrap();
+            let res = apply_dead_upload_session_outcome(
+                &manager,
+                &task_id,
+                &mut cp_keep,
+                true,
+                err_43001.clone(),
+                DeadSessionConfirmOutcome::Uncertain(uncertain),
+                &token,
+                &tel,
+            )
+            .unwrap_err();
+            assert_eq!(res.code, expected_code);
+            assert!(cp_keep.pre.is_some());
+            assert_eq!(cp_keep.parts.len(), 1);
+            assert_eq!(cp_keep.md5, md5);
+            assert_eq!(cp_keep.sha1, sha1);
+            assert_eq!(cp_keep.phase, "finish_started");
+            assert!(!cp_keep.std_disabled);
+        }
+
+        // 6. Apply Present -> marks fid & phase="result"
+        let mut cp_present = base_cp();
+        apply_dead_upload_session_outcome(
+            &manager,
+            &task_id,
+            &mut cp_present,
+            true,
+            err_43001.clone(),
+            DeadSessionConfirmOutcome::Present("fid-ok".into()),
+            &token,
+            &tel,
+        )
+        .unwrap();
+        assert_eq!(cp_present.phase, "result");
+        assert_eq!(manager.task(&task_id).unwrap().fid.as_deref(), Some("fid-ok"));
+
+        // 7. Apply Absent -> resets dead session and triggers legacy fallback (AUD-10)
+        let mut cp_absent = base_cp();
+        let res_absent = apply_dead_upload_session_outcome(
+            &manager,
+            &task_id,
+            &mut cp_absent,
+            true,
+            err_43001,
+            DeadSessionConfirmOutcome::Absent,
+            &token,
+            &tel,
+        )
+        .unwrap_err();
+        assert_eq!(res_absent.code, STD_FALLBACK_RETRY_CODE);
+        assert!(cp_absent.pre.is_none());
+        assert!(cp_absent.parts.is_empty());
+        assert!(cp_absent.phase.is_empty());
+        assert!(cp_absent.std_disabled);
+    }
+
+    #[test]
+    fn t3_upload_candidate_validation_rejects_wrong_fid_unknown_size_dir_and_wrong_parent() {
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        let cp = Checkpoint {
+            size: 3,
+            md5: md5.into(),
+            returned_fid: Some("expected".into()),
+            ..Default::default()
+        };
+
+        // Valid rapid-upload match passes both candidate and digest validation.
+        let valid = json!({
+            "fid": "expected",
+            "pdirFid": "0",
+            "name": "chosen.bin",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+            "md5": md5,
+        });
+        assert!(matches_upload_candidate(&valid, Some("0"), &cp));
+        assert!(verified_result(&valid, &cp, true).unwrap());
+
+        // Missing pdirFid (omitted / empty in raw /info) is still allowed when other fields match.
+        let no_parent = json!({
+            "fid": "expected",
+            "pdirFid": "",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+            "md5": md5,
+        });
+        assert!(matches_upload_candidate(&no_parent, Some("0"), &cp));
+
+        // Wrong fid must be rejected even if size, parent, and md5 match.
+        let wrong_fid = json!({
+            "fid": "other",
+            "pdirFid": "0",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+            "md5": md5,
+        });
+        assert!(!matches_upload_candidate(&wrong_fid, Some("0"), &cp));
+
+        // Directory item must be rejected.
+        let dir_item = json!({
+            "fid": "expected",
+            "pdirFid": "0",
+            "dir": true,
+            "size": 3,
+            "sizeKnown": true,
+        });
+        assert!(!matches_upload_candidate(&dir_item, Some("0"), &cp));
+
+        // Wrong pdirFid / pdir_fid must be rejected.
+        let wrong_parent = json!({
+            "fid": "expected",
+            "pdirFid": "other-parent",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+            "md5": md5,
+        });
+        assert!(!matches_upload_candidate(&wrong_parent, Some("0"), &cp));
+        let wrong_parent_snake = json!({
+            "fid": "expected",
+            "pdir_fid": "other-parent",
+            "dir": false,
+            "size": 3,
+            "sizeKnown": true,
+        });
+        assert!(!matches_upload_candidate(&wrong_parent_snake, Some("0"), &cp));
+
+        // Zero-byte upload MUST reject sizeKnown: false and omitted sizeKnown with normalized size 0.
+        let zero_cp = Checkpoint {
+            size: 0,
+            returned_fid: Some("expected".into()),
+            ..Default::default()
+        };
+        let unknown_zero = json!({
+            "fid": "expected",
+            "pdirFid": "0",
+            "dir": false,
+            "size": 0,
+            "sizeKnown": false,
+        });
+        assert!(!matches_upload_candidate(&unknown_zero, Some("0"), &zero_cp));
+        let omitted_known_zero = json!({
+            "fid": "expected",
+            "pdirFid": "0",
+            "dir": false,
+            "size": 0,
+        });
+        assert!(!matches_upload_candidate(&omitted_known_zero, Some("0"), &zero_cp));
+        let confirmed_zero = json!({
+            "fid": "expected",
+            "pdirFid": "0",
+            "dir": false,
+            "size": 0,
+            "sizeKnown": true,
+        });
+        assert!(matches_upload_candidate(&confirmed_zero, Some("0"), &zero_cp));
+    }
+
+    #[test]
+    fn t5_std_signed_part_parsers_fall_back_past_empty_or_incomplete_candidates() {
+        let valid_a = json!({
+            "part_number": 1,
+            "upload_url": "https://ul-sz.pds.quark.cn/a-part-1",
+            "signature_info": { "signature": "OSS sig-a" }
+        });
+        let valid_b = json!({
+            "part_number": 1,
+            "upload_url": "https://ul-sz.pds.quark.cn/b-part-1",
+            "signature_info": { "signature": "OSS sig-b" }
+        });
+
+        // Single: incomplete part_info_list falls back to upload_urls.
+        let single_fallback = parse_std_single_signed_part(&json!({
+            "part_info_list": [{ "part_number": 1 }],
+            "upload_urls": [valid_b]
+        }))
+        .expect("single parser must fall back to upload_urls");
+        assert_eq!(single_fallback.raw_url, "https://ul-sz.pds.quark.cn/b-part-1");
+
+        // Single: both valid preserves part_info_list priority.
+        let single_priority = parse_std_single_signed_part(&json!({
+            "part_info_list": [valid_a],
+            "upload_urls": [valid_b]
+        }))
+        .expect("single parser must preserve priority");
+        assert_eq!(single_priority.raw_url, "https://ul-sz.pds.quark.cn/a-part-1");
+
+        // Single: both incomplete returns None.
+        assert!(parse_std_single_signed_part(&json!({
+            "part_info_list": [{ "part_number": 1 }],
+            "upload_urls": []
+        }))
+        .is_none());
+
+        // Batch: empty or incomplete upload_urls falls back to part_info_list.
+        let batch_empty_fallback = parse_std_batch_signed_parts(
+            &json!({
+                "upload_urls": [],
+                "part_info_list": [valid_b]
+            }),
+            &[(1, 3)],
+        )
+        .expect("batch parser must fall back past empty upload_urls");
+        assert_eq!(
+            batch_empty_fallback.get(&1).unwrap().raw_url,
+            "https://ul-sz.pds.quark.cn/b-part-1"
+        );
+
+        let batch_incomplete_fallback = parse_std_batch_signed_parts(
+            &json!({
+                "upload_urls": [{ "part_number": 1 }],
+                "part_info_list": [valid_b]
+            }),
+            &[(1, 3)],
+        )
+        .expect("batch parser must fall back past incomplete upload_urls");
+        assert_eq!(
+            batch_incomplete_fallback.get(&1).unwrap().raw_url,
+            "https://ul-sz.pds.quark.cn/b-part-1"
+        );
+
+        // Batch: both valid preserves upload_urls priority.
+        let batch_priority = parse_std_batch_signed_parts(
+            &json!({
+                "upload_urls": [valid_a],
+                "part_info_list": [valid_b]
+            }),
+            &[(1, 3)],
+        )
+        .expect("batch parser must preserve upload_urls priority");
+        assert_eq!(
+            batch_priority.get(&1).unwrap().raw_url,
+            "https://ul-sz.pds.quark.cn/a-part-1"
+        );
+
+        // Batch: all candidates failing returns SERVER error.
+        let batch_err = parse_std_batch_signed_parts(
+            &json!({
+                "upload_urls": [],
+                "part_info_list": [{ "part_number": 1 }]
+            }),
+            &[(1, 3)],
+        )
+        .unwrap_err();
+        assert_eq!(batch_err.code, "SERVER");
     }
 }

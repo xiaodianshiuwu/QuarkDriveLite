@@ -14,6 +14,7 @@
   var serverPlatform = null;
   var pollEpoch = 0;
   var polling = false;
+  var cursorInitPromise = null;
   var featureRevision = null;
   var shareClipboard = false;
   var clipboardDetection = false;
@@ -56,6 +57,23 @@
     });
   }
 
+  async function promptWebAccessUnlock() {
+    unlocked = false;
+    if (!access) {
+      var waitStarted = performance.now();
+      access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取（Docker 部署可查看容器日志或 QDL_WEB_ACCESS_KEY 环境变量），切勿分享给他人。', async function (key) {
+        await request('/api/access', json({ key: key }), false);
+        return true;
+      }).finally(function () {
+        window.__qdlInteractiveWaitMs = (Number(window.__qdlInteractiveWaitMs) || 0) + Math.max(0, performance.now() - waitStarted);
+        access = null;
+      });
+    }
+    var ok = !!(await access);
+    if (ok) unlocked = true;
+    return ok;
+  }
+
   async function request(route, options, retry) {
     var response;
     try {
@@ -77,17 +95,7 @@
       };
     }
     if (response.status === 401 && retry !== false) {
-      if (!access) {
-        var waitStarted = performance.now();
-        access = secret('Web 访问密钥', '从服务端显示的 web-access.key 文件读取（Docker 部署可查看容器日志或 QDL_WEB_ACCESS_KEY 环境变量），切勿分享给他人。', async function (key) {
-          await request('/api/access', json({ key: key }), false);
-          return true;
-        }).finally(function () {
-          window.__qdlInteractiveWaitMs = (Number(window.__qdlInteractiveWaitMs) || 0) + Math.max(0, performance.now() - waitStarted);
-          access = null;
-        });
-      }
-      if (await access) return request(route, options, false);
+      if (await promptWebAccessUnlock()) return request(route, options, false);
     }
     if (!response.ok && (!data || !data.error)) {
       throw {
@@ -110,24 +118,77 @@
     pollTimer = window.setTimeout(poll, delayMs);
   }
 
-  async function syncCursorTip(updateSessionGen) {
-    var epoch = ++pollEpoch;
+  function delayMs(ms) {
+    return new Promise(function (resolve) { window.setTimeout(resolve, ms); });
+  }
+
+  async function fetchCursorInitOnce(epoch, updateSessionGen) {
+    var res = await request('/api/events?init=1&transfers=revision', undefined, false);
+    if (epoch !== pollEpoch) return null;
+    if (typeof res.after === 'number') cursor = res.after;
+    if (updateSessionGen && typeof res.sessionGeneration === 'number') {
+      sessionGeneration = res.sessionGeneration;
+    }
+    if (res.transferRevision !== transferRevision) {
+      transferRevision = res.transferRevision;
+      emit('qk:transfer-revision', transferRevision);
+    }
+    return res;
+  }
+
+  async function syncCursorTip(updateSessionGen, opts) {
+    var o = opts || {};
+    var required = !!o.required;
+    var force = !!o.force;
+    var maxRetries = typeof o.retries === 'number' ? o.retries : (required ? 2 : 0);
+
+    if (!force && cursorInitPromise) {
+      try {
+        await cursorInitPromise;
+      } catch (_) {}
+      if (typeof cursor === 'number') return true;
+    }
+
+    var epoch = force ? ++pollEpoch : pollEpoch;
+    var run = (async function () {
+      var lastErr = null;
+      for (var attempt = 0; attempt <= maxRetries; attempt++) {
+        if (attempt > 0) {
+          await delayMs(attempt === 1 ? 60 : 120);
+          if (epoch !== pollEpoch) return typeof cursor === 'number';
+        }
+        try {
+          var res = await fetchCursorInitOnce(epoch, updateSessionGen);
+          if (epoch !== pollEpoch) return typeof cursor === 'number';
+          if (res && typeof cursor === 'number') return true;
+          lastErr = { code: 'NETWORK', message: '事件游标初始化未返回有效位置，请重试' };
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'WEB_ACCESS') break;
+        }
+      }
+      if (required) {
+        throw lastErr || { code: 'NETWORK', message: '事件通道尚未就绪，请重试发送' };
+      }
+      return false;
+    })();
+
+    cursorInitPromise = run;
     try {
-      var res = await request('/api/events?init=1&transfers=revision', undefined, false);
-      if (epoch !== pollEpoch) return;
-      if (typeof res.after === 'number') cursor = res.after;
-      if (updateSessionGen && typeof res.sessionGeneration === 'number') {
-        sessionGeneration = res.sessionGeneration;
-      }
-      if (res.transferRevision !== transferRevision) {
-        transferRevision = res.transferRevision;
-        emit('qk:transfer-revision', transferRevision);
-      }
-    } catch (_) {}
+      return await run;
+    } finally {
+      if (cursorInitPromise === run) cursorInitPromise = null;
+    }
   }
 
   async function rpc(method, params) {
     if (method === 'chat.send') {
+      if (cursor === null) {
+        await syncCursorTip(false, { required: true, retries: 2 });
+      }
+      if (typeof cursor !== 'number') {
+        throw { code: 'NETWORK', message: '事件通道尚未就绪，请重试发送' };
+      }
       activeChatSends += 1;
       schedulePoll(250);
     }
@@ -150,7 +211,7 @@
       }
       if (method === 'chat.clear' || method === 'auth.login' || method === 'auth.logout' ||
           (method === 'auth.qrPoll' && res && res.state === 'ok')) {
-        await syncCursorTip(method === 'auth.login' || method === 'auth.logout' || method === 'auth.qrPoll');
+        await syncCursorTip(method === 'auth.login' || method === 'auth.logout' || method === 'auth.qrPoll', { force: true });
       }
       return res;
     } finally {
@@ -181,7 +242,7 @@
     activeStageBatches.clear();
   });
 
-  function uploadToHost(file, progress, batchId, relPath, signal) {
+  function uploadToHostOnce(file, progress, batchId, relPath, signal) {
     return new Promise(function (resolve, reject) {
       if (signal && signal.aborted) {
         reject({ code: 'ABORTED', message: '已取消发送' });
@@ -203,7 +264,7 @@
         var data = {};
         try { data = upload.responseText ? JSON.parse(upload.responseText) : {}; } catch (_) {}
         if (upload.status === 401) {
-          reject({ code: 'WEB_ACCESS', message: 'Web 访问凭证已失效，请重新解锁' });
+          reject({ code: 'WEB_ACCESS', httpStatus: 401, message: 'Web 访问凭证已失效，请重新解锁' });
           return;
         }
         if (upload.status >= 200 && upload.status < 300 && data.path) resolve(data);
@@ -220,7 +281,22 @@
     });
   }
 
-  async function mkdirOnHost(batchId, relPath, signal) {
+  async function uploadToHost(file, progress, batchId, relPath, signal) {
+    try {
+      return await uploadToHostOnce(file, progress, batchId, relPath, signal);
+    } catch (err) {
+      if (err && err.httpStatus === 401) {
+        if (await promptWebAccessUnlock()) {
+          if (signal && signal.aborted) throw { code: 'ABORTED', message: '已取消发送' };
+          progress(0);
+          return await uploadToHostOnce(file, progress, batchId, relPath, signal);
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function mkdirOnHost(batchId, relPath, signal, retry) {
     if (signal && signal.aborted) {
       throw { code: 'ABORTED', message: '已取消发送' };
     }
@@ -238,6 +314,12 @@
     if (signal && signal.aborted) {
       throw { code: 'ABORTED', message: '已取消发送' };
     }
+    if (response.status === 401 && retry !== false) {
+      if (await promptWebAccessUnlock()) {
+        return mkdirOnHost(batchId, relPath, signal, false);
+      }
+      throw { code: 'WEB_ACCESS', message: 'Web 访问凭证已失效，请重新解锁' };
+    }
     var text = await response.text();
     if (signal && signal.aborted) {
       throw { code: 'ABORTED', message: '已取消发送' };
@@ -245,6 +327,9 @@
     var data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) {}
     if (!response.ok) {
+      if (response.status === 401) {
+        throw { code: 'WEB_ACCESS', message: 'Web 访问凭证已失效，请重新解锁' };
+      }
       throw (data && data.error) || { code: 'HTTP_' + response.status, message: '无法在主机创建暂存目录' };
     }
     return data;
@@ -466,7 +551,13 @@
       return { ok: true };
     }
     if (method === 'transfer.openItem') {
-      var check = await fetch('/api/file?task=' + encodeURIComponent(params.id), { method: 'HEAD' });
+      var fileUrl = '/api/file?task=' + encodeURIComponent(params.id);
+      var check = await fetch(fileUrl, { method: 'HEAD' });
+      if (check.status === 401) {
+        if (await promptWebAccessUnlock()) {
+          check = await fetch(fileUrl, { method: 'HEAD' });
+        }
+      }
       if (!check.ok) {
         if (check.status === 401) {
           throw { code: 'WEB_ACCESS', message: 'Web 访问凭证已失效，请重新解锁' };
@@ -481,7 +572,7 @@
         };
       }
       var link = document.createElement('a');
-      link.href = '/api/file?task=' + encodeURIComponent(params.id);
+      link.href = fileUrl;
       link.download = '';
       link.click();
       return { ok: true };
@@ -639,11 +730,29 @@
     var nextDelay = activeChatSends > 0 ? 250 : 1000;
     try {
       if (unlocked && !document.hidden) {
-        var route = cursor === null
-          ? '/api/events?init=1&transfers=revision'
-          : '/api/events?after=' + cursor + '&transfers=revision';
-        var result = await request(route, undefined, false);
-        if (epoch !== pollEpoch) return;
+        var result = null;
+        if (cursor === null) {
+          if (cursorInitPromise) {
+            await cursorInitPromise.catch(function () {});
+            return;
+          }
+          var initEpoch = pollEpoch;
+          var initRun = request('/api/events?init=1&transfers=revision', undefined, false).then(function (initRes) {
+            if (initEpoch === pollEpoch && typeof initRes.after === 'number') {
+              cursor = initRes.after;
+            }
+            return initRes;
+          });
+          cursorInitPromise = initRun;
+          try {
+            result = await initRun;
+          } finally {
+            if (cursorInitPromise === initRun) cursorInitPromise = null;
+          }
+        } else {
+          result = await request('/api/events?after=' + cursor + '&transfers=revision', undefined, false);
+        }
+        if (epoch !== pollEpoch || !result) return;
         if (typeof result.sessionGeneration === 'number' && sessionGeneration !== null &&
             result.sessionGeneration !== sessionGeneration) {
           var account = await rpc('auth.status', {});

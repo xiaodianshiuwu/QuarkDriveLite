@@ -1,9 +1,6 @@
 name: Automated 4-OS Release & Hub Publish
 
 on:
-  push:
-    tags:
-      - 'v*-beta.*'
   workflow_dispatch:
     inputs:
       tag:
@@ -40,6 +37,7 @@ concurrency:
 
 jobs:
   release-source:
+    timeout-minutes: 15
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.tag.outputs.name }}
@@ -114,8 +112,10 @@ jobs:
     uses: ./.github/workflows/p0-compatibility.yml
     with:
       release_sha: ${{ needs.release-source.outputs.sha }}
+      skip_packaging: true
 
   build-windows:
+    timeout-minutes: 60
     environment: official-build
     needs: release-source
     runs-on: windows-2022
@@ -131,6 +131,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-windows-x64
+          cache-on-failure: true
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
@@ -305,6 +309,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    timeout-minutes: 60
     environment: official-build
     needs: release-source
     strategy:
@@ -326,9 +331,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-linux-${{ matrix.arch }}
+          cache-on-failure: true
       - name: Install Linux native dependencies
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk rpm cpio glib-networking libglib2.0-bin libgdk-pixbuf2.0-bin squashfs-tools python3 binutils bubblewrap xdg-dbus-proxy libegl-mesa0 libgl1-mesa-dri
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
@@ -423,8 +432,11 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    timeout-minutes: 60
     environment: official-build
-    needs: release-source
+    # Stagger after compatibility so peak concurrent macOS hosted runners stays <= 2
+    # (preventing GitHub 15-minute macOS arm64 runner acquisition starvation).
+    needs: [release-source, compatibility]
     strategy:
       fail-fast: false
       matrix:
@@ -450,6 +462,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-macos-${{ matrix.arch }}
+          cache-on-failure: true
       - run: npm ci --ignore-scripts
       - name: Verify required official release inputs
         env:
@@ -556,6 +572,7 @@ jobs:
           if-no-files-found: error
 
   build-web:
+    timeout-minutes: 45
     environment: official-build
     needs: release-source
     strategy:
@@ -577,9 +594,13 @@ jobs:
         with:
           toolchain: '1.98.1'
           targets: ${{ matrix.musl_target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-web-${{ matrix.musl_target }}
+          cache-on-failure: true
       - name: Install musl static build tools
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends musl-tools binutils file
       - name: Verify required official release inputs
         env:
@@ -647,6 +668,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
+    timeout-minutes: 60
     environment: official-release
     needs: release-source
     runs-on: ubuntu-24.04
@@ -667,6 +689,10 @@ jobs:
         with:
           toolchain: '1.98.1'
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-android
+          cache-on-failure: true
       - name: Verify required official release inputs
         env:
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
@@ -732,6 +758,7 @@ jobs:
           if-no-files-found: error
 
   audit-artifacts:
+    timeout-minutes: 20
     needs: [release-source, compatibility, build-windows, build-linux, build-macos, build-web, build-android]
     runs-on: ubuntu-22.04
     steps:
@@ -837,16 +864,25 @@ jobs:
 
           const badgeLine = isBeta
             ? `> 🧪 **Beta 预发布** · 构建日期：\`${today}\` · 提前体验最新传输与体验打磨`
-            : `> 🚀 **正式版发布** · 构建日期：\`${today}\` · 全平台 16 项自动化校验通过 · **Ed25519 + SHA-256 双重验签**`;
+            : `> 🚀 **正式版发布** · 构建日期：\`${today}\` · 全平台自动化校验通过 · **Ed25519 + SHA-256 双重验签**`;
+
+          const betaTelemetryAlert = isBeta
+            ? [
+                '',
+                '> [!IMPORTANT]',
+                '> **Beta 测试版强制脱敏遥测提醒（应用内不可关闭）**：官方 Beta 测试版用于快速定位跨平台兼容性与传输异常，**强制启用脱敏运行、错误与传输性能遥测且应用内无法关闭**（绝不采集文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP）。如不希望开启任何数据上报，请改用**默认零外传、可随时关闭遥测的正式版（Stable）**，或直接从本公开源码仓库自行编译。',
+              ].join('\n')
+            : '';
 
           const telemetryLine = isBeta
-            ? '- **Beta 遥测说明**：官方 Beta 固定启用脱敏运行、错误与传输性能诊断（应用内不可关闭），绝不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP。'
+            ? '- **Beta 强制遥测说明（不可关闭）**：官方 Beta 测试版强制启用脱敏运行、错误与传输性能诊断（应用内不可关闭），绝不包含文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP；如需零外传体验请安装正式版或从公开源码自行编译。'
             : '- **正式版隐私承诺**：剪贴板检测仅在本地执行；作者服务器连接默认完全关闭，仅在你手动开启后用于更新、公告、反馈与脱敏诊断，绝不采集任何文件内容、路径或账号凭据。';
 
           const releaseBody = [
             `## ✨ 夸克网盘极简版 v${ver} · ${tier}`,
             '',
             badgeLine,
+            ...(betaTelemetryAlert ? [betaTelemetryAlert] : []),
             '',
             '<table><tr>',
             `<td width="50%"><img src="https://raw.githubusercontent.com/xiaodianshiuwu/QuarkDriveLite/v${ver}/docs/assets/modules-fast.png" alt="功能管理中的快传开关（演示数据）" /></td>`,
@@ -913,6 +949,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    timeout-minutes: 30
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     environment: official-release
     needs: [release-source, audit-artifacts]
@@ -956,18 +993,26 @@ jobs:
           fi
           flags=(--prerelease=false --latest=true)
           if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 3 ]; then return 1; fi
+              sleep $((attempt * 4))
+            done
+          }
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             if gh release view "$TAG_NAME" --json assets --jq '.assets[].name' | grep -Fxq BUILD_INPUTS.sha256; then
-              gh release download "$TAG_NAME" --pattern BUILD_INPUTS.sha256 --output existing-inputs.sha256
+              retry gh release download "$TAG_NAME" --pattern BUILD_INPUTS.sha256 --output existing-inputs.sha256
               if ! cmp -s existing-inputs.sha256 BUILD_INPUTS.sha256; then
                 echo 'An existing Release for this tag has different official build inputs.'
                 exit 1
               fi
             fi
-            gh release edit "$TAG_NAME" "${flags[@]}" --title "夸克网盘极简版 $TAG_NAME" --notes-file release-notes.md
-            gh release upload "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --clobber
+            retry gh release edit "$TAG_NAME" "${flags[@]}" --title "夸克网盘极简版 $TAG_NAME" --notes-file release-notes.md
+            retry gh release upload "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --clobber
           else
-            gh release create "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --verify-tag "${flags[@]}" \
+            retry gh release create "$TAG_NAME" all-artifacts/* BUILD_INPUTS.sha256 --verify-tag "${flags[@]}" \
               --title "夸克网盘极简版 $TAG_NAME" \
               --notes-file release-notes.md
           fi
@@ -998,6 +1043,7 @@ jobs:
         run: node scripts/publish-hub-release.mjs activate
 
   publish-docker:
+    timeout-minutes: 30
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     environment: official-release
     needs: [release-source, audit-artifacts, publish]
@@ -1058,6 +1104,7 @@ jobs:
             VCS_REF=${{ needs.release-source.outputs.sha }}
 
   publish-aur:
+    timeout-minutes: 15
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     environment: official-release
     needs: [release-source, audit-artifacts, publish]
@@ -1082,9 +1129,17 @@ jobs:
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/aur"
           chmod 600 "$HOME/.ssh/aur"
-          ssh-keyscan -H aur.archlinux.org >> "$HOME/.ssh/known_hosts"
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 3 ]; then return 1; fi
+              sleep $((attempt * 4))
+            done
+          }
+          retry ssh-keyscan -H aur.archlinux.org >> "$HOME/.ssh/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o StrictHostKeyChecking=yes"
-          git clone ssh://aur@aur.archlinux.org/quark-drive-lite-bin.git aur-repo
+          retry git clone ssh://aur@aur.archlinux.org/quark-drive-lite-bin.git aur-repo
           cp aur-release/quark-drive-lite-bin/PKGBUILD aur-repo/PKGBUILD
           cp aur-release/quark-drive-lite-bin/.SRCINFO aur-repo/.SRCINFO
           cd aur-repo
@@ -1095,5 +1150,5 @@ jobs:
             echo "AUR quark-drive-lite-bin is already up to date."
           else
             git commit -m "chore(aur): update quark-drive-lite-bin to ${TAG_NAME}"
-            git push origin HEAD:master
+            retry git push origin HEAD:master
           fi

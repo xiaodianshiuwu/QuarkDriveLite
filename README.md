@@ -9,7 +9,7 @@
 **极致轻量、高速直连、干净克制的夸克网盘全平台开源客户端（AGPL-3.0-only）**  
 **Tauri 2 + Rust + Jetpack Compose** 原生内核 · 覆盖 **Windows / macOS (无边框) / Linux x64·ARM64 (DEB · RPM · AppImage · AUR · Flatpak · Nix) / Docker·NAS·静态 Web / Android 8.0–16 (三架构)**
 
-[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.4-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4)
+[![Beta](https://img.shields.io/badge/最新_Beta-v1.6.0--beta.5-7c3aed?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5)
 [![Stable](https://img.shields.io/badge/正式版-v1.5.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest)
 [![CI](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml/badge.svg)](https://github.com/xiaodianshiuwu/QuarkDriveLite/actions/workflows/p0-compatibility.yml)
 [![Stars](https://img.shields.io/github/stars/xiaodianshiuwu/QuarkDriveLite?style=flat-square&color=eab308)](https://github.com/xiaodianshiuwu/QuarkDriveLite/stargazers)
@@ -19,9 +19,12 @@
 [![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**体验 v1.6.0-beta.4**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.4) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Linux 教程**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
+[**体验 v1.6.0-beta.5**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5) · [**下载正式版 (v1.5.1)**](https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/latest) · [**核心亮点**](#-核心能力一览) · [**界面预览**](#-界面预览) · [**快速上手**](#-30-秒快速上手) · [**Linux 教程**](docs/LINUX_GUIDE.md) · [**Docker / NAS**](docs/DOCKER_AND_NAS.md) · [**Android 客户端**](docs/ANDROID.md) · [**更新日志**](CHANGELOG.md)
 
 </div>
+
+> [!IMPORTANT]
+> **官方 Beta 测试版强制遥测提醒（不可关闭）**：官方预发布 Beta 版为便于排查测试期问题，**强制启用脱敏运行、错误与传输性能诊断遥测，且应用内无法关闭**（绝不采集文件内容、文件名、本地路径、文件 ID、直链、Cookie、Token、提取码、账号标识或客户端 IP）。如需严格零外传或可自由开关遥测，请选择**正式版（Stable）**或从本开源仓库直接自行源码编译。
 
 ---
 
@@ -218,7 +221,7 @@ nix run .#quark-web        # 或 nix build .#quark-drive-lite（Linux 桌面）
 
 - **本地加密、直连夸克官方接口**：Cookie、会话与外链临时凭据采用 **QCK2 AES-256-GCM** 加密保存于本机独立资料目录（不暴露给前端页面），全部网盘操作均由 Rust 内核直连官方 HTTPS 接口；外链直下完成后立即擦除临时分享凭据。
 - **剪贴板严格本地只读**：剪贴板分享链接探测完全在本机内存完成（截断至 4 KiB），绝不上报剪贴板原文，可随时关闭。
-- **作者服务器与零 PII 遥测（正式版默认关闭）**：由单一「连接作者服务器」开关控制——官方正式版默认完全关闭；手动开启后仅用于验签更新、公告、双向反馈与严格脱敏诊断（排除文件名、路径、内容、文件 ID、直链、Cookie、Token、提取码、账号标识与客户端 IP）。
+- **作者服务器与零 PII 遥测（正式版默认关闭 / Beta 强制启用不可关闭）**：官方**正式版**默认完全关闭作者服务器连接，仅在用户手动开启后用于验签更新、公告、双向反馈与严格脱敏诊断；官方 **Beta 测试版**固定强制启用脱敏诊断遥测且应用内不可关闭（两者均严格排除文件名、路径、内容、文件 ID、直链、Cookie、Token、提取码、账号标识与客户端 IP）。
 - **公开源码零远端耦合**：从本公开仓库直接源码编译完全不含私有服务器地址或连服逻辑，默认纯本地运行。
 - **AI 实验室（Beta · 默认关闭）**：内置对话与 MCP / Agent 本地网关默认隐藏且不启动，开启后默认只读并严格受授权目录白名单约束。
 

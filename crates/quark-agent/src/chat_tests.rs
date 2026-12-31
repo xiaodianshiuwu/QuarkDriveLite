@@ -973,3 +973,43 @@ async fn chat_journal_redacts_save_text_file_body_to_text_bytes() {
     );
 }
 
+#[tokio::test]
+async fn failed_second_round_rolls_back_dangling_tool_messages() {
+    let f = new_fixture("rollback-tool-msg");
+    f.configure(4);
+    // 第 1 轮返回 tool_calls，第 2 轮模型请求返回 500 错误
+    f.llm.push(tool_calls_round(json!([one_call(
+        "c-rb-1",
+        "list_dir",
+        r#"{"pdir_fid":"root1"}"#
+    )])));
+    f.llm.push(Scripted::Http {
+        status: 500,
+        body: "upstream error".into(),
+    });
+    assert!(f.chat.send("帮我查一下目录", None).await.is_err());
+    {
+        let st = f.chat.state.lock().unwrap();
+        // 不得残留未配对的 user / assistant(tool_calls) / role: "tool" 消息
+        assert!(
+            st.messages
+                .iter()
+                .all(|m| m.get("role").and_then(|r| r.as_str()) != Some("tool")),
+            "失败轮次后不得残留悬空 tool 消息: {:?}",
+            st.messages
+        );
+        assert!(
+            st.messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                != Some("user"),
+            "失败轮次后不得残留悬空 user 消息"
+        );
+    }
+    // 下一轮正常对话不受污染，可顺利完成
+    f.llm.push(final_round("恢复正常"));
+    let ok = f.chat.send("重试一次", None).await.unwrap();
+    assert_eq!(ok.reply, "恢复正常");
+}
+

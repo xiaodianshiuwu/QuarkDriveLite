@@ -27,6 +27,7 @@ permissions:
 
 jobs:
   build-and-publish-android:
+    timeout-minutes: 60
     environment: official-release
     runs-on: ubuntu-24.04
     permissions:
@@ -51,8 +52,13 @@ jobs:
           toolchain: '1.98.1'
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: android-hotfix
+          cache-on-failure: true
+
       - name: Verify Rust transfer & Android bridge unit tests
-        run: cargo test -p quark-transfer --lib
+        run: cargo test -p quark-transfer --lib --locked -- --test-threads=1
 
       - name: Stage official Hub overlay (built-in AGPL-3.0 transfer engine)
         env:
@@ -141,9 +147,17 @@ jobs:
           """
           open("release-notes.md", "w", encoding="utf-8").write("\n".join(l.lstrip() for l in notes.splitlines()) + "\n")
           PYEOF
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 3 ]; then return 1; fi
+              sleep $((attempt * 4))
+            done
+          }
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" --prerelease --latest=false --title "$title" --notes-file release-notes.md
-            gh release upload "$TAG_NAME" dist-release/* --clobber
+            retry gh release edit "$TAG_NAME" --prerelease --latest=false --title "$title" --notes-file release-notes.md
+            retry gh release upload "$TAG_NAME" dist-release/* --clobber
           else
-            gh release create "$TAG_NAME" dist-release/* --prerelease --latest=false --title "$title" --notes-file release-notes.md
+            retry gh release create "$TAG_NAME" dist-release/* --prerelease --latest=false --title "$title" --notes-file release-notes.md
           fi

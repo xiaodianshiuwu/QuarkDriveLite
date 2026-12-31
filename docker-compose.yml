@@ -6,6 +6,7 @@ services:
     # build: .
     container_name: quark-drive-lite
     restart: unless-stopped
+    stop_grace_period: 25s
     ports:
       - "8787:8787"
     environment:

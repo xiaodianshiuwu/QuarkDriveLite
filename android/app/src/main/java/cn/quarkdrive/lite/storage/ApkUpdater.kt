@@ -42,6 +42,7 @@ object ApkUpdater {
     private const val UPDATE_CACHE_DIR = "updates"
     private const val GITHUB_RELEASES_API = "https://api.github.com/repos/xiaodianshiuwu/QuarkDriveLite/releases?per_page=10"
     private const val ALLOWED_GITHUB_HOST = "github.com"
+    private const val ALLOWED_GITHUB_API_HOST = "api.github.com"
     private const val ALLOWED_GITHUB_OBJECTS_SUFFIX = ".githubusercontent.com"
 
     fun updateDir(context: Context): File = File(context.cacheDir, UPDATE_CACHE_DIR).apply {
@@ -263,15 +264,34 @@ object ApkUpdater {
         return resolved.toString()
     }
 
-    private fun isTrustedDownloadUrl(rawUrl: String): Boolean {
+    internal fun isTrustedDownloadUrl(rawUrl: String): Boolean {
         val u = runCatching { URL(rawUrl) }.getOrNull() ?: return false
         if (!u.protocol.equals("https", ignoreCase = true)) return false
         val host = u.host.lowercase()
         return host == ALLOWED_GITHUB_HOST || host.endsWith(ALLOWED_GITHUB_OBJECTS_SUFFIX)
     }
 
-    private fun openRedirectedHttps(initialUrl: String): HttpURLConnection {
+    private fun isTrustedGitHubApiUrl(rawUrl: String): Boolean {
+        val u = runCatching { URL(rawUrl) }.getOrNull() ?: return false
+        if (!u.protocol.equals("https", ignoreCase = true)) return false
+        return u.host.lowercase() == ALLOWED_GITHUB_API_HOST
+    }
+
+    internal fun resolveTrustedHttpsRedirect(
+        currentUrl: String,
+        locationHeader: String,
+        allowApiHost: Boolean = false,
+    ): String {
+        val next = resolveHttpsRedirect(currentUrl, locationHeader)
+        val trusted = isTrustedDownloadUrl(next) || (allowApiHost && isTrustedGitHubApiUrl(next))
+        require(trusted) { "更新跳转地址不受信任" }
+        return next
+    }
+
+    private fun openRedirectedHttps(initialUrl: String, allowApiHost: Boolean = false): HttpURLConnection {
         var current = initialUrl
+        val initialTrusted = isTrustedDownloadUrl(current) || (allowApiHost && isTrustedGitHubApiUrl(current))
+        require(initialTrusted) { "不受信任的更新包下载地址" }
         repeat(5) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
@@ -284,7 +304,7 @@ object ApkUpdater {
             if (isRedirectStatus(code)) {
                 val loc = conn.getHeaderField("Location").orEmpty()
                 conn.disconnect()
-                current = resolveHttpsRedirect(current, loc)
+                current = resolveTrustedHttpsRedirect(current, loc, allowApiHost = allowApiHost)
             } else {
                 return conn
             }
@@ -293,7 +313,7 @@ object ApkUpdater {
     }
 
     private fun httpGetString(url: String): String? {
-        val conn = openRedirectedHttps(url)
+        val conn = openRedirectedHttps(url, allowApiHost = true)
         return try {
             if (conn.responseCode !in 200..299) return null
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }

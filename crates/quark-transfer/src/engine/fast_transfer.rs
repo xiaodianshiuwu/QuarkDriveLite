@@ -162,7 +162,9 @@ impl FastTokenCacheState {
 }
 
 fn should_skip_fast_for_tier(member_tier: &str) -> bool {
-    member_tier.eq_ignore_ascii_case("SUPER_VIP") || member_tier.eq_ignore_ascii_case("EXP_SVIP")
+    member_tier.eq_ignore_ascii_case("SUPER_VIP")
+        || member_tier.eq_ignore_ascii_case("EXP_SVIP")
+        || member_tier.eq_ignore_ascii_case("Z_VIP")
 }
 
 fn parse_direct_token_ttl(data: &Value) -> Duration {
@@ -298,6 +300,26 @@ fn endpoint(path: &str) -> Outcome<Url> {
     Ok(url)
 }
 
+fn build_social_request(
+    client: &reqwest::Client,
+    url: Url,
+    cookie: header::HeaderValue,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .header(header::REFERER, "https://pan.quark.cn/")
+        .header(header::ORIGIN, "https://pan.quark.cn")
+        .header(header::ACCEPT, "application/json, text/plain, */*")
+        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-dest", "empty")
+        .header(header::COOKIE, cookie)
+        .timeout(Duration::from_secs(12))
+        .json(body)
+}
+
 async fn social(
     core: &Core,
     generation: u64,
@@ -311,15 +333,7 @@ async fn social(
         .ok_or("session_scope")?;
     let mut header = header::HeaderValue::from_str(&cookie).map_err(|_| "session_scope")?;
     header.set_sensitive(true);
-    let req = core
-        .http_client()
-        .post(url)
-        .header(header::REFERER, "https://pan.quark.cn/")
-        .header(header::ORIGIN, "https://pan.quark.cn")
-        .header(header::ACCEPT, "application/json, text/plain, */*")
-        .header(header::COOKIE, header)
-        .timeout(Duration::from_secs(12))
-        .json(&body);
+    let req = build_social_request(&core.http_client(), url, header, &body);
     tokio::select! {
         biased;
         _ = token.cancelled() => Err("aborted"),
@@ -862,6 +876,8 @@ mod tests {
 
         assert!(should_skip_fast_for_tier("SUPER_VIP"));
         assert!(should_skip_fast_for_tier("EXP_SVIP"));
+        assert!(should_skip_fast_for_tier("Z_VIP"));
+        assert!(should_skip_fast_for_tier("z_vip"));
         assert!(!should_skip_fast_for_tier("NORMAL"));
         assert!(!should_skip_fast_for_tier("UNKNOWN"));
 
@@ -869,5 +885,30 @@ mod tests {
             direct_acquire_payload(),
             json!({"conversation_id": null, "conversation_type": 3, "msg_id": ""})
         );
+    }
+
+    #[test]
+    fn social_request_includes_official_browser_headers() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = endpoint(ACQUIRE).unwrap();
+        let cookie = header::HeaderValue::from_static("__pus=synthetic");
+        let req = build_social_request(&client, url, cookie, &direct_acquire_payload())
+            .build()
+            .unwrap();
+        let hdrs = req.headers();
+        assert_eq!(hdrs.get(header::REFERER).unwrap(), "https://pan.quark.cn/");
+        assert_eq!(hdrs.get(header::ORIGIN).unwrap(), "https://pan.quark.cn");
+        assert_eq!(
+            hdrs.get(header::ACCEPT).unwrap(),
+            "application/json, text/plain, */*"
+        );
+        assert_eq!(
+            hdrs.get(header::ACCEPT_LANGUAGE).unwrap(),
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        );
+        assert_eq!(hdrs.get("sec-fetch-site").unwrap(), "same-site");
+        assert_eq!(hdrs.get("sec-fetch-mode").unwrap(), "cors");
+        assert_eq!(hdrs.get("sec-fetch-dest").unwrap(), "empty");
+        assert_eq!(hdrs.get(header::COOKIE).unwrap(), "__pus=synthetic");
     }
 }

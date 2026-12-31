@@ -72,7 +72,11 @@ data class AuthStatus(
                 memberLabel = label,
                 totalCapacity = quota.optLong("total", o.optLong("totalCapacity", 0L)),
                 usedCapacity = quota.optLong("used", o.optLong("usedCapacity", 0L)),
-                fastCapable = o.optBoolean("fastCapable", o.optBoolean("hasFastCookie", false)),
+                fastCapable = if (o.has("fastCredReady") && !o.isNull("fastCredReady")) {
+                    o.optBoolean("fastCredReady", false)
+                } else {
+                    o.optBoolean("fastCapable", o.optBoolean("hasFastCookie", false))
+                },
             )
         }
     }
@@ -91,6 +95,7 @@ data class DriveFile(
     val thumbnail: String,
     val shareFidToken: String = "",
     val sizeKnown: Boolean = true,
+    val secret: Boolean = false,
 ) {
     val ext: String
         get() = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -104,8 +109,8 @@ data class DriveFile(
     val isPreviewable: Boolean get() = isVideo || isAudio || isImage || isDocument || isText
 
     companion object {
-        // Aligned with crates/quark-core/src/preview.rs:52-71
-        val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "webm", "mkv")
+        // Aligned with crates/quark-core/src/preview.rs:format()
+        val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "ts", "wmv", "rmvb", "3gp", "m2ts", "mpg", "mpeg")
         val AUDIO_EXTS = setOf("mp3", "m4a", "wav", "flac", "aac", "ogg", "oga")
         val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "avif")
         val DOC_EXTS = setOf("pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx")
@@ -132,6 +137,7 @@ data class DriveFile(
                 thumbnail = o.optNonNullString("thumbnail").ifBlank { o.optNonNullString("preview_url") },
                 shareFidToken = o.optNonNullString("shareFidToken").ifBlank { o.optNonNullString("share_fid_token") },
                 sizeKnown = known,
+                secret = o.optBoolean("secret", false),
             )
         }
 
@@ -141,6 +147,28 @@ data class DriveFile(
         }
     }
 }
+
+fun deduplicateDriveFiles(
+    existing: List<DriveFile>,
+    incoming: List<DriveFile>,
+): List<DriveFile> {
+    val seen = LinkedHashSet<String>(existing.size + incoming.size)
+    val out = ArrayList<DriveFile>(existing.size + incoming.size)
+    for (item in existing) {
+        if (item.fid.isNotBlank() && seen.add(item.fid)) {
+            out.add(item)
+        }
+    }
+    for (item in incoming) {
+        if (item.fid.isNotBlank() && seen.add(item.fid)) {
+            out.add(item)
+        }
+    }
+    return out
+}
+
+fun deduplicateDriveFiles(items: List<DriveFile>): List<DriveFile> =
+    deduplicateDriveFiles(emptyList(), items)
 
 data class TransferSummary(
     val total: Int = 0,
@@ -325,9 +353,16 @@ data class PreviewSession(
     val activeQuality: String,
     val siblingImages: List<DriveFile> = emptyList(),
     val currentImageIndex: Int = 0,
+    val secret: Boolean = false,
 ) {
     fun documentPageUrl(index: Int): String = "$mediaBaseUrl/$index"
 }
+
+data class FilesPage(
+    val items: List<DriveFile>,
+    val total: Int,
+    val hasMore: Boolean,
+)
 
 data class ShareParseResult(
     val pwdId: String,
@@ -428,7 +463,7 @@ data class FeatureSwitchDef(
 object FeatureCatalog {
     val a1: List<FeatureSwitchDef> by lazy {
         all.filterNot { it.key in setOf("storageBreakdownEnabled", "fileHistoryEnabled", "recycleBinEnabled",
-            "folderStatsEnabled", "speedCouponEnabled", "previewSubtitlesEnabled") } + listOf(
+            "folderStatsEnabled", "speedCouponEnabled", "externalSubtitles") } + listOf(
             FeatureSwitchDef("folderLayout", "目录视图", "为当前目录单独保存或取回排序和布局", "文件管理"),
             FeatureSwitchDef("duplicateFinder", "排查重复文件", "按大小分组查看当前目录中的候选文件", "文件管理"),
             FeatureSwitchDef("expiryNotice", "过期提醒", "进入回收站时查看即将过期的项目数", "文件管理"),
@@ -454,7 +489,7 @@ object FeatureCatalog {
         FeatureSwitchDef("imagePreview", "在线图片浏览", "支持双指缩放、图库滑动浏览与原图保存", "在线预览"),
         FeatureSwitchDef("documentPreview", "在线文档预览", "PDF / Word / PPT / Excel 服务端分页高清预览", "在线预览"),
         FeatureSwitchDef("textPreview", "在线文本阅读", "UTF-8 文本、日志、代码、Markdown 直接阅读", "在线预览"),
-        FeatureSwitchDef("previewSubtitlesEnabled", "外挂字幕加载", "视频播放加载同目录 SRT / VTT 字幕", "在线预览"),
+        FeatureSwitchDef("externalSubtitles", "外挂字幕加载", "视频播放加载同目录 SRT / VTT 字幕", "在线预览"),
         FeatureSwitchDef("shareLinksEnabled", "外链导入与免转存直下", "解析夸克分享链接，支持浏览、转存或免转存直连下载", "分享与传输"),
         FeatureSwitchDef("clipboardShareDetect", "剪贴板外链本地探测", "纯本地识别剪贴板中的夸克分享口令，绝不上传原文", "分享与传输"),
         FeatureSwitchDef("downloadChannel", "快传优先通道", "开启后个人网盘大于 2 MiB 下载优先走快传，失败自动回退普通通道", "分享与传输"),

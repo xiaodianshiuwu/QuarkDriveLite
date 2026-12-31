@@ -3,7 +3,32 @@
 window.QDLFeatureFactories.share = function (context, signal) {
   var { API, sanitizeDownloadSize, shareTaskOrigin, trimMapLimit, maybeOfferCouponBanner, DEFAULT_SORT, ROOT_FID, awaitTask, el, ensureLoggedInForWrite, extractQuarkShareLinks,
     fmtSize, fmtTime, friendlyErrorMessage, h, hasActiveOverlay, icon, iconFor, invalidateDirCache,
+    isPartialBatchResult, describePartialBatch,
     refreshQuota, refreshTransfers, reloadCurrent, saveSettings, state, toast } = context;
+  var checkPartialBatch = typeof isPartialBatchResult === 'function'
+    ? isPartialBatchResult
+    : function (accepted) {
+      if (!accepted || typeof accepted !== 'object') return false;
+      if (accepted.partial === true || accepted.ok === false) return true;
+      if (Array.isArray(accepted.failedIds) && accepted.failedIds.length > 0) return true;
+      if (Array.isArray(accepted.unprocessedIds) && accepted.unprocessedIds.length > 0) return true;
+      return false;
+    };
+  var formatPartialBatch = typeof describePartialBatch === 'function'
+    ? describePartialBatch
+    : function (actionLabel, accepted, totalCount) {
+      var succeededCount = Array.isArray(accepted && accepted.succeededIds) ? accepted.succeededIds.length : 0;
+      var failedCount = Array.isArray(accepted && accepted.failedIds) ? accepted.failedIds.length : 0;
+      var unprocessedCount = Array.isArray(accepted && accepted.unprocessedIds) ? accepted.unprocessedIds.length : 0;
+      var remaining = failedCount + unprocessedCount;
+      if (!remaining && totalCount > succeededCount) remaining = totalCount - succeededCount;
+      var detail = (accepted && accepted.error && accepted.error.message) ? String(accepted.error.message) : '';
+      var parts = [actionLabel + '部分完成：成功 ' + succeededCount + ' 项'];
+      if (failedCount > 0) parts.push('失败 ' + failedCount + ' 项');
+      if (unprocessedCount > 0) parts.push('未处理 ' + unprocessedCount + ' 项');
+      else if (failedCount === 0 && remaining > 0) parts.push('失败/未处理 ' + remaining + ' 项');
+      return parts.join('，') + (detail ? ('（' + detail + '）') : '');
+    };
   var openOverlay = function (build) { return context.openOverlay(build, signal); };
   var pickDirDialog = function (options) { return context.pickDirDialog(Object.assign({}, options, { signal: signal })); };
 
@@ -103,6 +128,9 @@ window.QDLFeatureFactories.share = function (context, signal) {
   async function collectShareDownloadEntries(pwdId, stoken, selectedItems, signal) {
     var entries = [];
     var visitedDirs = 0;
+    var incompleteDirs = 0;
+    var seenRootFiles = new Set();
+    var seenRootDirs = new Set();
     var walkDir = async function (dirFid, relSegments, depth) {
       if (signal && signal.aborted) return;
       if (depth > 32) {
@@ -110,6 +138,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
       }
       visitedDirs += 1;
       var page = 1;
+      var seenFids = new Set();
       while (true) {
         if (signal && signal.aborted) return;
         var res = await API.share.detail({
@@ -121,14 +150,23 @@ window.QDLFeatureFactories.share = function (context, signal) {
           fetchShare: false
         });
         var list = Array.isArray(res && res.items) ? res.items : [];
+        var added = 0;
+        var childDirs = [];
         for (var i = 0; i < list.length; i++) {
           var item = list[i];
           if (!item || !item.fid) continue;
+          var fid = String(item.fid);
+          if (seenFids.has(fid)) continue;
+          seenFids.add(fid);
+          added += 1;
           if (item.dir) {
-            await walkDir(item.fid, relSegments.concat([item.name || '文件夹']), depth + 1);
+            childDirs.push({
+              fid: fid,
+              relDir: relSegments.concat([item.name || '文件夹'])
+            });
           } else {
             entries.push({
-              fid: item.fid,
+              fid: fid,
               name: item.name || '未命名',
               size: sanitizeDownloadSize(item),
               shareFidToken: item.shareFidToken || '',
@@ -136,7 +174,20 @@ window.QDLFeatureFactories.share = function (context, signal) {
             });
           }
         }
-        if (!res || !res.hasMore || !list.length) break;
+        for (var c = 0; c < childDirs.length; c++) {
+          if (signal && signal.aborted) return;
+          await walkDir(childDirs[c].fid, childDirs[c].relDir, depth + 1);
+        }
+        var hasMore = !!(res && res.hasMore);
+        if (list.length > 0 && added === 0) {
+          incompleteDirs += 1;
+          break;
+        }
+        if (!list.length) {
+          if (hasMore) incompleteDirs += 1;
+          break;
+        }
+        if (!hasMore) break;
         page += 1;
       }
     };
@@ -145,11 +196,16 @@ window.QDLFeatureFactories.share = function (context, signal) {
       if (signal && signal.aborted) break;
       var it = selectedItems[i];
       if (!it || !it.fid) continue;
+      var rootFid = String(it.fid);
       if (it.dir) {
-        await walkDir(it.fid, [it.name || '文件夹'], 1);
+        if (seenRootDirs.has(rootFid)) continue;
+        seenRootDirs.add(rootFid);
+        await walkDir(rootFid, [it.name || '文件夹'], 1);
       } else {
+        if (seenRootFiles.has(rootFid)) continue;
+        seenRootFiles.add(rootFid);
         entries.push({
-          fid: it.fid,
+          fid: rootFid,
           name: it.name || '未命名',
           size: sanitizeDownloadSize(it),
           shareFidToken: it.shareFidToken || '',
@@ -157,7 +213,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
         });
       }
     }
-    return { entries: entries, visitedDirs: visitedDirs };
+    return { entries: entries, visitedDirs: visitedDirs, incompleteDirs: incompleteDirs };
   }
 
   async function openShareImportModal(initial) {
@@ -167,58 +223,65 @@ window.QDLFeatureFactories.share = function (context, signal) {
       return;
     }
     var shareAccount = state.account;
-    shareModalOpen = true;
-    var init = typeof initial === 'string'
-      ? { text: initial, autoResolve: true }
-      : (initial && typeof initial === 'object' ? initial : {});
-    var initialText = typeof init.text === 'string' ? init.text.trim() : '';
-    var initialPasscode = typeof init.passcode === 'string' ? init.passcode.trim() : '';
-    var autoResolve = !!init.autoResolve;
-    if (!initialText && API.clipboard && typeof API.clipboard.readText === 'function') {
-      try {
-        var clipRes = await API.clipboard.readText();
-        if (signal.aborted) return;
-        var clipRaw = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
-        var parsedClip = extractQuarkShareLinks(clipRaw);
-        if (parsedClip.length) {
-          initialText = parsedClip[0].url;
-          if (!initialPasscode && parsedClip[0].passcode) initialPasscode = parsedClip[0].passcode;
-          autoResolve = true;
-          clipboardShareSeen.add(parsedClip[0].pwdId + '|' + (parsedClip[0].passcode || ''));
-        }
-      } catch (_) {}
-    }
-
-    if (signal.aborted) return;
-    dismissClipboardSharePrompt();
-    var modalSeq = 0;
-    var activeDownloadAbort = null;
-    var session = {
-      parsedLinks: [],
-      activePwdId: '',
-      passcode: initialPasscode,
-      stoken: '',
-      info: null,
-      crumbs: [{ fid: '0', name: '全部文件' }],
-      pdirFid: '0',
-      page: 1,
-      hasMore: false,
-      total: 0,
-      items: [],
-      selected: new Map(),
-      loading: false,
-      busyText: ''
+    var shareSessionAlive = function () {
+      return !signal.aborted &&
+        (typeof context.sameAccountSession !== 'function' || context.sameAccountSession(shareAccount));
     };
+    shareModalOpen = true;
+    var overlayOpened = false;
+    try {
+      var init = typeof initial === 'string'
+        ? { text: initial, autoResolve: true }
+        : (initial && typeof initial === 'object' ? initial : {});
+      var initialText = typeof init.text === 'string' ? init.text.trim() : '';
+      var initialPasscode = typeof init.passcode === 'string' ? init.passcode.trim() : '';
+      var autoResolve = !!init.autoResolve;
+      if (!initialText && API.clipboard && typeof API.clipboard.readText === 'function') {
+        try {
+          var clipRes = await API.clipboard.readText();
+          if (!shareSessionAlive()) return;
+          var clipRaw = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
+          var parsedClip = extractQuarkShareLinks(clipRaw);
+          if (parsedClip.length) {
+            initialText = parsedClip[0].url;
+            if (!initialPasscode && parsedClip[0].passcode) initialPasscode = parsedClip[0].passcode;
+            autoResolve = true;
+            clipboardShareSeen.add(parsedClip[0].pwdId + '|' + (parsedClip[0].passcode || ''));
+          }
+        } catch (_) {}
+      }
 
-    var modalClosed = false;
-    openOverlay(function (ui) {
-      ui.setResolve(function () {
-        modalClosed = true;
-        modalSeq += 1;
-        if (activeDownloadAbort) activeDownloadAbort.abort();
-        modalSeq += 1;
-        shareModalOpen = false;
-      });
+      if (!shareSessionAlive()) return;
+      dismissClipboardSharePrompt();
+      var modalSeq = 0;
+      var activeDownloadAbort = null;
+      var session = {
+        parsedLinks: [],
+        activePwdId: '',
+        passcode: initialPasscode,
+        stoken: '',
+        info: null,
+        crumbs: [{ fid: '0', name: '全部文件' }],
+        pdirFid: '0',
+        page: 1,
+        hasMore: false,
+        total: 0,
+        items: [],
+        selected: new Map(),
+        loading: false,
+        busyText: ''
+      };
+
+      var modalClosed = false;
+      openOverlay(function (ui) {
+        overlayOpened = true;
+        ui.setResolve(function () {
+          modalClosed = true;
+          modalSeq += 1;
+          if (activeDownloadAbort) activeDownloadAbort.abort();
+          modalSeq += 1;
+          shareModalOpen = false;
+        });
       ui.panel.classList.add('dlg-share');
 
       var head = h('div', 'dlg-head');
@@ -496,7 +559,9 @@ window.QDLFeatureFactories.share = function (context, signal) {
           if (modalClosed || reqId !== modalSeq) return;
           session.page = targetPage;
           var incoming = Array.isArray(detail && detail.items) ? detail.items : [];
+          var noProgress = false;
           if (append) {
+            var prevLen = session.items.length;
             var seenFids = new Set(session.items.map(function (it) { return String(it.fid); }));
             incoming.forEach(function (it) {
               if (it && it.fid && !seenFids.has(String(it.fid))) {
@@ -504,10 +569,23 @@ window.QDLFeatureFactories.share = function (context, signal) {
                 session.items.push(it);
               }
             });
+            if (incoming.length > 0 && session.items.length === prevLen) {
+              noProgress = true;
+            }
           } else {
-            session.items = incoming;
+            var firstSeen = new Set();
+            session.items = [];
+            incoming.forEach(function (it) {
+              if (it && it.fid && !firstSeen.has(String(it.fid))) {
+                firstSeen.add(String(it.fid));
+                session.items.push(it);
+              }
+            });
           }
-          session.hasMore = !!(detail && detail.hasMore);
+          session.hasMore = noProgress ? false : !!(detail && detail.hasMore);
+          if (noProgress) {
+            setError('分享目录翻页未返回新项目，已停止继续加载，列表可能不完整');
+          }
           session.total = Number(detail && detail.total) || session.items.length;
           if (detail && detail.share && session.info) {
             if (detail.share.title && !session.info.title) session.info.title = detail.share.title;
@@ -646,6 +724,50 @@ window.QDLFeatureFactories.share = function (context, signal) {
               throw norm;
             }
           }
+          var isPartial = checkPartialBatch(accepted);
+          if (isPartial) {
+            var succeededIds = Array.isArray(accepted && accepted.succeededIds) ? accepted.succeededIds : [];
+            var remainingSet = new Set();
+            if (Array.isArray(accepted && accepted.failedIds)) {
+              accepted.failedIds.forEach(function (id) { if (id != null) remainingSet.add(String(id)); });
+            }
+            if (Array.isArray(accepted && accepted.unprocessedIds)) {
+              accepted.unprocessedIds.forEach(function (id) { if (id != null) remainingSet.add(String(id)); });
+            }
+            if (!remainingSet.size && succeededIds.length) {
+              var okSet = new Set(succeededIds.map(String));
+              picked.forEach(function (it) {
+                if (!okSet.has(String(it.fid))) remainingSet.add(String(it.fid));
+              });
+            }
+            if (remainingSet.size) {
+              var nextSelected = new Map();
+              picked.forEach(function (it) {
+                if (remainingSet.has(String(it.fid))) nextSelected.set(it.fid, it);
+              });
+              session.selected = nextSelected;
+              renderShareList();
+            }
+            var summaryMsg = formatPartialBatch('保存到网盘', accepted, picked.length);
+            if (succeededIds.length > 0) {
+              invalidateDirCache(String(targetFid));
+              var partialNote = summaryMsg + '；已仅保留未成功项，可直接重试';
+              setError(partialNote);
+              toast('warn', partialNote);
+              awaitTask(accepted, '外链保存', String(targetFid), String(targetFid), { partial: true });
+              if (state.view === 'files' && state.mode === 'browse' && String(state.fid) === String(targetFid)) {
+                setTimeout(function () { reloadCurrent(); }, 600);
+              }
+              refreshQuota();
+            } else {
+              var failMsg = (accepted && accepted.error && accepted.error.message)
+                ? ('保存到网盘失败：' + accepted.error.message)
+                : summaryMsg;
+              setError(failMsg);
+              toast('error', failMsg);
+            }
+            return;
+          }
           invalidateDirCache(String(targetFid));
           state.shareMetrics.shareSaveOk += 1;
           toast('ok', '已提交保存到网盘：' + picked.length + ' 个项目');
@@ -749,9 +871,16 @@ window.QDLFeatureFactories.share = function (context, signal) {
           if (queued && !signal.aborted) {
             maybeOfferCouponBanner(maxShareSz, createdTaskIds);
             state.shareMetrics.shareDirectDlOk += 1;
-            toast('ok', '已将 ' + queued + ' 个分享文件加入高速下载队列（免转存）');
-            refreshTransfers();
-            if (!modalClosed) ui.close(true);
+            if (result.incompleteDirs > 0) {
+              var incompleteMsg = '部分分享目录（' + result.incompleteDirs + ' 个）返回重复或异常分页，已去重加入 ' + queued + ' 个文件到下载队列，列表可能不完整';
+              setError(incompleteMsg);
+              toast('warn', incompleteMsg);
+              refreshTransfers();
+            } else {
+              toast('ok', '已将 ' + queued + ' 个分享文件加入高速下载队列（免转存）');
+              refreshTransfers();
+              if (!modalClosed) ui.close(true);
+            }
           }
         } catch (err) {
           var e = API.normalizeError(err, '提交分享下载失败');
@@ -766,7 +895,10 @@ window.QDLFeatureFactories.share = function (context, signal) {
       if (autoResolve && initialText) {
         resolveShare();
       }
-    });
+      });
+    } finally {
+      if (!overlayOpened) shareModalOpen = false;
+    }
   }
 
   return { open: openShareImportModal, checkClipboard: checkClipboardForShareLink, resetClipboard: resetClipboard, dispose: resetClipboard };

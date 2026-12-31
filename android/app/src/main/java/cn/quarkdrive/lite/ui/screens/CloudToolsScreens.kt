@@ -222,13 +222,20 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
         }
     }
     var showDestPicker by remember { mutableStateOf(false) }
+    val inSubdir = state.archivePathStack.size > 1
+
+    BackHandler(enabled = inSubdir) {
+        vm.navigateArchiveUp()
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(file?.name ?: "压缩包云解压", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = { vm.closeCloudToolsModal() }) {
+                    IconButton(onClick = {
+                        if (inSubdir) vm.navigateArchiveUp() else vm.closeCloudToolsModal()
+                    }) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -259,7 +266,27 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
                     if (file != null) vm.openArchive(file, pwd = pwdInput, path = state.archivePath)
                 }) { Text("解锁浏览") }
             }
-            if (state.archivePath != "/" && state.archivePath != "0") {
+            if (inSubdir) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = { vm.navigateArchiveUp() }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("返回上级")
+                    }
+                    TextButton(onClick = { vm.navigateArchiveRoot() }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("根目录")
+                    }
+                    Text(
+                        state.archivePathStack.joinToString(" / ") { it.second },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
                     "提示：当前正在浏览压缩包内子目录；点击右上角「解压整包」将解压整个压缩包到选定目标目录。",
                     style = MaterialTheme.typography.bodySmall,
@@ -285,7 +312,7 @@ private fun CloudArchiveScreen(state: CloudToolsUiState, vm: MainViewModel) {
                                 )
                             },
                             modifier = Modifier.clickable(enabled = entry.isDir && file != null) {
-                                if (file != null) vm.openArchive(file, pwd = pwdInput, path = entry.path)
+                                if (file != null) vm.openArchive(file, pwd = pwdInput, path = entry.path, pathName = entry.name)
                             },
                         )
                     }

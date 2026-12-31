@@ -2,17 +2,41 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { tmpdir } = require('node:os');
-const { spawn } = require('node:child_process');
-const { root, env, smokeEnv } = require('./build-env');
+const { spawn, spawnSync } = require('node:child_process');
+const { root, target, env, smokeEnv } = require('./build-env');
 fs.mkdirSync(path.join(root, '.work'), { recursive: true });
+
+// Compile first outside the runtime smoke timeout so slow CI runners never time out during cargo build.
+const build = spawnSync('cargo', ['build', '-p', 'quark-drive-lite-tauri', '--locked'], {
+  cwd: root,
+  stdio: 'inherit',
+  env,
+});
+if (build.error) {
+  process.stderr.write(build.error.message + '\n');
+  process.exit(1);
+}
+if (build.status !== 0) {
+  process.exit(build.status || 1);
+}
+
+const exeName = process.platform === 'win32' ? 'quark-drive-lite-tauri.exe' : 'quark-drive-lite-tauri';
+const binary = path.join(target, 'debug', exeName);
+if (!fs.existsSync(binary)) {
+  process.stderr.write(`Missing compiled native smoke binary: ${binary}\n`);
+  process.exit(1);
+}
+
 const profile = fs.mkdtempSync(path.join(tmpdir(), 'qck-native-smoke-'));
 const report = path.join(root, '.work', 'native-smoke.json');
-const source=path.join(profile,'source');fs.mkdirSync(path.join(source,'空目录'),{recursive:true});fs.writeFileSync(path.join(source,'测试.txt'),'native smoke');
+const source = path.join(profile, 'source');
+fs.mkdirSync(path.join(source, '空目录'), { recursive: true });
+fs.writeFileSync(path.join(source, '测试.txt'), 'native smoke');
 fs.rmSync(report, { force: true });
-const child = spawn('cargo', ['run', '-p', 'quark-drive-lite-tauri', '--locked'], {
+const child = spawn(binary, [], {
   cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
   // WebKitGTK does not allocate a viewport for a hidden window under Xvfb.
-  env: { ...env, QDL_HUB_URL: smokeEnv(env).QDL_HUB_URL, QDL_HUB_ALLOW_INSECURE_LOCALHOST: '1', ...(process.platform === 'linux' ? { QK_SMOKE_VISIBLE: '1' } : {}), QK_PROFILE_DIR: profile, QK_SMOKE_REPORT: report, QK_SMOKE_EXIT: '1', QK_SMOKE_SOURCE:source }
+  env: { ...env, QDL_HUB_URL: smokeEnv(env).QDL_HUB_URL, QDL_HUB_ALLOW_INSECURE_LOCALHOST: '1', ...(process.platform === 'linux' ? { QK_SMOKE_VISIBLE: '1' } : {}), QK_PROFILE_DIR: profile, QK_SMOKE_REPORT: report, QK_SMOKE_EXIT: '1', QK_SMOKE_SOURCE: source }
 });
 const stop = () => { try { process.platform === 'win32' ? child.kill() : process.kill(-child.pid, 'SIGTERM'); } catch (_) {} };
 const timer = setTimeout(() => { process.stderr.write('Native smoke timed out\n'); stop(); }, 180000);

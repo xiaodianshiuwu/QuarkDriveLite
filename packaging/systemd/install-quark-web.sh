@@ -690,7 +690,7 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/quark-drive-lite-web /var/lib/quark-drive-lite-web/downloads
+ReadWritePaths=-/var/lib/quark-drive-lite-web -/var/lib/quark-drive-lite-web/downloads
 UMask=0077
 
 [Install]
@@ -713,11 +713,22 @@ EOF
   if [[ "${eff_data}" != "${DEFAULT_DATA_DIR}" || "${eff_dl}" != "${DEFAULT_DATA_DIR}/downloads" ]]; then
     log "Writing systemd ReadWritePaths drop-in for custom directories -> ${DROPIN_PATHS_FILE}"
     mkdir -p "${DROPIN_DIR}"
-    cat > "${DROPIN_PATHS_FILE}" <<EOF
-[Service]
-WorkingDirectory=${eff_data}
-ReadWritePaths=${eff_data} ${eff_dl}
-EOF
+    local protect_home_line=""
+    case "${eff_data}" in
+      /home|/home/*|/root|/root/*) protect_home_line="ProtectHome=false" ;;
+    esac
+    case "${eff_dl}" in
+      /home|/home/*|/root|/root/*) protect_home_line="ProtectHome=false" ;;
+    esac
+    {
+      echo "[Service]"
+      echo "WorkingDirectory=${eff_data}"
+      echo "ReadWritePaths="
+      echo "ReadWritePaths=${eff_data} ${eff_dl}"
+      if [[ -n "${protect_home_line}" ]]; then
+        echo "${protect_home_line}"
+      fi
+    } > "${DROPIN_PATHS_FILE}"
     chmod 0644 "${DROPIN_PATHS_FILE}"
   elif [[ -f "${DROPIN_PATHS_FILE}" ]]; then
     rm -f "${DROPIN_PATHS_FILE}"

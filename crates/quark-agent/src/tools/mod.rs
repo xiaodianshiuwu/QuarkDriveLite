@@ -16,7 +16,7 @@ mod plan_delete;
 mod tests;
 
 pub use plan_delete::{read_text_at, read_text_at_offset};
-use plan_delete::is_cached_download_fresh;
+use plan_delete::is_cached_download_fresh_async;
 #[cfg(test)]
 use plan_delete::is_not_found;
 
@@ -93,6 +93,8 @@ pub struct ToolShared {
     recent_seq: std::sync::atomic::AtomicU64,
     staged: Mutex<Vec<StagedEntry>>,
     reaper_running: std::sync::atomic::AtomicBool,
+    reaper_gen: std::sync::atomic::AtomicU64,
+    reaper_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl ToolShared {
@@ -102,6 +104,8 @@ impl ToolShared {
             recent_seq: std::sync::atomic::AtomicU64::new(0),
             staged: Mutex::new(Vec::new()),
             reaper_running: std::sync::atomic::AtomicBool::new(false),
+            reaper_gen: std::sync::atomic::AtomicU64::new(0),
+            reaper_stop: Mutex::new(None),
         }
     }
 
@@ -152,7 +156,23 @@ impl ToolShared {
         self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
-    /// 注册暂存上传目录（A07/A08）：仅当任务全部完成或被移除时回收；失败/取消期间保留以便重试。
+    /// 停止暂存目录回收循环（供 `AgentRuntime::shutdown` / `suspend_gateway` 调用）。
+    pub fn shutdown_reaper(&self) {
+        self.reaper_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(tx) = self
+            .reaper_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+        self.reaper_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 注册暂存上传目录（A07/A08）：当任务全部完成、已取消或被移除时回收；失败期间保留以便重试。
     pub fn register_staged(self: &Arc<Self>, deps: Arc<dyn HostDeps>, task_ids: Vec<String>, dir: PathBuf) {
         let valid_dir = dir
             .parent()
@@ -180,10 +200,32 @@ impl ToolShared {
         {
             return;
         }
+        let my_gen = self
+            .reaper_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut slot = self
+                .reaper_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(stop_tx);
+        }
         let shared = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if *stop_rx.borrow() {
+                    break;
+                }
                 let has_entries = !shared
                     .staged
                     .lock()
@@ -216,7 +258,7 @@ impl ToolShared {
                                     let all_finished = entry.task_ids.iter().all(|id| {
                                         matches!(
                                             status_by_id.get(id.as_str()).copied(),
-                                            None | Some("done")
+                                            None | Some("done") | Some("canceled")
                                         )
                                     });
                                     if all_finished {
@@ -232,22 +274,25 @@ impl ToolShared {
                                     .and_then(|p| p.file_name())
                                     .is_some_and(|n| n == "agent-out")
                                 {
-                                    let _ = std::fs::remove_dir_all(&d);
+                                    let _ = tokio::fs::remove_dir_all(&d).await;
                                 }
                             }
                         }
                     }
                 }
-                let list = shared
+                let list_empty = shared
                     .staged
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if list.is_empty() {
-                    shared
-                        .reaper_running
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if list_empty {
                     break;
                 }
+            }
+            if shared.reaper_gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                shared
+                    .reaper_running
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         });
     }
@@ -382,6 +427,10 @@ fn check_transfer_task_local_scope(
         crate::policy::assert_local_path(path, local_roots, require_write, "localPath")?;
     }
     Ok(())
+}
+
+fn is_foreign_account_task(task: &Value) -> bool {
+    task.get("accountMatch").and_then(Value::as_bool) == Some(false)
 }
 
 fn extract_remote_ref(task: &Value) -> Option<&str> {
@@ -537,12 +586,33 @@ impl ToolEnv {
         )))
     }
 
+    /// 校验目标 fid 是授权根目录的严格后代（禁止对授权根目录本身进行重命名/移动/删除等变更）。
+    pub async fn assert_remote_strict_descendant(&self, fid: &str, what: &str) -> Result<String, AgentToolError> {
+        let id = self.assert_remote_in_scope(fid).await?;
+        if self.scope.remote_roots.iter().any(|r| r == &id) {
+            return Err(AgentToolError::new(
+                AgentError::OutOfScope,
+                format!("不能直接{what}授权根目录本身（{id}），仅允许操作其内部子项"),
+            ));
+        }
+        Ok(id)
+    }
+
     /// 多 fid 批量范围校验（共享 cache）。
     pub async fn assert_many_remote_in_scope(&self, fids: &[String]) -> Result<(), AgentToolError> {
         for f in fids {
             self.assert_remote_in_scope(f).await?;
         }
         Ok(())
+    }
+
+    /// 清除指定父目录在本次工具调用内的列表缓存（写入/移动后避免冲突预检命中陈旧页）。
+    pub fn invalidate_list_cache(&self, parent: &str) {
+        let prefix = format!("list:{parent}:");
+        self.list_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k, _| !k.starts_with(&prefix));
     }
 
     /// 带重试与兜底的 file_info（fid="0" 合成；transient 重试；recent 兜底）。

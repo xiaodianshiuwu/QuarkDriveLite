@@ -26,7 +26,13 @@ use std::{
 };
 
 pub const API_ORIGIN: &str = "https://drive-pc.quark.cn";
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.191 Safari/537.36 QuarkPC/4.1.5.397 quark-cloud-drive/2.5.40 Channel/pckk_other_ch";
+pub const WEB_API_ORIGIN: &str = "https://drive.quark.cn";
+#[cfg(target_os = "macos")]
+pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.191 Safari/537.36 QuarkPC/4.2.7.457 quark-cloud-drive/2.5.40 Channel/pckk_other_ch";
+#[cfg(target_os = "windows")]
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.191 Safari/537.36 QuarkPC/4.2.7.457 quark-cloud-drive/2.5.40 Channel/pckk_other_ch";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.191 Safari/537.36 QuarkPC/4.2.7.457 quark-cloud-drive/2.5.40 Channel/pckk_other_ch";
 /// `pan.quark.cn/account/info?st=...&lw=scan` silently skips CAS ticket exchange and returns
 /// `{"success":true,"data":null}` with only `ctoken` when `User-Agent` contains `QuarkPC/` /
 /// `quark-cloud-drive/`; web QR login steps must therefore identify as a standard desktop Chrome.
@@ -116,6 +122,8 @@ pub(crate) struct Inner {
     no_proxy: bool,
     #[cfg(test)]
     pub(crate) api_origin_override: Option<String>,
+    #[cfg(test)]
+    pub(crate) web_api_origin_override: Option<String>,
     state: Mutex<State>,
 }
 enum RequestBody<'a> {
@@ -153,6 +161,18 @@ impl Core {
         Arc::get_mut(&mut core.inner).unwrap().api_origin_override = Some(origin);
         Ok(core)
     }
+    #[cfg(test)]
+    pub(crate) fn open_with_api_origins(
+        profile: impl AsRef<Path>,
+        origin: String,
+        web_origin: String,
+    ) -> Result<Self> {
+        let mut core = Self::open_inner(profile, true)?;
+        let inner = Arc::get_mut(&mut core.inner).unwrap();
+        inner.api_origin_override = Some(origin);
+        inner.web_api_origin_override = Some(web_origin);
+        Ok(core)
+    }
     fn open_inner(profile: impl AsRef<Path>, no_proxy: bool) -> Result<Self> {
         let profile = profile.as_ref().to_owned();
         let (store, mut document) = store::LocalStore::open(&profile)?;
@@ -188,6 +208,8 @@ impl Core {
                 no_proxy,
                 #[cfg(test)]
                 api_origin_override: None,
+                #[cfg(test)]
+                web_api_origin_override: None,
                 state: Mutex::new(State {
                     store,
                     document,
@@ -339,9 +361,18 @@ impl Core {
                 critical_cookie_snapshot(&state.document),
             )
         };
-        let _ = self
-            .get_in_session(generation, "/1/clouddrive/config", &[])
-            .await?;
+        match self
+            .get_in_session(generation, "/1/clouddrive/auth/pc/flush", &[])
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if matches!(e.http_status, Some(404 | 405)) => {
+                let _ = self
+                    .get_in_session(generation, "/1/clouddrive/config", &[])
+                    .await?;
+            }
+            Err(e) => return Err(e),
+        }
         let (next_expiry, next_snapshot) = {
             let state = self.lock_state();
             if state.session_generation != generation {
@@ -543,7 +574,7 @@ impl Core {
             ));
         }
         let mut candidate_doc = json!({ "cookies": candidate_cookies });
-        let url = api_url("/1/clouddrive/config", &[])?;
+        let url = self.build_api_url("/1/clouddrive/config", &[])?;
         let cookie_hdr = session::cookie_header_for_path(&candidate_doc, url.path());
         let mut cookie_val = header::HeaderValue::from_str(&cookie_hdr)
             .map_err(|_| Error::new("INVALID_ARG", "登录资料包含无效 Cookie"))?;
@@ -556,6 +587,10 @@ impl Core {
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
+            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("sec-fetch-site", "same-site")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty")
             .header(header::COOKIE, cookie_val)
             .send()
             .await
@@ -753,6 +788,24 @@ impl Core {
         Ok(url)
     }
 
+    pub(crate) fn build_web_api_url(&self, path: &str, query: &[(&str, String)]) -> Result<Url> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut url = api_url_for_origin(WEB_API_ORIGIN, path, query)?;
+        #[cfg(test)]
+        if let Some(origin) = self
+            .inner
+            .web_api_origin_override
+            .as_deref()
+            .or(self.inner.api_origin_override.as_deref())
+        {
+            let base = Url::parse(origin).map_err(|_| Error::new("INVALID_ARG", "测试 Web API 地址无效"))?;
+            url.set_scheme(base.scheme()).map_err(|_| Error::new("INVALID_ARG", "测试 Web API scheme 无效"))?;
+            url.set_host(base.host_str()).map_err(|_| Error::new("INVALID_ARG", "测试 Web API host 无效"))?;
+            url.set_port(base.port()).map_err(|_| Error::new("INVALID_ARG", "测试 Web API port 无效"))?;
+        }
+        Ok(url)
+    }
+
     async fn get_metadata(
         &self,
         generation: u64,
@@ -841,6 +894,7 @@ impl Core {
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
+            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
             .timeout(timeout.unwrap_or(Duration::from_secs(20)))
             .send()
             .await
@@ -1021,6 +1075,28 @@ impl Core {
         .await
     }
 
+    pub(crate) async fn request_web_with_headers(
+        &self,
+        generation: u64,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let url = self.build_web_api_url(path, query)?;
+        self.ensure_session(generation)?;
+        self.request_once_with(
+            generation,
+            method,
+            url,
+            body.as_ref().map(RequestBody::Json),
+            extra_headers,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     async fn request_once_with(
         &self,
         generation: u64,
@@ -1030,17 +1106,40 @@ impl Core {
         extra_headers: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Value> {
-        let cookie = {
+        let caller_has_secret = extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(crate::vault::SECRET_AUTH_HEADER));
+        let response_path = url.path().to_owned();
+        let response_host = url
+            .host_str()
+            .map(str::to_ascii_lowercase)
+            .filter(|h| h.ends_with(".quark.cn"))
+            .unwrap_or_else(|| "drive-pc.quark.cn".to_owned());
+        let (cookie, auto_secret) = {
             let state = self.lock_state();
             if state.session_generation != generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
-            session::cookie_header_for_path(&state.document, url.path())
+            let cookie = session::cookie_header_for_host_and_path(
+                &state.document,
+                &response_host,
+                &response_path,
+            );
+            let secret = if !caller_has_secret && supports_auto_secret_auth(&response_path) {
+                state
+                    .secret_token
+                    .as_ref()
+                    .filter(|(g, tok)| *g == generation && !tok.is_empty())
+                    .map(|(_, tok)| tok.clone())
+            } else {
+                None
+            };
+            (cookie, secret)
         };
         if cookie.is_empty() {
             return Err(Error::new("NEED_LOGIN", "请先登录夸克网盘"));
         }
-        let response_path = url.path().to_owned();
+        let secret_attached = caller_has_secret || auto_secret.is_some();
         let mut req = self
             .inner
             .client
@@ -1049,19 +1148,28 @@ impl Core {
             .header(header::REFERER, "https://pan.quark.cn/")
             .header(header::ORIGIN, "https://pan.quark.cn")
             .header(header::ACCEPT, "application/json, text/plain, */*")
-            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
+            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("sec-fetch-site", "same-site")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty");
         if !cookie.is_empty() {
             let mut sensitive = header::HeaderValue::from_str(&cookie)
                 .map_err(|_| Error::new("INVALID_ARG", "登录资料包含无效 Cookie"))?;
             sensitive.set_sensitive(true);
             req = req.header(header::COOKIE, sensitive);
         }
+        if let Some(tok) = auto_secret.as_deref() {
+            if let Ok(mut hv) = header::HeaderValue::from_str(tok) {
+                hv.set_sensitive(true);
+                req = req.header(crate::vault::SECRET_AUTH_HEADER, hv);
+            }
+        }
         for &(name, val) in extra_headers {
             if let (Ok(hn), Ok(mut hv)) = (
                 header::HeaderName::from_bytes(name.as_bytes()),
                 header::HeaderValue::from_str(val),
             ) {
-                if name.eq_ignore_ascii_case("X-U-Drive-Secret-Auth") {
+                if name.eq_ignore_ascii_case(crate::vault::SECRET_AUTH_HEADER) {
                     hv.set_sensitive(true);
                 }
                 req = req.header(hn, hv);
@@ -1097,7 +1205,13 @@ impl Core {
         // refusal or malformed JSON and a Set-Cookie that clears the login.
         let merge_cookies = || {
             self.update_in_session_if_changed(generation, |doc| {
-                session::merge_set_cookie(doc, &set_cookies, &response_path)
+                session::merge_set_cookie_for_host(
+                    doc,
+                    &set_cookies,
+                    &response_host,
+                    &response_path,
+                    false,
+                )
             })
         };
         if !scoped_download && !set_cookies.is_empty() {
@@ -1121,6 +1235,9 @@ impl Core {
         let env: Value = serde_json::from_slice(&bytes)
             .map_err(|_| with_status(Error::new("SERVER", "服务端未返回有效 JSON")))?;
         if let Some(mut error) = envelope_error(status, &env) {
+            if error.biz_code == Some(24005) && secret_attached {
+                self.clear_secret_token_in_session(generation);
+            }
             if error.code == "NEED_LOGIN" && scoped_download {
                 error.code = "FORBIDDEN".into();
                 error.message = "本次下载凭证不可用".into();
@@ -1478,27 +1595,57 @@ impl Core {
             )
             .await?;
         let d = &env["data"];
-        let accel_ratio = parse_coupon_ratio(&d["accel_ratio"]);
-        let actual_duration = files::number(
-            d.get("duration").or_else(|| d.get("product_last")).unwrap_or(&Value::Null),
-            duration_sec,
-        )
-        .clamp(1, 3600);
-        let expires_at_ms = session::now_ms().saturating_add(actual_duration * 1000);
-        let effective = accel_ratio > 0.0 || d["effective"] == true;
-        if effective {
-            let ratio_val = if accel_ratio > 0.0 { accel_ratio } else { 2.0 };
+        let now = session::now_ms();
+        let raw_ratio = parse_coupon_ratio(&d["accel_ratio"]);
+        let accel_ratio = if raw_ratio > 0.0 { raw_ratio } else { 1.0 };
+        let explicit_expired_at = d.get("expired_at").and_then(|v| {
+            let raw = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+            if !raw.is_finite() || raw <= 0.0 {
+                return None;
+            }
+            let ms = if raw < 1e11 {
+                (raw * 1000.0).round() as i64
+            } else {
+                raw.round() as i64
+            };
+            (ms > now).then_some(ms)
+        });
+        let explicit_left_ms = d
+            .get("expired_left")
+            .map(|v| files::number(v, 0))
+            .filter(|&ms| ms > 0);
+        let (expires_at_ms, actual_duration) = if let Some(exp_ms) = explicit_expired_at {
+            let secs = exp_ms.saturating_sub(now).saturating_add(999) / 1000;
+            (exp_ms, secs.clamp(1, 3600))
+        } else if let Some(left_ms) = explicit_left_ms {
+            let secs = left_ms.saturating_add(999) / 1000;
+            (now.saturating_add(left_ms), secs.clamp(1, 3600))
+        } else {
+            let secs = files::number(
+                d.get("duration")
+                    .or_else(|| d.get("product_last"))
+                    .unwrap_or(&Value::Null),
+                duration_sec,
+            )
+            .clamp(1, 3600);
+            (now.saturating_add(secs * 1000), secs)
+        };
+        {
             let mut state = self.lock_state();
-            if state.session_generation != generation { return Err(Error::new("ABORTED", "账号已切换")); }
+            if state.session_generation != generation {
+                return Err(Error::new("ABORTED", "账号已切换"));
+            }
             state.active_coupon = Some(ActiveCoupon {
-                accel_ratio: ratio_val,
+                accel_ratio,
                 expires_at_ms,
                 task_id: task_id.clone(),
             });
         }
         Ok(json!({
             "consumed": true,
-            "effective": effective,
+            "effective": true,
             "durationSec": actual_duration,
             "expiresAtMs": expires_at_ms,
             "accelRatio": accel_ratio,
@@ -1639,13 +1786,45 @@ fn parse_member_quota(env: &Value) -> Value {
     json!({"total": total, "used": used, "free": free})
 }
 
+pub(crate) fn supports_auto_secret_auth(path: &str) -> bool {
+    matches!(
+        path,
+        "/1/clouddrive/file/download"
+            | "/1/clouddrive/file/info"
+            | "/1/clouddrive/dir/detail"
+            | "/1/clouddrive/file"
+            | "/1/clouddrive/file/rename"
+            | "/1/clouddrive/file/move"
+            | "/1/clouddrive/file/copy"
+            | "/1/clouddrive/file/delete"
+            | "/1/clouddrive/archive/target_dir"
+            | "/1/clouddrive/archive/preview_tree"
+            | "/1/clouddrive/archive/unarchive"
+    )
+}
+
 pub(crate) fn api_url(path: &str, query: &[(&str, String)]) -> Result<Url> {
-    let base = Url::parse(API_ORIGIN).unwrap();
+    api_url_for_origin(API_ORIGIN, path, query)
+}
+
+pub(crate) fn api_url_for_origin(
+    origin: &str,
+    path: &str,
+    query: &[(&str, String)],
+) -> Result<Url> {
+    if origin != API_ORIGIN && origin != WEB_API_ORIGIN {
+        return Err(Error::new("FORBIDDEN", "禁止向非夸克 API 地址发送登录资料"));
+    }
+    let base = Url::parse(origin).unwrap();
     let mut url = base
         .join(path)
         .map_err(|_| Error::new("INVALID_ARG", "API 路径无效"))?;
-    let allowed_path = url.path().starts_with("/1/clouddrive/")
-        || url.path() == "/2/clouddrive/file/advanced_sort";
+    let allowed_path = if origin == WEB_API_ORIGIN {
+        url.path() == "/1/clouddrive/file/v2/play"
+    } else {
+        url.path().starts_with("/1/clouddrive/")
+            || url.path() == "/2/clouddrive/file/advanced_sort"
+    };
     if url.origin() != base.origin()
         || !allowed_path
         || !url.username().is_empty()
@@ -1746,43 +1925,82 @@ pub(crate) fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
         )
     } else if biz == 43004 {
         ("INVALID_ARG", "本地系统时间偏差较大，请校准系统时间后重试")
+    } else if matches!(biz, 43001 | 43006 | 43008) {
+        ("SERVER", "上传任务状态异常，请重试")
+    } else if biz == 43005 {
+        ("CONFLICT", "上传过程中本地文件已变化，请勿修改后重试")
+    } else if biz == 21002 {
+        ("VIDEO_TRANSCODING", "视频正在云端转码中，请稍后重试或切换清晰度")
+    } else if biz == 21005 {
+        ("NOT_FOUND", "视频或媒体资源不存在")
     } else if biz == 33303 || biz == 33310 || biz == 33401 {
         ("COUPON_UNQUALIFIED", "当前账号暂无可用的加速体验券")
     } else if biz == 33403 || biz == 33404 {
         ("COUPON_EXPIRED", "加速体验券已失效或已用完")
+    } else if biz == 35002 {
+        (
+            "SECRET_NOT_SET",
+            "当前账号尚未设置隐私空间密码，请先在夸克网盘开启隐私空间",
+        )
+    } else if biz == 35004 {
+        ("RATE_LIMIT", "隐私空间密码输错次数过多，请 5 分钟后再试")
     } else if matches!(
         biz,
         14002 | 14003 | 14005 | 14007 | 14008 | 14009 | 14010 | 23001 | 23005 | 23010
     ) {
         ("SERVER", "服务暂时繁忙，请稍后重试")
-    } else if matches!(biz, 14004 | 14006 | 14013 | 23004) {
+    } else if matches!(biz, 14004 | 14006 | 14013 | 23004 | 25008 | 25014) {
         ("NOT_FOUND", "云端文件或任务不存在")
-    } else if biz == 14012 || biz == 25005 {
+    } else if matches!(biz, 14012 | 14016 | 25005) {
         ("INVALID_ARG", "文件名或请求参数格式无效")
     } else if biz == 14014 {
         ("FORBIDDEN", "文字信息涉及违规")
-    } else if biz == 24005 || biz == 23006 || biz == 23018 {
+    } else if biz == 24005 {
+        ("SECRET_LOCKED", "隐私空间已锁定或文件受保护，请解锁后重试")
+    } else if biz == 23018 {
+        ("FORBIDDEN", "该文件暂不支持下载")
+    } else if biz == 23006 {
         ("CONFLICT", "文件或文件夹状态已更新，请刷新重试")
-    } else if biz == 25004 || biz == 32004 {
-        ("NO_SPACE", "文件大小超出网盘限制")
+    } else if matches!(biz, 23002 | 23003 | 23014 | 23015 | 23029..=23032 | 32007) {
+        ("CONFLICT", "目标文件或目录存在冲突，请刷新后重试")
+    } else if matches!(biz, 23017 | 38001) {
+        ("FORBIDDEN", "该文件或目录当前无法操作")
+    } else if biz == 25003 || biz == 25004 || biz == 32004 {
+        ("NO_SPACE", "网盘容量不足或文件大小超出限制")
+    } else if matches!(biz, 26003..=26013) {
+        ("INVALID_ARG", "该文档暂不支持转换或超出限制")
+    } else if biz == 27003 {
+        ("FORBIDDEN", "文档受保护或密码错误，无法转换")
     } else if biz == 28001 || biz == 32005 {
         ("FORBIDDEN", "已超出账号操作次数限制")
+    } else if matches!(biz, 32009 | 32010) {
+        ("FORBIDDEN", "登录设备数量已达上限或设备受限")
+    } else if biz == 32011 {
+        ("FORBIDDEN", "需要进行安全验证后才能继续操作")
     } else if biz == 23027 || biz == 23035 || biz == 23039 {
         ("FORBIDDEN", "该文件受系统保护或状态异常，无法操作")
     } else if biz == 31001 || biz == 31003 || biz == 31004 || http_status == 401 || status == 401 {
         ("NEED_LOGIN", "登录状态已失效，请重新登录")
     } else if biz == 31005 || biz == 31006 || biz == 31007 {
         ("RATE_LIMIT", "账号触发安全风控校验，请稍后再试")
-    } else if biz == 32001 || biz == 32002 || biz == 32006 {
+    } else if matches!(
+        biz,
+        32001 | 32002 | 32006 | 32016..=32018 | 32022
+    ) {
         ("QUOTA_EXCEEDED", "超出单次操作数量或容量限制")
-    } else if biz == 41001 || biz == 41002 || biz == 41004 || biz == 41005 {
+    } else if matches!(biz, 41001..=41005) {
         ("SHARE_INVALID", "分享参数无效或链接格式不正确")
+    } else if matches!(biz, 41017 | 41018) {
+        ("SHARE_EXPIRED", "分享链接已过期或失效")
     } else if biz == 41020 {
         (
             "SHARE_FORBIDDEN",
             "该分享暂不支持免转存直接下载，建议先保存到网盘后再下载",
         )
-    } else if biz == 41013 || biz == 41015 || biz == 41033 {
+    } else if matches!(
+        biz,
+        41013..=41015 | 41024 | 41025 | 41033 | 41035 | 41038 | 41049..=41051
+    ) {
         ("SHARE_FORBIDDEN", "该分享暂不可转存或下载")
     } else if biz == 22001 {
         ("FORBIDDEN", "该文件包含违规信息，无法下载或访问")
@@ -1808,47 +2026,59 @@ pub(crate) fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
     error.http_status = Some(http_status);
     Some(error)
 }
+pub(crate) fn sanitize_device_model(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(20));
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        match ch {
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth = bracket_depth.saturating_add(1),
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth > 0 || bracket_depth > 0 => {}
+            c if c.is_whitespace() => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    out.trim()
+        .chars()
+        .take(20)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 pub fn device_model() -> String {
     static MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODEL
         .get_or_init(|| {
-            #[cfg(not(target_os = "windows"))]
-            let arch = match std::env::consts::ARCH {
-                "aarch64" => "arm64",
-                "x86_64" => "x64",
-                other => other,
-            };
+            #[cfg(target_os = "macos")]
+            let raw = "Mac";
             #[cfg(target_os = "windows")]
-            {
-                return format!(
-                    "Windows 10 {}",
-                    if cfg!(target_pointer_width = "64") {
-                        "64-bit"
-                    } else {
-                        "32-bit"
-                    }
-                );
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let release = std::process::Command::new("uname")
-                    .arg("-r")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .unwrap_or_default();
-                format!(
-                    "{} {} {}",
-                    if cfg!(target_os = "macos") {
-                        "macOS (Darwin)"
-                    } else {
-                        "Linux"
-                    },
-                    release.trim(),
-                    arch
-                )
-            }
+            let raw = if cfg!(target_pointer_width = "64") {
+                "Windows 10 x64"
+            } else {
+                "Windows 10 x86"
+            };
+            #[cfg(target_os = "android")]
+            let raw = "Android";
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+            let raw = match std::env::consts::ARCH {
+                "aarch64" => "Linux arm64",
+                "x86_64" => "Linux x64",
+                _ => "Linux",
+            };
+            sanitize_device_model(raw)
         })
         .clone()
 }

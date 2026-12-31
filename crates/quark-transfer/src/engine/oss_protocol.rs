@@ -2,7 +2,7 @@
 
 use crate::manager::{err, Result};
 
-pub const OSS_USER_AGENT: &str = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
+pub const OSS_USER_AGENT: &str = quark_core::USER_AGENT;
 
 #[cfg(test)]
 pub fn put_meta(
@@ -27,9 +27,9 @@ pub fn put_meta_with_ctx(
 ) -> String {
     let key = key.trim_start_matches('/');
     let context = hash_context
-        .map(|s| format!("X-Oss-Hash-Ctx:{s}\n"))
+        .map(|s| format!("x-oss-hash-ctx:{s}\n"))
         .unwrap_or_default();
-    format!("PUT\n\n{mime}\n{date}\n{context}x-oss-date:{date}\nx-oss-user-agent:{OSS_USER_AGENT}\n/{bucket}/{key}?partNumber={part}&uploadId={upload_id}")
+    format!("PUT\n\n{mime}\n{date}\nx-oss-date:{date}\n{context}x-oss-user-agent:{OSS_USER_AGENT}\n/{bucket}/{key}?partNumber={part}&uploadId={upload_id}")
 }
 
 pub fn complete_meta(
@@ -48,7 +48,8 @@ pub fn xml(parts: &[(u64, String)]) -> String {
     let mut out =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n".to_string();
     for (n, etag) in parts {
-        out += &format!("<Part>\n<PartNumber>{n}</PartNumber>\n<ETag>{etag}</ETag>\n</Part>\n");
+        let clean = etag.trim_matches('"');
+        out += &format!("<Part>\n<PartNumber>{n}</PartNumber>\n<ETag>\"{clean}\"</ETag>\n</Part>\n");
     }
     out + "</CompleteMultipartUpload>"
 }
@@ -144,7 +145,7 @@ pub fn validate_std_upload_url(raw: &str, allow_http_pds: bool) -> Result<reqwes
         return Err(err("SERVER", "标准上传地址不在允许的对象存储域名范围内"));
     }
     if !is_loopback_test {
-        if url.scheme() != "https" && !(allow_http_pds && is_pds_host && url.scheme() == "http") {
+        if !matches!(url.scheme(), "http" | "https") {
             return Err(err("SERVER", "标准上传地址必须使用 HTTPS"));
         }
         if let Some(port) = url.port() {
@@ -153,7 +154,10 @@ pub fn validate_std_upload_url(raw: &str, allow_http_pds: bool) -> Result<reqwes
                 return Err(err("SERVER", "标准上传地址包含非标准端口"));
             }
         }
-        if allow_http_pds && is_pds_host && url.scheme() == "https" {
+        if url.scheme() == "http" && !(allow_http_pds && is_pds_host) {
+            let _ = url.set_scheme("https");
+            let _ = url.set_port(None);
+        } else if allow_http_pds && is_pds_host && url.scheme() == "https" {
             let _ = url.set_scheme("http");
             let _ = url.set_port(None);
         }
@@ -190,8 +194,10 @@ mod tests {
 
     #[test]
     fn signed_strings_match_existing_oss_wire_contract() {
-        let ua = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
+        let ua = quark_core::USER_AGENT;
         assert_eq!(OSS_USER_AGENT, ua);
+        assert!(!OSS_USER_AGENT.contains("aliyun-sdk-js"));
+        assert!(!OSS_USER_AGENT.contains("Chrome 98"));
         assert_eq!(
             put_meta(
                 "text/plain",
@@ -210,10 +216,10 @@ mod tests {
     }
 
     #[test]
-    fn completion_xml_keeps_part_number_order() {
+    fn completion_xml_keeps_part_number_order_and_quotes_etags() {
         assert_eq!(
-            xml(&[(1, "aa".into()), (2, "bb".into())]),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n<Part>\n<PartNumber>1</PartNumber>\n<ETag>aa</ETag>\n</Part>\n<Part>\n<PartNumber>2</PartNumber>\n<ETag>bb</ETag>\n</Part>\n</CompleteMultipartUpload>"
+            xml(&[(1, "aa".into()), (2, "\"bb\"".into())]),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n<Part>\n<PartNumber>1</PartNumber>\n<ETag>\"aa\"</ETag>\n</Part>\n<Part>\n<PartNumber>2</PartNumber>\n<ETag>\"bb\"</ETag>\n</Part>\n</CompleteMultipartUpload>"
         );
     }
 
@@ -236,10 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn prefix_context_is_signed_in_the_observed_header_position() {
+    fn prefix_context_is_signed_in_lexicographical_lowercase_order() {
         assert_eq!(
             put_meta_with_ctx("text/plain", "date", "b", "k", 2, "u", Some("Y3R4")),
-            format!("PUT\n\ntext/plain\ndate\nX-Oss-Hash-Ctx:Y3R4\nx-oss-date:date\nx-oss-user-agent:{OSS_USER_AGENT}\n/b/k?partNumber=2&uploadId=u")
+            format!("PUT\n\ntext/plain\ndate\nx-oss-date:date\nx-oss-hash-ctx:Y3R4\nx-oss-user-agent:{OSS_USER_AGENT}\n/b/k?partNumber=2&uploadId=u")
         );
     }
 
@@ -252,6 +258,27 @@ mod tests {
         .unwrap();
         assert_eq!(ok.scheme(), "https");
 
+        // HTTP URLs on allowlisted hosts upgrade to HTTPS (clearing port 80) when allow_http_pds=false
+        for raw in [
+            "http://ul-sz.pds.quark.cn/obj/key?partNumber=1&uploadId=u1",
+            "http://ul-sz.pds.quark.cn:80/obj/key?partNumber=1&uploadId=u1",
+            "http://bucket.oss-cn-hangzhou.aliyuncs.com:80/obj/key",
+            "http://up.quark.cn/obj/key",
+        ] {
+            let upgraded = validate_std_upload_url(raw, false).unwrap();
+            assert_eq!(upgraded.scheme(), "https", "expected https upgrade for {raw}");
+            assert_eq!(upgraded.port(), None, "expected port 80 cleared for {raw}");
+        }
+
+        // Non-PDS HTTP host still upgrades to HTTPS even when allow_http_pds=true
+        let oss_upgraded = validate_std_upload_url(
+            "http://bucket.oss-cn-hangzhou.aliyuncs.com:80/obj/key",
+            true,
+        )
+        .unwrap();
+        assert_eq!(oss_upgraded.scheme(), "https");
+        assert_eq!(oss_upgraded.port(), None);
+
         let http_ok = validate_std_upload_url(
             "https://ul-sz.pds.quark.cn/obj/key?partNumber=1&uploadId=u1",
             true,
@@ -259,11 +286,14 @@ mod tests {
         .unwrap();
         assert_eq!(http_ok.scheme(), "http");
 
-        // Non-Quark / credential / traversal / custom port must always fail closed
+        // Non-Quark / credential / traversal / custom port / non-HTTP schemes must always fail closed
         assert!(validate_std_upload_url("https://evil.example.com/key", true).is_err());
+        assert!(validate_std_upload_url("http://evil.example.com/key", false).is_err());
+        assert!(validate_std_upload_url("ftp://ul-sz.pds.quark.cn/key", false).is_err());
         assert!(validate_std_upload_url("https://u:p@ul-sz.pds.quark.cn/key", false).is_err());
         assert!(validate_std_upload_url("https://ul-sz.pds.quark.cn/../escape", false).is_err());
         assert!(validate_std_upload_url("https://ul-sz.pds.quark.cn:8443/key", false).is_err());
+        assert!(validate_std_upload_url("http://ul-sz.pds.quark.cn:8080/key", false).is_err());
 
         // API hosts must NEVER downgrade to HTTP/80 even when allow_http=true
         let api = reqwest::Url::parse("https://drive-pc.quark.cn/1/clouddrive/file/download").unwrap();

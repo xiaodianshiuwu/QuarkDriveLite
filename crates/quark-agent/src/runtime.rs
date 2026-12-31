@@ -201,6 +201,7 @@ impl AgentRuntime {
     /// 挂起网关监听但不清除已保存配置（供关闭 AI Beta 时停用后台监听）。
     pub async fn suspend_gateway(&self) {
         let _lifecycle = self.lifecycle.lock().await;
+        self.tools.shared.shutdown_reaper();
         self.gateway.stop().await;
         let mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.remove_bridge_file();
@@ -228,7 +229,11 @@ impl AgentRuntime {
             debug_assert!(cfg.enabled);
             endpoint
         };
-        self.gateway.clone().start(&endpoint).await?;
+        if let Err(e) = self.gateway.clone().start(&endpoint).await {
+            let mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.remove_bridge_file();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -333,6 +338,12 @@ impl AgentRuntime {
         }
         if was_running {
             if let Err(e) = self.start_gateway().await {
+                // 失败时必须清理 bridge.json 并标记为停用，防止残留指向死端点的孤立凭据文件。
+                {
+                    let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = mgr.deactivate(crate::journal::now_ms());
+                    mgr.remove_bridge_file();
+                }
                 // 中间态已由 status.lastError 暴露；审计补一手证据便于排查。
                 self.journal.append(
                     "config",
@@ -378,11 +389,12 @@ impl AgentRuntime {
         })
     }
 
-    /// 账号退出或切换时清空跨会话内存态（对话上下文、批量计划、近期对象缓存）。
+    /// 账号退出或切换时清空跨会话内存态（对话上下文、批量计划、近期对象缓存、操作记录隔离边界）。
     pub fn reset_for_account_change(&self) {
         self.chat.reset_for_account_change();
         self.plans.clear();
         self.tools.shared.forget_all();
+        self.journal.reset_for_account_change();
     }
 
     pub fn recent_journal(&self, limit: usize) -> Value {

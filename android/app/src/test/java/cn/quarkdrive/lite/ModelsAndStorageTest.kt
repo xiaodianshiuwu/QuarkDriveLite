@@ -8,6 +8,7 @@ import cn.quarkdrive.lite.data.ChatConfigStatus
 import cn.quarkdrive.lite.data.ChatHistoryEntry
 import cn.quarkdrive.lite.data.CouponInfo
 import cn.quarkdrive.lite.data.DriveFile
+import cn.quarkdrive.lite.data.FeatureCatalog
 import cn.quarkdrive.lite.data.FeedbackCategoryMapper
 import cn.quarkdrive.lite.data.FeedbackItem
 import cn.quarkdrive.lite.data.Formatters
@@ -360,12 +361,80 @@ class ModelsAndStorageTest {
         assertEquals(0, mergeArchiveBatch(seen, entries, batch))
         assertEquals(2, entries.size)
 
-        // G39: DriveFile.isPreviewable aligns with Rust preview.rs extensions
-        for (name in listOf("pic.avif", "clip.m4v", "song.oga", "sub.lrc", "sheet.xlsx")) {
+        // G39 + Issue #14: DriveFile.isPreviewable aligns with Rust preview.rs extensions
+        for (name in listOf("pic.avif", "clip.m4v", "movie.avi", "stream.ts", "clip.flv", "song.oga", "sub.lrc", "sheet.xlsx")) {
             val f = DriveFile.fromJson(JSONObject("""{"fid":"x","name":"$name","dir":false,"size":10}"""))
             assertTrue("Expected $name to be previewable", f.isPreviewable)
         }
         val bmp = DriveFile.fromJson(JSONObject("""{"fid":"x","name":"raw.bmp","dir":false,"size":10}"""))
         assertFalse("bmp is not in Rust preview.rs whitelist", bmp.isPreviewable)
+    }
+
+    @Test
+    fun aud05Aud22Aud33ContractsSecretFastCredSubtitlesAndRedirectTrust() {
+        // AUD-05: DriveFile.secret & PreviewSession.secret
+        val secretVideo = DriveFile.fromJson(
+            JSONObject("""{"fid":"sv1","name":"vault_clip.mp4","dir":false,"size":4096,"secret":true}"""),
+        )
+        assertTrue(secretVideo.secret)
+        val regularVideo = DriveFile.fromJson(
+            JSONObject("""{"fid":"rv1","name":"normal.mp4","dir":false,"size":4096}"""),
+        )
+        assertFalse(regularVideo.secret)
+        val previewRes = JSONObject(
+            """{"ticket":"tk-sec","mime":"video/mp4","mediaUrl":"http://127.0.0.1:41234/preview/tok/tk-sec"}""",
+        )
+        val secretSession = parsePreviewSession(secretVideo, null, previewRes)
+        assertTrue(secretSession.secret)
+        val regularSession = parsePreviewSession(regularVideo, null, previewRes)
+        assertFalse(regularSession.secret)
+
+        // AUD-33: AuthStatus.fastCredReady takes precedence over legacy fastCapable / hasFastCookie
+        val authFastCred = AuthStatus.fromJson(JSONObject("""{"loggedIn":true,"fastCredReady":true}"""))
+        assertTrue(authFastCred.fastCapable)
+        val authFastCredFalse = AuthStatus.fromJson(
+            JSONObject("""{"loggedIn":true,"fastCredReady":false,"fastCapable":true,"hasFastCookie":true}"""),
+        )
+        assertFalse(authFastCredFalse.fastCapable)
+        val authLegacyFast = AuthStatus.fromJson(JSONObject("""{"loggedIn":true,"fastCapable":true}"""))
+        assertTrue(authLegacyFast.fastCapable)
+
+        // AUD-33: FeatureCatalog uses Rust's canonical "externalSubtitles" key in both Legacy & A1 catalogs
+        assertTrue(FeatureCatalog.all.any { it.key == "externalSubtitles" })
+        assertFalse(FeatureCatalog.all.any { it.key == "previewSubtitlesEnabled" })
+        assertEquals(1, FeatureCatalog.a1.count { it.key == "externalSubtitles" })
+
+        // AUD-22(f): ApkUpdater validates trusted hosts on every redirect hop
+        assertTrue(ApkUpdater.isTrustedDownloadUrl("https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0/app.apk"))
+        assertTrue(ApkUpdater.isTrustedDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/app.apk"))
+        assertFalse(ApkUpdater.isTrustedDownloadUrl("https://evil.example.com/app.apk"))
+        assertFalse(ApkUpdater.isTrustedDownloadUrl("https://evil-githubusercontent.com/app.apk"))
+        assertFalse(ApkUpdater.isTrustedDownloadUrl("http://objects.githubusercontent.com/app.apk"))
+
+        val trustedHop = ApkUpdater.resolveTrustedHttpsRedirect(
+            "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0/app.apk",
+            "https://objects.githubusercontent.com/asset/app.apk",
+        )
+        assertEquals("https://objects.githubusercontent.com/asset/app.apk", trustedHop)
+
+        try {
+            ApkUpdater.resolveTrustedHttpsRedirect(
+                "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0/app.apk",
+                "https://evil.example.com/hijack.apk",
+            )
+            fail("Expected untrusted redirect host to be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        try {
+            ApkUpdater.resolveTrustedHttpsRedirect(
+                "https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/v1.6.0/app.apk",
+                "http://objects.githubusercontent.com/downgrade.apk",
+            )
+            fail("Expected non-HTTPS redirect to be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
     }
 }

@@ -49,14 +49,14 @@ window.QDLCoreModules.hub = function (ctx) {
     var required = !!(state.hub.config && state.hub.config.telemetryRequired);
     var needsConfirmation = on && !required && !state.settings.telemetryOptIn;
     var connectionLabel = $('hub-connection-label');
-    if (connectionLabel) connectionLabel.textContent = required ? '作者服务器连接' : '作者服务器连接（可选）';
+    if (connectionLabel) connectionLabel.textContent = required ? '作者服务器连接（Beta 强制启用 · 不可关闭）' : '作者服务器连接（可选）';
     var privacyNote = $('hub-privacy-note');
     if (privacyNote) privacyNote.textContent = required
-      ? '官方 Beta 固定上报脱敏的运行、错误和上传下载性能统计。正式版可自行选择是否上报。'
+      ? '重要提醒：当前为官方 Beta 测试版，强制上报脱敏的运行、错误与上传下载性能统计且应用内不可关闭（绝不采集文件名、路径、内容与账号凭据）。如不希望上报，请改用默认零外传的正式版或自行从公开源码编译。'
       : '开启后可检查更新、接收公告、提交反馈，并自动上报脱敏的运行、错误和传输性能统计。关闭连接将同时停止上报。';
     if (el.hubConsentNote) el.hubConsentNote.hidden = !needsConfirmation;
     if (el.hubStatusBadge) {
-      el.hubStatusBadge.textContent = required ? 'Beta · 固定启用脱敏遥测' : !on ? '已关闭 · 零外传'
+      el.hubStatusBadge.textContent = required ? 'Beta · 强制启用遥测（不可关闭）' : !on ? '已关闭 · 零外传'
         : (needsConfirmation ? '已连接 · 统计未启用' : '已开启 · 加密连接');
       el.hubStatusBadge.classList.toggle('hub-badge-on', on);
     }
@@ -760,7 +760,7 @@ window.QDLCoreModules.hub = function (ctx) {
     if (state.hub.config && state.hub.config.telemetryRequired) {
       try {
         if (!localStorage.getItem('qk-beta-telemetry-notice')) {
-          toast('info', '当前是官方 Beta，已启用必需的脱敏运行与传输统计。正式版可自行选择是否上报。', 11000);
+          toast('warn', '重要提醒：当前为官方 Beta 测试版，强制启用脱敏运行与传输诊断遥测且应用内不可关闭（不采集文件与账号信息）。如需关闭请改用正式版。', 14000);
           localStorage.setItem('qk-beta-telemetry-notice', 'shown');
         }
       } catch (_) { /* 设置页仍会显示说明 */ }

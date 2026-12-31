@@ -148,6 +148,7 @@ internal fun parsePreviewSession(
         textTruncated = res.optBoolean("truncated", false),
         qualities = qualities,
         activeQuality = res.optNonNullString("quality").ifBlank { requestedQuality.orEmpty() },
+        secret = file.secret,
     )
 }
 
@@ -235,20 +236,61 @@ class QuarkRepository {
         sessionGeneration = if (statusObj.has("sessionGeneration")) statusObj.optLong("sessionGeneration") else null
         var status = AuthStatus.fromJson(statusObj)
         if (status.loggedIn && withProfileAndQuota) {
+            var needLogin = false
+            val merged = JSONObject(statusObj.toString())
             runCatching {
-                val info = QuarkNativeBridge.callObject("auth.getUserInfo", JSONObject().put("background", true))
-                val quota = QuarkNativeBridge.callObject("auth.quota", JSONObject().put("background", true))
-                val merged = JSONObject(statusObj.toString())
+                QuarkNativeBridge.callObject("auth.getUserInfo", JSONObject().put("background", true))
+            }.onSuccess { info ->
                 if (info.has("nickname") && !info.isNull("nickname")) merged.put("nickname", info.optNonNullString("nickname"))
                 if (info.has("avatar") && !info.isNull("avatar")) merged.put("avatar", info.optNonNullString("avatar"))
                 if (info.has("memberTier") && !info.isNull("memberTier")) merged.put("memberTier", info.optNonNullString("memberTier"))
                 if (info.has("memberLabel") && !info.isNull("memberLabel")) merged.put("memberLabel", info.optNonNullString("memberLabel"))
-                merged.put("quota", quota)
-                status = AuthStatus.fromJson(merged)
+            }.onFailure { err ->
+                if (err is QuarkApiException && err.code == "NEED_LOGIN") {
+                    needLogin = true
+                }
+            }
+            if (!needLogin) {
+                runCatching {
+                    QuarkNativeBridge.callObject("auth.quota", JSONObject().put("background", true))
+                }.onSuccess { quota ->
+                    merged.put("quota", quota)
+                }.onFailure { err ->
+                    if (err is QuarkApiException && err.code == "NEED_LOGIN") {
+                        needLogin = true
+                    }
+                }
+            }
+            status = if (needLogin) {
+                val refreshed = runCatching { QuarkNativeBridge.callObject("auth.status") }.getOrNull()
+                if (refreshed != null) {
+                    sessionGeneration = if (refreshed.has("sessionGeneration")) {
+                        refreshed.optLong("sessionGeneration")
+                    } else {
+                        null
+                    }
+                    AuthStatus.fromJson(refreshed)
+                } else {
+                    AuthStatus(loggedIn = false)
+                }
+            } else {
+                AuthStatus.fromJson(merged)
             }
         }
         _auth.value = status
         return status
+    }
+
+    suspend fun handleAuthExpiredIfNeeded(err: Throwable): Boolean {
+        if (err is QuarkApiException && err.code == "NEED_LOGIN") {
+            runCatching { refreshAuth(withProfileAndQuota = false) }
+            return true
+        }
+        return false
+    }
+
+    suspend fun lockPrivacySpace() {
+        runCatching { QuarkNativeBridge.callObject("secret.lock") }
     }
 
     suspend fun loginWithCookieString(cookie: String, domain: String = "quark.cn"): AuthStatus {
@@ -324,29 +366,43 @@ class QuarkRepository {
         page: Int = 1,
         size: Int = 80,
         sort: String = "file_type:asc,file_name:asc",
-    ): Pair<List<DriveFile>, Int> {
+    ): FilesPage {
         val params = JSONObject()
             .put("pdirFid", pdirFid)
             .put("page", page)
             .put("size", size)
             .put("sort", sort)
         val res = QuarkNativeBridge.callObject("fs.list", params)
-        val items = DriveFile.listFromJson(res.optJSONArray("list"))
-        val total = res.optInt("total", -1).takeIf { it >= 0 }
-            ?: ((page - 1) * size + items.size + if (res.optBoolean("hasMore")) 1 else 0)
-        return items to total
+        val rawItems = DriveFile.listFromJson(res.optJSONArray("list"))
+        val items = deduplicateDriveFiles(rawItems)
+        val reportedTotal = res.optInt("total", -1)
+        val hasMore = if (res.has("hasMore") && !res.isNull("hasMore")) {
+            res.optBoolean("hasMore", false)
+        } else {
+            reportedTotal >= 0 && ((page - 1) * size + rawItems.size) < reportedTotal
+        }
+        val total = reportedTotal.takeIf { it >= 0 }
+            ?: ((page - 1) * size + rawItems.size + if (hasMore) 1 else 0)
+        return FilesPage(items = items, total = total, hasMore = hasMore)
     }
 
-    suspend fun searchFiles(query: String, page: Int = 1, size: Int = 80): Pair<List<DriveFile>, Int> {
+    suspend fun searchFiles(query: String, page: Int = 1, size: Int = 80): FilesPage {
         val params = JSONObject()
             .put("keyword", query)
             .put("page", page)
             .put("size", size)
         val res = QuarkNativeBridge.callObject("fs.search", params)
-        val items = DriveFile.listFromJson(res.optJSONArray("list"))
-        val total = res.optInt("total", -1).takeIf { it >= 0 }
-            ?: ((page - 1) * size + items.size + if (res.optBoolean("hasMore")) 1 else 0)
-        return items to total
+        val rawItems = DriveFile.listFromJson(res.optJSONArray("list"))
+        val items = deduplicateDriveFiles(rawItems)
+        val reportedTotal = res.optInt("total", -1)
+        val hasMore = if (res.has("hasMore") && !res.isNull("hasMore")) {
+            res.optBoolean("hasMore", false)
+        } else {
+            reportedTotal >= 0 && ((page - 1) * size + rawItems.size) < reportedTotal
+        }
+        val total = reportedTotal.takeIf { it >= 0 }
+            ?: ((page - 1) * size + rawItems.size + if (hasMore) 1 else 0)
+        return FilesPage(items = items, total = total, hasMore = hasMore)
     }
 
     private fun withSessionGen(params: JSONObject, expectedGeneration: Long? = sessionGeneration): JSONObject {
@@ -412,6 +468,7 @@ class QuarkRepository {
             .put("fid", file.fid)
             .put("name", file.name)
             .put("size", file.size)
+        if (file.secret) params.put("secret", true)
         if (!quality.isNullOrBlank()) params.put("quality", quality)
         val res = QuarkNativeBridge.callObject("preview.open", params)
         return parsePreviewSession(file, quality, res)
@@ -472,14 +529,17 @@ class QuarkRepository {
             expectedSessionGeneration,
         )
         QuarkNativeBridge.callAny("transfer.upload", params)
-        syncTransfers(force = true)
     }
 
-    suspend fun transferAction(action: String, id: String? = null, ids: List<String>? = null): Any? {
+    suspend fun transferActionRaw(action: String, id: String? = null, ids: List<String>? = null): Any? {
         val params = JSONObject()
         if (!id.isNullOrBlank()) params.put("id", id)
         if (!ids.isNullOrEmpty()) params.put("ids", JSONArray(ids))
-        val res = QuarkNativeBridge.callAny(action, params)
+        return QuarkNativeBridge.callAny(action, params)
+    }
+
+    suspend fun transferAction(action: String, id: String? = null, ids: List<String>? = null): Any? {
+        val res = transferActionRaw(action, id, ids)
         syncTransfers(force = true)
         return res
     }
@@ -538,10 +598,11 @@ class QuarkRepository {
         val detail = QuarkNativeBridge.callObject("share.detail", params)
         val itemsArr = detail.optJSONArray("items")
             ?: throw QuarkApiException("SERVER", "分享响应缺少文件列表，请刷新重试")
-        val items = DriveFile.listFromJson(itemsArr)
+        val rawItems = DriveFile.listFromJson(itemsArr)
+        val items = deduplicateDriveFiles(rawItems)
         val hasMore = detail.optBoolean("hasMore", false)
         val reportedTotal = detail.optInt("total", -1)
-        val total = if (reportedTotal >= 0) reportedTotal else items.size
+        val total = if (reportedTotal >= 0) reportedTotal else rawItems.size
         val title = token?.optNonNullString("title").orEmpty().ifBlank {
             detail.optJSONObject("share")?.optNonNullString("title").orEmpty().ifBlank { "夸克网盘分享" }
         }
@@ -690,20 +751,19 @@ class QuarkRepository {
 
     suspend fun listRecycle(): List<RecycleItem> = listRecyclePage(1, 100).items
 
-    suspend fun restoreRecycle(recordIds: List<String>, expectedSessionGeneration: Long? = sessionGeneration) {
+    suspend fun restoreRecycle(recordIds: List<String>, expectedSessionGeneration: Long? = sessionGeneration): JSONObject {
         require(recordIds.isNotEmpty() && recordIds.none { it.isBlank() })
-        QuarkNativeBridge.callAny(
+        return QuarkNativeBridge.callObject(
             "recycle.recover",
             withSessionGen(JSONObject().put("recordIds", JSONArray(recordIds)), expectedSessionGeneration),
         )
     }
 
-    suspend fun clearRecycle(expectedSessionGeneration: Long? = sessionGeneration) {
-        QuarkNativeBridge.callAny(
+    suspend fun clearRecycle(expectedSessionGeneration: Long? = sessionGeneration): JSONObject =
+        QuarkNativeBridge.callObject(
             "recycle.remove",
             withSessionGen(JSONObject().put("clearAll", true), expectedSessionGeneration),
         )
-    }
 
     suspend fun storageBreakdown(): List<StorageCategoryItem> {
         val res = QuarkNativeBridge.callObject("fs.storageDetail", JSONObject())
@@ -768,6 +828,14 @@ class QuarkRepository {
         }
         return QuarkNativeBridge.callObject("archive.unarchive", params)
     }
+
+    suspend fun queryArchiveTask(
+        taskId: String,
+        expectedSessionGeneration: Long? = sessionGeneration,
+    ): JSONObject = QuarkNativeBridge.callObject(
+        "archive.queryTask",
+        withSessionGen(JSONObject().put("taskId", taskId), expectedSessionGeneration),
+    )
 
     suspend fun diagnosticsLogs(): List<DiagLogEntry> {
         val res = QuarkNativeBridge.callObject("hub.logPreview")

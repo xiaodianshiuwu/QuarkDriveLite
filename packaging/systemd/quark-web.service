@@ -32,7 +32,7 @@ RestrictSUIDSGID=true
 LockPersonality=true
 # If QK_PROFILE_DIR or QDL_WEB_DOWNLOAD_DIR points outside the paths below,
 # add a drop-in via `systemctl edit quark-web.service` with matching ReadWritePaths.
-ReadWritePaths=/var/lib/quark-drive-lite-web /var/lib/quark-drive-lite-web/downloads
+ReadWritePaths=-/var/lib/quark-drive-lite-web -/var/lib/quark-drive-lite-web/downloads
 UMask=0077
 
 [Install]

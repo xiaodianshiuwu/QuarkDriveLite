@@ -653,7 +653,7 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">上传分片并发</div>
-            <div class="sethint">单文件并发上传分片数（建议 1–12，默认 4；实际并发受 256 MiB 内存预算约束，设为 1 使用顺序上传）。</div>
+            <div class="sethint">单文件并发上传分片数（上限 32，建议 1–12，默认 4；实际并发受 256 MiB 内存预算约束，设为 1 使用顺序上传）。</div>
           </div>
           <div class="setcontrol">
             <input type="number" id="set-up-part" class="input input-num" min="1" max="32" step="1">
@@ -663,10 +663,10 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时下载的文件数</div>
-            <div class="sethint">多文件大文件下载基础并发数（上限 8，建议 1–6，默认 2；小文件会自动适度提升并发以提速）。</div>
+            <div class="sethint">多文件大文件下载基础并发数（上限 16，建议 1–6，默认 2；小文件会自动适度提升并发以提速）。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-down-conc" class="input input-num" min="1" max="8" step="1">
+            <input type="number" id="set-down-conc" class="input input-num" min="1" max="16" step="1">
           </div>
         </div>
 
@@ -713,10 +713,10 @@
         <div class="setrow">
           <div class="setlabel">
             <label class="setname" for="set-metadata-timeout">后台刷新等待时间</label>
-            <div class="sethint">用于容量、账号资料和自动统计文件夹大小，默认 10 秒。填 0 使用完整重试策略。</div>
+            <div class="sethint">用于容量、账号资料和自动统计文件夹大小（0–600 秒，默认 10 秒）。填 0 使用完整重试策略。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-metadata-timeout" class="input input-num" min="0" step="1">
+            <input type="number" id="set-metadata-timeout" class="input input-num" min="0" max="600" step="1">
           </div>
         </div>
 

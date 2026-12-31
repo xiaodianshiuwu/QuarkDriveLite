@@ -878,11 +878,151 @@ impl WatermarkHasher {
     }
 }
 
+const PROACTIVE_URL_REFRESH_LEAD_SECS: u64 = 1800;
+const PROACTIVE_URL_REFRESH_MIN_LEAD_SECS: u64 = 30;
+const PROACTIVE_URL_REFRESH_DISABLE_TTL_SECS: u64 = 60;
+const PROACTIVE_URL_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const MIN_VALID_UNIX_EXPIRY_SECS: u64 = 1_600_000_000;
+const MAX_VALID_UNIX_EXPIRY_SECS: u64 = 10_000_000_000;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_expiry_timestamp(raw: &str) -> Option<u64> {
+    let first = raw.trim().split('-').next()?;
+    let exp = first.parse::<u64>().ok()?;
+    (exp > MIN_VALID_UNIX_EXPIRY_SECS && exp < MAX_VALID_UNIX_EXPIRY_SECS).then_some(exp)
+}
+
+/// Extract the earliest valid Unix expiry timestamp from a signed CDN URL's
+/// `auth_key` or `Expires` query parameters.
+fn url_expiry_secs(url: &reqwest::Url) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("auth_key") || k.eq_ignore_ascii_case("expires") {
+            if let Some(exp) = parse_expiry_timestamp(&v) {
+                earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+            }
+        }
+    }
+    earliest
+}
+
+/// Compute the effective proactive refresh lead window for a newly minted or refreshed URL.
+/// Normal long-lived links (> 30m TTL) keep the 30-minute lead; shorter-TTL links scale down
+/// to `(ttl / 3).clamp(30, 1800)`; ultra-short TTLs or clock-skewed links (`ttl <= 60s`) disable
+/// proactive refresh altogether and rely on reactive HTTP 403 refresh to avoid per-chunk API storms.
+fn compute_proactive_lead_secs(url: &reqwest::Url, now_secs: u64) -> Option<u64> {
+    let exp = url_expiry_secs(url)?;
+    let ttl = exp.saturating_sub(now_secs);
+    if ttl <= PROACTIVE_URL_REFRESH_DISABLE_TTL_SECS {
+        return None;
+    }
+    if ttl <= PROACTIVE_URL_REFRESH_LEAD_SECS {
+        Some((ttl / 3).clamp(PROACTIVE_URL_REFRESH_MIN_LEAD_SECS, PROACTIVE_URL_REFRESH_LEAD_SECS))
+    } else {
+        Some(PROACTIVE_URL_REFRESH_LEAD_SECS)
+    }
+}
+
+fn compute_proactive_lead_secs_str(raw: &str, now_secs: u64) -> Option<u64> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    compute_proactive_lead_secs(&url, now_secs)
+}
+
+fn is_short_ttl_url_str(raw: &str, now_secs: u64) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .and_then(|u| url_expiry_secs(&u))
+        .is_some_and(|exp| exp.saturating_sub(now_secs) <= PROACTIVE_URL_REFRESH_LEAD_SECS)
+}
+
+fn url_near_expiry_with_lead(url: &reqwest::Url, now_secs: u64, lead_secs: u64) -> bool {
+    url_expiry_secs(url).is_some_and(|exp| now_secs.saturating_add(lead_secs) >= exp)
+}
+
+fn url_str_near_expiry_with_lead(raw: &str, now_secs: u64, lead_secs: u64) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    url_near_expiry_with_lead(&url, now_secs, lead_secs)
+}
+
+/// Returns true when a signed CDN URL's `auth_key` or `Expires` timestamp is within 30 minutes
+/// of expiring, matching official Quark Desktop proactive refresh (`01_download_engine.js`).
+#[cfg(test)]
+fn url_near_expiry(url: &reqwest::Url, now_secs: u64) -> bool {
+    url_near_expiry_with_lead(url, now_secs, PROACTIVE_URL_REFRESH_LEAD_SECS)
+}
+
+fn should_single_proactively_refresh(
+    raw_url: &str,
+    proactive_lead_secs: Option<u64>,
+    last_proactive_refresh: Option<Instant>,
+    now_secs: u64,
+    now_inst: Instant,
+) -> bool {
+    let Some(lead_secs) = proactive_lead_secs else {
+        return false;
+    };
+    if !url_str_near_expiry_with_lead(raw_url, now_secs, lead_secs) {
+        return false;
+    }
+    !last_proactive_refresh
+        .is_some_and(|at| now_inst.saturating_duration_since(at) < PROACTIVE_URL_REFRESH_COOLDOWN)
+}
+
+async fn flush_session_before_link_refresh(
+    m: &TransferManager,
+    url: &str,
+    token: &CancellationToken,
+) {
+    if cfg!(test)
+        && reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h == "127.0.0.1" || h == "localhost"))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        cancellable(token, m.inner.core.flush_session_keepalive()),
+    )
+    .await;
+}
+
+/// Fetch `fs.info` bound to the expected session generation to prevent cross-account races.
+async fn fetch_file_info_in_session(
+    m: &TransferManager,
+    fid: &str,
+    generation: u64,
+    token: &CancellationToken,
+) -> Result<serde_json::Value> {
+    let info = cancellable(
+        token,
+        m.inner.core.call(
+            "fs.info",
+            json!({ "fid": fid, "_expectedSessionGeneration": generation }),
+        ),
+    )
+    .await?;
+    m.inner.core.ensure_session(generation)?;
+    Ok(info)
+}
+
 struct SharedLink {
     task_id: Option<String>,
     state: RwLock<(String, u64)>,
     refresh_lock: tokio::sync::Mutex<()>,
     last_switch_at: Mutex<Option<Instant>>,
+    last_flush_at: tokio::sync::Mutex<Option<Instant>>,
+    last_proactive_refresh: Mutex<Option<Instant>>,
+    proactive_lead_secs: std::sync::atomic::AtomicU64,
     fast: std::sync::atomic::AtomicBool,
     fast_cfg: Option<u64>,
     allow_http80: std::sync::atomic::AtomicBool,
@@ -891,6 +1031,10 @@ impl SharedLink {
     #[cfg(test)]
     fn new(url: String) -> Self {
         Self::new_inner(url, None, false, None, false)
+    }
+    #[cfg(test)]
+    fn new_at(url: String, now_secs: u64, now_inst: Instant) -> Self {
+        Self::new_inner_at(url, None, false, None, false, now_secs, now_inst)
     }
     fn for_task_ex(
         url: String,
@@ -908,15 +1052,94 @@ impl SharedLink {
         fast_cfg: Option<u64>,
         allow_http80: bool,
     ) -> Self {
+        Self::new_inner_at(
+            url,
+            task_id,
+            fast,
+            fast_cfg,
+            allow_http80,
+            unix_now_secs(),
+            Instant::now(),
+        )
+    }
+    fn new_inner_at(
+        url: String,
+        task_id: Option<String>,
+        fast: bool,
+        fast_cfg: Option<u64>,
+        allow_http80: bool,
+        now_secs: u64,
+        now_inst: Instant,
+    ) -> Self {
+        let lead = compute_proactive_lead_secs_str(&url, now_secs).unwrap_or(0);
+        let initial_cooldown = is_short_ttl_url_str(&url, now_secs).then_some(now_inst);
         Self {
             task_id,
             state: RwLock::new((url, 0)),
             refresh_lock: tokio::sync::Mutex::new(()),
             last_switch_at: Mutex::new(None),
+            last_flush_at: tokio::sync::Mutex::new(None),
+            last_proactive_refresh: Mutex::new(initial_cooldown),
+            proactive_lead_secs: std::sync::atomic::AtomicU64::new(lead),
             fast: std::sync::atomic::AtomicBool::new(fast),
             fast_cfg,
             allow_http80: std::sync::atomic::AtomicBool::new(allow_http80),
         }
+    }
+    async fn maybe_flush_session_with<F, Fut>(&self, token: &CancellationToken, flush: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut last = self.last_flush_at.lock().await;
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+            return;
+        }
+        flush().await;
+        if !token.is_cancelled() {
+            *last = Some(Instant::now());
+        }
+    }
+    async fn maybe_flush_session(&self, m: &TransferManager, url: &str, token: &CancellationToken) {
+        self.maybe_flush_session_with(token, || flush_session_before_link_refresh(m, url, token))
+            .await;
+    }
+    fn needs_proactive_refresh(&self, url: &str, now_secs: u64, now_inst: Instant) -> bool {
+        let lead = self.proactive_lead_secs.load(Ordering::Relaxed);
+        if lead == 0 {
+            return false;
+        }
+        if !url_str_near_expiry_with_lead(url, now_secs, lead) {
+            return false;
+        }
+        let last = self
+            .last_proactive_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !last.is_some_and(|at| now_inst.saturating_duration_since(at) < PROACTIVE_URL_REFRESH_COOLDOWN)
+    }
+    fn record_url_locked(
+        &self,
+        fresh: String,
+        now_secs: u64,
+        now_inst: Instant,
+        proactive: bool,
+    ) -> u64 {
+        let lead = compute_proactive_lead_secs_str(&fresh, now_secs).unwrap_or(0);
+        self.proactive_lead_secs.store(lead, Ordering::Relaxed);
+        if proactive || is_short_ttl_url_str(&fresh, now_secs) {
+            *self
+                .last_proactive_refresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now_inst);
+        }
+        let mut cur = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cur.0 = fresh;
+        cur.1 = cur.1.wrapping_add(1);
+        cur.1
     }
     fn is_fast(&self) -> bool {
         self.fast.load(Ordering::SeqCst)
@@ -967,6 +1190,92 @@ impl SharedLink {
             }
         }
     }
+    async fn fetch_refreshed_url(
+        &self,
+        m: &TransferManager,
+        fid: &str,
+        token: &CancellationToken,
+        tel: Option<&RunTelemetry>,
+    ) -> Result<String> {
+        if self.is_fast() {
+            self.refresh_fast_link(m, fid, token, tel).await
+        } else {
+            let share_ctx = self.share_ctx(m);
+            Ok(get_link_meta_with_switch(
+                m,
+                self.task_id.as_deref(),
+                fid,
+                share_ctx.as_ref(),
+                None,
+                token,
+            )
+            .await?
+            .url)
+        }
+    }
+    async fn refresh_if_near_expiry_with<F, Fut>(
+        &self,
+        seen_gen: u64,
+        now_secs: u64,
+        now_inst: Instant,
+        tel: Option<&RunTelemetry>,
+        fetch: F,
+    ) -> Result<(String, u64)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        {
+            let (cur_url, cur_gen) = self.current();
+            if cur_gen != seen_gen || !self.needs_proactive_refresh(&cur_url, now_secs, now_inst) {
+                return Ok((cur_url, cur_gen));
+            }
+        }
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let cur = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cur.1 != seen_gen || !self.needs_proactive_refresh(&cur.0, now_secs, now_inst) {
+                return Ok(cur.clone());
+            }
+        }
+        let fresh = match fetch().await {
+            Ok(url) => url,
+            Err(e) => {
+                // Stamp cooldown before releasing `refresh_lock` so transient refresh errors
+                // cannot cause per-chunk retry storms; reactive 403 (`refresh_if_stale`) bypasses cooldown.
+                *self
+                    .last_proactive_refresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now_inst);
+                return Err(e);
+            }
+        };
+        if let Some(tel) = tel {
+            tel.inc_link_refresh();
+        }
+        let new_gen = self.record_url_locked(fresh.clone(), now_secs, now_inst, true);
+        Ok((fresh, new_gen))
+    }
+    async fn refresh_if_near_expiry(
+        &self,
+        seen_gen: u64,
+        m: &TransferManager,
+        fid: &str,
+        token: &CancellationToken,
+        tel: Option<&RunTelemetry>,
+    ) -> Result<(String, u64)> {
+        self.refresh_if_near_expiry_with(
+            seen_gen,
+            unix_now_secs(),
+            Instant::now(),
+            tel,
+            || self.fetch_refreshed_url(m, fid, token, tel),
+        )
+        .await
+    }
     async fn refresh_if_stale(
         &self,
         seen_gen: u64,
@@ -985,30 +1294,11 @@ impl SharedLink {
                 return Ok(cur.0.clone());
             }
         }
-        let fresh = if self.is_fast() {
-            self.refresh_fast_link(m, fid, token, tel).await?
-        } else {
-            let share_ctx = self.share_ctx(m);
-            get_link_meta_with_switch(
-                m,
-                self.task_id.as_deref(),
-                fid,
-                share_ctx.as_ref(),
-                None,
-                token,
-            )
-            .await?
-            .url
-        };
+        let fresh = self.fetch_refreshed_url(m, fid, token, tel).await?;
         if let Some(tel) = tel {
             tel.inc_link_refresh();
         }
-        let mut cur = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cur.0 = fresh.clone();
-        cur.1 = cur.1.wrapping_add(1);
+        self.record_url_locked(fresh.clone(), unix_now_secs(), Instant::now(), false);
         Ok(fresh)
     }
     /// Best-effort slow/stalled CDN node switch using official `old_dl_url` + `dns_sw` hint.
@@ -1099,12 +1389,7 @@ impl SharedLink {
                     tel.inc_cdn_node_switch();
                 }
             }
-            let mut cur = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cur.0 = fresh;
-            cur.1 = cur.1.wrapping_add(1);
+            self.record_url_locked(fresh, unix_now_secs(), Instant::now(), false);
         }
         Ok(())
     }
@@ -1286,7 +1571,8 @@ async fn prepare_multipart_temp(
     };
     let probe = match probe_res {
         Ok(p) if *active_fast && fast_probe_bad_status(&p) => {
-            let reason = match p.status() {
+            let status = p.status();
+            let reason = match status {
                 reqwest::StatusCode::PRECONDITION_FAILED => {
                     tel.inc_http_412();
                     "cdn_412"
@@ -1296,6 +1582,12 @@ async fn prepare_multipart_temp(
                 _ => "fast_probe_err",
             };
             drop(p);
+            if matches!(
+                status,
+                reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                flush_session_before_link_refresh(m, link, token).await;
+            }
             *active_fast = false;
             tel.set_fast_ramp_hit(false);
             tel.set_download_channel("standard");
@@ -1389,10 +1681,20 @@ async fn prepare_multipart_temp(
     Ok(range)
 }
 
+fn should_seed_first_part(cp: &Checkpoint, total: u64) -> bool {
+    let chunk_size = if valid_chunk_size(cp.chunk_size) {
+        cp.chunk_size
+    } else {
+        PART
+    };
+    total > chunk_size && chunk_size <= 32 * PART && cp.parts.is_empty() && cp.etag.is_empty()
+}
+
 /// Eliminate the redundant `Range: bytes=0-0` probe RTT (200-500ms) on fresh known-size
-/// regular multipart downloads by requesting part 0 directly. Returns `Ok(true)` if part 0
-/// was validated, written, and committed (caller skips `prepare_multipart_temp` and starts
-/// multipart from part 1), or `Ok(false)` to transparently fall back to standard probing.
+/// multipart downloads (regular, fast-transfer, and share) by requesting part 0 directly.
+/// Returns `Ok(true)` if part 0 was validated, written, and committed (caller skips
+/// `prepare_multipart_temp` and starts multipart from part 1), or `Ok(false)` to
+/// transparently fall back to standard probing.
 #[allow(clippy::too_many_arguments)]
 async fn probe_and_seed_first_part(
     m: &TransferManager,
@@ -1403,6 +1705,7 @@ async fn probe_and_seed_first_part(
     total: u64,
     tel: &Arc<RunTelemetry>,
     token: &CancellationToken,
+    fast: bool,
     allow_http80: bool,
     limiter: Option<&Arc<TransferRateLimiter>>,
 ) -> Result<bool> {
@@ -1411,7 +1714,7 @@ async fn probe_and_seed_first_part(
     } else {
         PART
     };
-    if total <= chunk_size || chunk_size > 32 * PART || !cp.parts.is_empty() || !cp.etag.is_empty() {
+    if !should_seed_first_part(cp, total) {
         return Ok(false);
     }
     let first_len = chunk_size.min(total);
@@ -1419,7 +1722,7 @@ async fn probe_and_seed_first_part(
     let started = Instant::now();
     let resp = match tokio::time::timeout(
         DOWNLOAD_PROBE_BUDGET.attempt,
-        send_ex_with_http(m, link, Some((0, first_len - 1)), None, token, true, false, allow_http80),
+        send_ex_with_http(m, link, Some((0, first_len - 1)), None, token, true, fast, allow_http80),
     )
     .await
     {
@@ -1647,6 +1950,16 @@ fn path_key(path: &str) -> String {
     }
 }
 
+fn should_publish_confirmed_zero_byte_locally(
+    was_share: bool,
+    has_share_ctx: bool,
+    size_known: bool,
+    digest_from_info: bool,
+    total: u64,
+) -> bool {
+    !was_share && !has_share_ctx && total == 0 && (size_known || digest_from_info)
+}
+
 pub(crate) async fn run(
     m: &TransferManager,
     id: &str,
@@ -1685,7 +1998,7 @@ pub(crate) async fn run(
         tel.set_download_channel("standard");
         tel.set_fallback_reason("user_standard");
         m.set_task_channel(id, Some("standard"), Some("user_standard"));
-    } else if task.size_known && task.size == 0 {
+    } else if !task.was_share && task.size_known && task.size == 0 {
         tel.set_download_channel("standard");
         m.set_task_channel(id, Some("standard"), None);
     } else if task.size_known && task.size <= crate::manager::SMALL_DOWNLOAD_CONCURRENCY_THRESHOLD_BYTES {
@@ -1728,8 +2041,7 @@ pub(crate) async fn run(
         let total = match fl.size.or_else(|| task.size_known.then_some(task.size)) {
             Some(sz) => sz,
             None => {
-                let info = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await?;
-                m.inner.core.ensure_session(generation)?;
+                let info = fetch_file_info_in_session(m, &fid, generation, token).await?;
                 if info["fid"].as_str() != Some(fid.as_str()) || info["dir"] == true {
                     return Err(err("CONFLICT", "快传文件详情与下载目标不一致"));
                 }
@@ -1750,7 +2062,7 @@ pub(crate) async fn run(
         let name = safe_name(meta.name.as_deref().unwrap_or(&task.name));
         initial_share_link = Some(meta.url);
         (total, name, meta.md5, meta.sha1, meta.sha256)
-    } else if task.size_known && task.size == 0 {
+    } else if !task.was_share && task.size_known && task.size == 0 {
         tel.add_link_ms(info_start.elapsed().as_millis() as u64);
         (0, safe_name(&task.name), None, None, None)
     } else if task.size_known
@@ -1772,7 +2084,7 @@ pub(crate) async fn run(
         tel.add_link_ms(info_start.elapsed().as_millis() as u64);
         (task.size, safe_name(&task.name), None, None, None)
     } else {
-        let info = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await?;
+        let info = fetch_file_info_in_session(m, &fid, generation, token).await?;
         tel.add_link_ms(info_start.elapsed().as_millis() as u64);
         digest_from_info = true;
         if info["fid"].as_str() != Some(fid.as_str()) {
@@ -1835,8 +2147,7 @@ pub(crate) async fn run(
         && (initial_share_link.is_some() || active_fast)
     {
         let started = Instant::now();
-        let info = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await?;
-        m.inner.core.ensure_session(generation)?;
+        let info = fetch_file_info_in_session(m, &fid, generation, token).await?;
         tel.add_link_ms(started.elapsed().as_millis() as u64);
         (info_md5, info_sha1, info_sha256) = file_digests(&info, &fid, total)?;
         digest_from_info = true;
@@ -1971,7 +2282,24 @@ pub(crate) async fn run(
         return m.progress_with_telemetry(id, total, total, Some(tel));
     }
 
-    let inline_digest = if active_fast && total > 0 && fast_single {
+    let confirmed_local_zero = should_publish_confirmed_zero_byte_locally(
+        task.was_share,
+        share_ctx.is_some(),
+        task.size_known,
+        digest_from_info,
+        total,
+    );
+    let inline_digest = if confirmed_local_zero {
+        if !cp.etag.is_empty() || !cp.single_prefix_sha256.is_empty() {
+            cp.etag.clear();
+            cp.single_prefix_len = 0;
+            cp.single_prefix_sha256.clear();
+            store(m, id, &cp)?;
+        }
+        tel.set_strategy("single_zero");
+        tel.set_stage("single");
+        create_empty_download_file(&temp, (info_md5.is_some(), info_sha1.is_some())).await?
+    } else if active_fast && total > 0 && fast_single {
         if !cp.etag.is_empty() || !cp.single_prefix_sha256.is_empty() {
             cp.etag.clear();
             cp.single_prefix_len = 0;
@@ -2153,12 +2481,7 @@ pub(crate) async fn run(
         let opt_in_http = settings["allowHttpTransfer"].as_bool().unwrap_or(false);
         let has_known_digest = info_md5.is_some() || info_sha1.is_some() || info_sha256.is_some();
         let mut seeded_part_zero = false;
-        let range = if !active_fast
-            && share_ctx.is_none()
-            && cp.parts.is_empty()
-            && cp.etag.is_empty()
-            && total > cp.chunk_size
-        {
+        let range = if should_seed_first_part(&cp, total) {
             if probe_and_seed_first_part(
                 m,
                 id,
@@ -2168,6 +2491,7 @@ pub(crate) async fn run(
                 total,
                 tel,
                 token,
+                active_fast,
                 opt_in_http && has_known_digest,
                 limiter.as_ref(),
             )
@@ -2541,8 +2865,7 @@ pub(crate) async fn run(
     {
         tel.set_stage("fs_info");
         let started = Instant::now();
-        let info = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await?;
-        m.inner.core.ensure_session(generation)?;
+        let info = fetch_file_info_in_session(m, &fid, generation, token).await?;
         tel.add_link_ms(started.elapsed().as_millis() as u64);
         (info_md5, info_sha1, info_sha256) = file_digests(&info, &fid, total)?;
         digest_from_info = true;
@@ -2622,8 +2945,7 @@ pub(crate) async fn run(
         tel.set_stage(stage);
         if share_ctx.is_none() {
             // A changed object must not inherit a reservation for another version.
-            if let Ok(fresh) = cancellable(token, m.inner.core.call("fs.info", json!(fid))).await {
-                m.inner.core.ensure_session(generation)?;
+            if let Ok(fresh) = fetch_file_info_in_session(m, &fid, generation, token).await {
                 let updated = file_digests(&fresh, &fid, total)?;
                 let previous = [info_md5.as_ref(), info_sha1.as_ref(), info_sha256.as_ref()];
                 if previous.into_iter().zip([updated.0, updated.1, updated.2]).any(|(old, new)| {
@@ -2953,6 +3275,12 @@ where
 
         let expired = !refreshed
             && result.as_ref().is_ok_and(|response| response.status() == reqwest::StatusCode::FORBIDDEN);
+        let auth_or_412 = result.as_ref().is_ok_and(|response| {
+            matches!(
+                response.status(),
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::PRECONDITION_FAILED
+            )
+        });
         let switch_node = !refreshed && result.as_ref().is_err_and(|error| {
             matches!(error.code.as_str(), "PROBE_CONNECT_FAILED" | "PROBE_CONNECT_TIMEOUT" | "PROBE_TIMEOUT")
         });
@@ -2966,6 +3294,9 @@ where
         };
         // Release the failed response without waiting for its body.
         drop(result);
+        if auth_or_412 {
+            flush_session_before_link_refresh(m, link, token).await;
+        }
         if expired || switch_node {
             refreshed = true;
             tel.inc_link_refresh();
@@ -3039,10 +3370,9 @@ fn build_download_payload(
     sc: Option<&ShareDownloadContext>,
     old_dl_url: Option<&str>,
 ) -> serde_json::Value {
-    let mut payload = json!({"fids": [fid], "support_error_code": ["41060"]});
+    let mut payload = json!({"fids": [fid], "support_error_code": ["41060"], "dns_sw": "open"});
     if let Some(old) = old_dl_url.filter(|s| !s.is_empty()) {
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("dns_sw".into(), json!("open"));
             obj.insert("old_dl_url".into(), json!(old));
         }
     }
@@ -3256,7 +3586,7 @@ where
     let mut batch_fids = Vec::with_capacity(24);
     batch_fids.push(fid.to_owned());
     batch_fids.extend(m.small_regular_download_fids(fid, 23));
-    let payload = json!({"fids": batch_fids, "support_error_code": ["41060"]});
+    let payload = json!({"fids": batch_fids, "support_error_code": ["41060"], "dns_sw": "open"});
     let env = cancellable(token, fetch(payload)).await.ok()?;
     let list = env["data"]
         .as_array()
@@ -3473,7 +3803,7 @@ async fn send_ex_with_http(
     m: &TransferManager,
     url: &str,
     range: Option<(u64, u64)>,
-    etag: Option<&str>,
+    _etag: Option<&str>,
     token: &CancellationToken,
     probe: bool,
     _fast: bool,
@@ -3504,19 +3834,18 @@ async fn send_ex_with_http(
             .download_client_for(regime, range.is_none() && !probe, host);
         let mut req = client
             .get(effective_url.clone())
-            .header("accept-encoding", "identity")
+            .header(
+                "cache-control",
+                "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
+            )
             .header("referer", "https://pan.quark.cn/");
         if permitted_cookie_host(&effective_url) {
             let cookie_str = m.inner.core.cookie_header_for_url(&url);
-            let mut cookie = reqwest::header::HeaderValue::from_str(&cookie_str)
-                .map_err(|_| err("INVALID_ARG", "Cookie 格式无效"))?;
-            cookie.set_sensitive(true);
-            req = req.header("cookie", cookie);
-        }
-        if let Some(etag) = etag.filter(|s| !s.is_empty()) {
-            req = req.header("if-match", etag);
-            if range.is_some() {
-                req = req.header("if-range", etag);
+            if !cookie_str.is_empty() {
+                let mut cookie = reqwest::header::HeaderValue::from_str(&cookie_str)
+                    .map_err(|_| err("INVALID_ARG", "Cookie 格式无效"))?;
+                cookie.set_sensitive(true);
+                req = req.header("cookie", cookie);
             }
         }
         if let Some((start, end)) = range {
@@ -4088,6 +4417,7 @@ async fn multipart_with_tel_ex(
                         let h_tok = workers_token.child_token();
                         active_hedge = Some((h_idx, h_tok.clone()));
                         let h_manager = m.clone();
+                        let h_fid = fid.to_owned();
                         let h_link = shared_link.clone();
                         let h_etag = cp.etag.clone();
                         let h_total = cp.total;
@@ -4096,6 +4426,7 @@ async fn multipart_with_tel_ex(
                         hedge_tasks.spawn(async move {
                             let res = fetch_part_buffered(
                                 &h_manager,
+                                &h_fid,
                                 h_link,
                                 h_idx,
                                 chunk_size,
@@ -4696,7 +5027,20 @@ async fn fetch_part_file_ex(
     let mut consecutive_412 = 0u32;
     for attempt in 0..5u32 {
         check(&token)?;
-        let (link, link_gen) = shared_link.current();
+        let (mut link, mut link_gen) = shared_link.current();
+        match shared_link
+            .refresh_if_near_expiry(link_gen, m, fid, &token, tel)
+            .await
+        {
+            Ok((refreshed, refreshed_gen)) => {
+                link = refreshed;
+                link_gen = refreshed_gen;
+            }
+            Err(e) if matches!(e.code.as_str(), "ABORTED" | "FAST_CHANNEL_LOST") => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
         if let Some(progress) = &on_progress {
             if attempt > 0 {
                 progress(0);
@@ -4834,6 +5178,9 @@ async fn fetch_part_file_ex(
                     // Safety guard #4: any integrity mismatch over HTTP/80 immediately trips
                     // the circuit-breaker back to HTTPS for this and all subsequent retries.
                 }
+                if matches!(e.http_status, Some(403 | 412)) {
+                    shared_link.maybe_flush_session(m, &link, &token).await;
+                }
                 if e.code == "LINK_EXPIRED" {
                     let _ = shared_link
                         .refresh_if_stale(link_gen, m, fid, &token, tel)
@@ -4905,6 +5252,7 @@ async fn fetch_part_file_ex(
 #[allow(clippy::too_many_arguments)]
 async fn fetch_part_buffered(
     m: &TransferManager,
+    fid: &str,
     shared_link: Arc<SharedLink>,
     index: u64,
     chunk_size: u64,
@@ -4929,7 +5277,13 @@ async fn fetch_part_buffered(
     })
     .await?;
     check(&token)?;
-    let (link, _) = shared_link.current();
+    let (mut link, link_gen) = shared_link.current();
+    if let Ok((refreshed, _)) = shared_link
+        .refresh_if_near_expiry(link_gen, m, fid, &token, tel)
+        .await
+    {
+        link = refreshed;
+    }
     let is_fast = shared_link.is_fast();
     let allow_http = shared_link.allow_http80();
     let started = Instant::now();
@@ -5098,6 +5452,10 @@ async fn single_with_tel_ex(
     })
     .await?;
     let mut link = link.to_string();
+    let initial_now_secs = unix_now_secs();
+    let mut proactive_lead_secs = compute_proactive_lead_secs_str(&link, initial_now_secs);
+    let mut last_proactive_refresh: Option<Instant> =
+        is_short_ttl_url_str(&link, initial_now_secs).then(Instant::now);
     if !cp.parts.is_empty() {
         cp.parts.clear();
         store(m, id, cp)?;
@@ -5106,6 +5464,51 @@ async fn single_with_tel_ex(
     for attempt in 0..5u32 {
         if attempt > 0 {
             m.reset_sample(id);
+        }
+        // Skip proactive refresh on attempt 0 (link was freshly minted in `run()`), and
+        // enforce dynamic TTL lead + cooldown on subsequent retry attempts.
+        if attempt > 0
+            && should_single_proactively_refresh(
+                &link,
+                proactive_lead_secs,
+                last_proactive_refresh,
+                unix_now_secs(),
+                Instant::now(),
+            )
+        {
+            last_proactive_refresh = Some(Instant::now());
+            if fast {
+                if let Some(generation) = fast_cfg {
+                    if let super::fast_transfer::FastOutcome::Ready(fl) = m
+                        .inner
+                        .engine
+                        .fast_transfer
+                        .mint_fast_download_link(m, id, generation, fid, token)
+                        .await
+                    {
+                        if let Some(tel) = tel {
+                            tel.inc_link_refresh();
+                        }
+                        link = fl.url;
+                        proactive_lead_secs =
+                            compute_proactive_lead_secs_str(&link, unix_now_secs());
+                        last_proactive_refresh = Some(Instant::now());
+                    }
+                }
+            } else {
+                let share_ctx = m.task(id).ok().and_then(|t| t.share_context);
+                if let Ok(meta) =
+                    get_link_meta_with_switch(m, Some(id), fid, share_ctx.as_ref(), None, token)
+                        .await
+                {
+                    if let Some(tel) = tel {
+                        tel.inc_link_refresh();
+                    }
+                    link = meta.url;
+                    proactive_lead_secs = compute_proactive_lead_secs_str(&link, unix_now_secs());
+                    last_proactive_refresh = Some(Instant::now());
+                }
+            }
         }
         // D04: only resume single-stream partial file if prefix length & SHA-256 verify cleanly.
         let resume_offset = if !cp.etag.is_empty()
@@ -5362,6 +5765,9 @@ async fn single_with_tel_ex(
                         tel.set_http_status(st);
                     }
                 }
+                if matches!(e.http_status, Some(403 | 412)) {
+                    flush_session_before_link_refresh(m, &link, token).await;
+                }
                 // Audit fix #2: fast single-stream refresh MUST mint a fresh fast link (or explicitly fall back).
                 if fast && (e.code == "LINK_EXPIRED" || (e.code == "STALL_TIMEOUT" && attempt >= 1))
                 {
@@ -5376,6 +5782,11 @@ async fn single_with_tel_ex(
                                 tel.inc_link_refresh();
                             }
                             link = fl.url;
+                            let now_secs = unix_now_secs();
+                            proactive_lead_secs = compute_proactive_lead_secs_str(&link, now_secs);
+                            if is_short_ttl_url_str(&link, now_secs) {
+                                last_proactive_refresh = Some(Instant::now());
+                            }
                         }
                         super::fast_transfer::FastOutcome::Fallback(reason) => {
                             if let Some(tel) = tel { tel.set_fallback_reason(reason); }
@@ -5387,6 +5798,11 @@ async fn single_with_tel_ex(
                     link = get_link_meta_with_switch(m, Some(id), fid, share_ctx.as_ref(), None, token)
                         .await?
                         .url;
+                    let now_secs = unix_now_secs();
+                    proactive_lead_secs = compute_proactive_lead_secs_str(&link, now_secs);
+                    if is_short_ttl_url_str(&link, now_secs) {
+                        last_proactive_refresh = Some(Instant::now());
+                    }
                     if let Some(tel) = tel {
                         tel.inc_link_refresh();
                     }
@@ -5410,6 +5826,11 @@ async fn single_with_tel_ex(
                             }
                         }
                         link = fresh;
+                        let now_secs = unix_now_secs();
+                        proactive_lead_secs = compute_proactive_lead_secs_str(&link, now_secs);
+                        if is_short_ttl_url_str(&link, now_secs) {
+                            last_proactive_refresh = Some(Instant::now());
+                        }
                     }
                 }
                 if e.http_status == Some(412) {
@@ -6173,8 +6594,10 @@ mod tests {
             (52, true, 150), (52, false, 550), (21, true, 150), (21, false, 550), (30, true, 45),
         ] {
             let total = parts * PART;
-            let shared_pacing = Mutex::new(());
+            let shared_next_slot = Arc::new(Mutex::new(None::<Instant>));
             let chunk = vec![0x5a; PART as usize];
+            let step = Duration::from_millis(delay_ms) / 8;
+            let pacer = shared_next_slot.clone();
             let server = Server::serve(move |request, mut socket| {
                 let range_line = request.lines().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
                 let (first, last) = range_line.split_once('-').unwrap();
@@ -6185,11 +6608,33 @@ mod tests {
                     Content-Length: {PART}\r\nContent-Range: bytes {start}-{end}/{total}\r\n\
                     ETag: \"fixture-v1\"\r\n\r\n");
                 socket.write_all(headers.as_bytes()).unwrap();
+                let mut local_next_slot: Option<Instant> = None;
                 for block in chunk.chunks(128 * 1024) {
-                    // Pace actual socket writes so a descheduled runner cannot later
-                    // release several independent deadlines as a single bandwidth burst.
-                    let _slot = shared_limit.then(|| shared_pacing.lock().unwrap());
-                    std::thread::sleep(Duration::from_millis(delay_ms) / 8);
+                    // Use a monotonic fixed-rate deadline pacer so transient VM scheduler
+                    // oversleeps self-correct on subsequent chunks instead of dragging the
+                    // baseline below the shared cap and causing false +15% trial gains.
+                    let deadline = if shared_limit {
+                        let mut guard = pacer.lock().unwrap();
+                        let now = Instant::now();
+                        let next = match *guard {
+                            Some(prev) if prev + step * 2 >= now => prev + step,
+                            _ => now + step,
+                        };
+                        *guard = Some(next);
+                        next
+                    } else {
+                        let now = Instant::now();
+                        let next = match local_next_slot {
+                            Some(prev) if prev + step * 2 >= now => prev + step,
+                            _ => now + step,
+                        };
+                        local_next_slot = Some(next);
+                        next
+                    };
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    }
                     socket.write_all(block).unwrap();
                 }
             });
@@ -6403,13 +6848,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_range_stream_binds_etag_and_never_sends_cookies_to_cdn() {
+    async fn real_range_stream_uses_official_cdn_headers_and_verifies_response_etag() {
         let bytes = vec![0x5a; PART as usize + 17];
         let serve = bytes.clone();
         let server = Server::new(move |request| {
             assert!(request.contains("range: bytes=1048576-1048592\r\n"));
-            assert!(request.contains("if-match: \"fixture-v1\"\r\n"));
-            assert!(request.contains("if-range: \"fixture-v1\"\r\n"));
+            assert!(!request.contains("if-match:"));
+            assert!(!request.contains("if-range:"));
+            assert!(!request.contains("accept-encoding:"));
+            assert!(request.contains(
+                "cache-control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0\r\n"
+            ));
             assert!(!request.contains("cookie:"));
             response(
                 "206 Partial Content",
@@ -6440,9 +6889,33 @@ mod tests {
             hash_range(&temp, PART, 17, &token).await.unwrap()
         );
         assert_eq!(
-            &fs::read(temp).await.unwrap()[PART as usize..],
+            &fs::read(&temp).await.unwrap()[PART as usize..],
             &bytes[PART as usize..]
         );
+
+        // Response ETag drift is still caught locally without sending If-Match/If-Range.
+        let drift_bytes = bytes[PART as usize..].to_vec();
+        let drift_server = Server::new(move |_| {
+            response(
+                "206 Partial Content",
+                "ETag: \"fixture-v2\"\r\nContent-Range: bytes 1048576-1048592/1048593\r\n",
+                &drift_bytes,
+            )
+        });
+        let drift_err = fetch_part(
+            &m,
+            "fixture",
+            &drift_server.url,
+            &temp,
+            1,
+            bytes.len() as u64,
+            "\"fixture-v1\"".into(),
+            token,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(drift_err.code, "CONFLICT");
     }
     #[tokio::test]
     async fn canceled_body_drains_queued_write_before_range_is_reused() {
@@ -6739,6 +7212,8 @@ mod tests {
         let regular = build_download_payload("f1", None, None);
         assert_eq!(regular["fids"], json!(["f1"]));
         assert_eq!(regular["support_error_code"], json!(["41060"]));
+        assert_eq!(regular["dns_sw"], json!("open"));
+        assert!(regular.get("old_dl_url").is_none());
         assert!(regular.get("pwd_id").is_none());
         assert!(regular.get("stoken").is_none());
         assert!(regular.get("fids_token").is_none());
@@ -6788,6 +7263,7 @@ mod tests {
         core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
             .unwrap();
         let m = TransferManager::open(core).unwrap();
+        m.disable_scheduler_for_test();
         let ids = m
             .call(
                 "transfer.download",
@@ -6825,6 +7301,7 @@ mod tests {
             .unwrap();
         let generation = core.session_generation();
         let m = TransferManager::open(core).unwrap();
+        m.disable_scheduler_for_test();
         let _ids = m
             .call(
                 "transfer.download",
@@ -6842,6 +7319,7 @@ mod tests {
         let m1 = try_take_or_prefetch_small_link_with(&m, "f1", generation, &token, |payload| async move {
             calls1.fetch_add(1, Ordering::SeqCst);
             assert_eq!(payload["fids"], json!(["f1", "f2"]));
+            assert_eq!(payload["dns_sw"], json!("open"));
             Ok(json!({
                 "data": [
                     {"fid": "f1", "file_name": "a.txt", "size": 5, "download_url": "https://dl.example/f1"},
@@ -7344,6 +7822,7 @@ mod tests {
         let token = CancellationToken::new();
         let (bytes, done) = fetch_part_buffered(
             &m,
+            "fixture",
             shared_link,
             1,
             PART,
@@ -7486,6 +7965,7 @@ mod tests {
             total,
             &tel,
             &CancellationToken::new(),
+            true,
             false,
             None,
         )
@@ -7502,6 +7982,96 @@ mod tests {
     }
 
     #[test]
+    fn should_seed_first_part_allows_fresh_multipart_including_fast_and_share() {
+        let fresh = Checkpoint {
+            chunk_size: 4 * PART,
+            ..Default::default()
+        };
+        assert!(should_seed_first_part(&fresh, 10 * PART));
+        assert!(!should_seed_first_part(&fresh, 4 * PART));
+
+        let with_etag = Checkpoint {
+            chunk_size: 4 * PART,
+            etag: "\"v1\"".into(),
+            ..Default::default()
+        };
+        assert!(!should_seed_first_part(&with_etag, 10 * PART));
+
+        let mut with_part = Checkpoint {
+            chunk_size: 4 * PART,
+            ..Default::default()
+        };
+        with_part.parts.insert(0, DonePart { len: 4 * PART, sha256: "abc".into() });
+        assert!(!should_seed_first_part(&with_part, 10 * PART));
+    }
+
+    #[test]
+    fn url_near_expiry_detects_auth_key_and_expires_within_30_minutes() {
+        let now = 1_760_000_000_u64;
+        // auth_key hyphenated format: 1800s left -> near expiry; 1801s left -> still fresh.
+        let near_ak = reqwest::Url::parse(&format!(
+            "https://dl-pc-sz.pds.quark.cn/file?auth_key={}-0-0-deadbeef",
+            now + 1800
+        ))
+        .unwrap();
+        let fresh_ak = reqwest::Url::parse(&format!(
+            "https://dl-pc-sz.pds.quark.cn/file?auth_key={}-0-0-deadbeef",
+            now + 1801
+        ))
+        .unwrap();
+        assert!(url_near_expiry(&near_ak, now));
+        assert!(!url_near_expiry(&fresh_ak, now));
+
+        // Plain unix timestamp auth_key and OSS Expires param.
+        let plain_ak = reqwest::Url::parse(&format!(
+            "https://dl-pc-sz.pds.quark.cn/file?auth_key={}",
+            now + 600
+        ))
+        .unwrap();
+        let near_exp = reqwest::Url::parse(&format!(
+            "https://dl-pc-sz.pds.quark.cn/file?Expires={}&Signature=abc",
+            now + 1799
+        ))
+        .unwrap();
+        let fresh_exp = reqwest::Url::parse(&format!(
+            "https://dl-pc-sz.pds.quark.cn/file?Expires={}&Signature=abc",
+            now + 3600
+        ))
+        .unwrap();
+        assert!(url_near_expiry(&plain_ak, now));
+        assert!(url_near_expiry(&near_exp, now));
+        assert!(!url_near_expiry(&fresh_exp, now));
+
+        // Small non-timestamp values and unrelated query params must NOT trigger refresh.
+        for safe in [
+            "https://dl-pc-sz.pds.quark.cn/file?auth_key=12345-0-0-sig",
+            "https://dl-pc-sz.pds.quark.cn/file?Expires=99999",
+            "https://dl-pc-sz.pds.quark.cn/file?auth_key=1600000000-0-0-sig",
+            "https://dl-pc-sz.pds.quark.cn/file?dfi=480",
+        ] {
+            let u = reqwest::Url::parse(safe).unwrap();
+            assert!(!url_near_expiry(&u, now), "unexpected expiry trigger for {safe}");
+        }
+    }
+
+    #[test]
+    fn empty_cookie_header_is_guarded_when_host_has_no_matching_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = quark_core::Core::open_no_proxy(dir.path().join("profile")).unwrap();
+        // Cookie scoped to drive-pc.quark.cn only; dl-pc.pds.quark.cn has no matching cookie.
+        core.replace_cookies(json!([{
+            "name": "__pus",
+            "value": "tok",
+            "domain": "drive-pc.quark.cn",
+            "path": "/"
+        }]))
+        .unwrap();
+        let pds = reqwest::Url::parse("https://dl-pc.pds.quark.cn/obj?auth_key=1").unwrap();
+        assert!(permitted_cookie_host(&pds));
+        assert!(core.cookie_header_for_url(&pds).is_empty());
+    }
+
+    #[test]
     fn shared_link_http80_circuit_breaker_trips_once_and_locks_to_https() {
         let sl = SharedLink::for_task_ex(
             "https://dl-pc-sz.pds.quark.cn/file?auth=1".into(),
@@ -7514,5 +8084,315 @@ mod tests {
         assert!(sl.trip_http80_to_https());
         assert!(!sl.allow_http80());
         assert!(!sl.trip_http80_to_https());
+    }
+
+    #[test]
+    fn compute_proactive_lead_handles_normal_short_ttl_and_clock_skew() {
+        let now = 1_760_000_000_u64;
+        let url_with_exp = |exp: u64| {
+            reqwest::Url::parse(&format!(
+                "https://dl-pc-sz.pds.quark.cn/file?auth_key={exp}-0-0-sig"
+            ))
+            .unwrap()
+        };
+
+        // Normal 2h TTL -> full 30-minute lead.
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 7200), now),
+            Some(PROACTIVE_URL_REFRESH_LEAD_SECS)
+        );
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 1801), now),
+            Some(PROACTIVE_URL_REFRESH_LEAD_SECS)
+        );
+
+        // Short TTL <= 30m -> scaled to (ttl / 3).clamp(30, 1800).
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 1800), now),
+            Some(600)
+        );
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 1200), now),
+            Some(400)
+        );
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 90), now),
+            Some(30)
+        );
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now + 61), now),
+            Some(30)
+        );
+
+        // Ultra-short TTL or local clock skew ahead of server (ttl <= 60s) -> disabled (None).
+        assert_eq!(compute_proactive_lead_secs(&url_with_exp(now + 60), now), None);
+        assert_eq!(compute_proactive_lead_secs(&url_with_exp(now + 15), now), None);
+        assert_eq!(
+            compute_proactive_lead_secs(&url_with_exp(now - 300), now),
+            None
+        );
+
+        // URL without a valid expiry parameter -> disabled (None).
+        let no_exp = reqwest::Url::parse("https://dl-pc-sz.pds.quark.cn/file?dfi=480").unwrap();
+        assert_eq!(compute_proactive_lead_secs(&no_exp, now), None);
+    }
+
+    #[tokio::test]
+    async fn shared_link_proactive_refresh_triggers_at_30m_and_blocks_short_ttl_storms() {
+        let t0 = 1_760_000_000_u64;
+        let inst0 = Instant::now();
+        let make_url = |exp: u64, tag: &str| {
+            format!("https://dl-pc-sz.pds.quark.cn/file?auth_key={exp}-0-0-{tag}")
+        };
+
+        // (a) Normal 2h URL: no proactive refresh at 1801s left; refreshes once at <= 1800s left.
+        let sl_2h = SharedLink::new_at(make_url(t0 + 7200, "v0"), t0, inst0);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (u, g) = sl_2h
+            .refresh_if_near_expiry_with(0, t0 + 5399, inst0 + Duration::from_secs(5399), None, || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(make_url(t0 + 5399 + 7200, "unexpected"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(g, 0);
+        assert!(u.ends_with("-v0"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let (u, g) = sl_2h
+            .refresh_if_near_expiry_with(0, t0 + 5400, inst0 + Duration::from_secs(5400), None, || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(make_url(t0 + 5400 + 7200, "v1"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(g, 1);
+        assert!(u.ends_with("-v1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // (b) Short-TTL URL (exp = t0 + 1200): adaptive lead = 400s + 60s cooldown prevent storms.
+        let sl_short = Arc::new(SharedLink::new_at(make_url(t0 + 1200, "s0"), t0, inst0));
+        let short_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for offset in [0u64, 5, 30, 59, 61, 799] {
+            let (u, g) = sl_short
+                .refresh_if_near_expiry_with(
+                    0,
+                    t0 + offset,
+                    inst0 + Duration::from_secs(offset),
+                    None,
+                    || {
+                        let short_calls = short_calls.clone();
+                        async move {
+                            short_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(make_url(t0 + offset + 1200, "bad"))
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(g, 0, "short-TTL link refreshed prematurely at +{offset}s");
+            assert!(u.ends_with("-s0"));
+        }
+        assert_eq!(short_calls.load(Ordering::SeqCst), 0);
+
+        // At +800s (400s remaining <= 400s lead, cooldown elapsed), concurrent workers trigger
+        // exactly 1 refresh.
+        let t_refresh = t0 + 800;
+        let inst_refresh = inst0 + Duration::from_secs(800);
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let sl = sl_short.clone();
+            let c = short_calls.clone();
+            let fresh_url = make_url(t_refresh + 90, "s1");
+            set.spawn(async move {
+                sl.refresh_if_near_expiry_with(0, t_refresh, inst_refresh, None, || async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(fresh_url)
+                })
+                .await
+                .unwrap()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (u, g) = res.unwrap();
+            assert_eq!(g, 1);
+            assert!(u.ends_with("-s1"));
+        }
+        assert_eq!(short_calls.load(Ordering::SeqCst), 1);
+
+        // Within 60s cooldown, even if wall clock puts the new URL inside its lead window,
+        // repeated proactive refreshes are suppressed.
+        let (u2, g2) = sl_short
+            .refresh_if_near_expiry_with(
+                1,
+                t_refresh + 80,
+                inst_refresh + Duration::from_secs(30),
+                None,
+                || {
+                    let short_calls = short_calls.clone();
+                    async move {
+                        short_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(make_url(t_refresh + 1200, "storm"))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(g2, 1);
+        assert!(u2.ends_with("-s1"));
+        assert_eq!(short_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_stream_proactive_refresh_guard_enforces_cooldown_and_clock_skew() {
+        let t0 = 1_760_000_000_u64;
+        let inst0 = Instant::now();
+        let short_url = format!("https://dl-pc-sz.pds.quark.cn/file?auth_key={}-0-0-sig", t0 + 1200);
+        let lead = compute_proactive_lead_secs_str(&short_url, t0);
+        assert_eq!(lead, Some(400));
+
+        // Not near adaptive lead yet.
+        assert!(!should_single_proactively_refresh(
+            &short_url,
+            lead,
+            None,
+            t0 + 799,
+            inst0 + Duration::from_secs(799),
+        ));
+        // Near adaptive lead, but within 60s cooldown -> blocked.
+        assert!(!should_single_proactively_refresh(
+            &short_url,
+            lead,
+            Some(inst0),
+            t0 + 800,
+            inst0 + Duration::from_secs(59),
+        ));
+        // Near adaptive lead and cooldown elapsed -> allowed.
+        assert!(should_single_proactively_refresh(
+            &short_url,
+            lead,
+            Some(inst0),
+            t0 + 800,
+            inst0 + Duration::from_secs(60),
+        ));
+        // Clock skew / disabled lead -> never allowed.
+        assert!(!should_single_proactively_refresh(
+            &short_url,
+            None,
+            None,
+            t0 + 1199,
+            inst0 + Duration::from_secs(1199),
+        ));
+    }
+
+    #[tokio::test]
+    async fn shared_link_maybe_flush_session_serializes_concurrent_workers_until_flush_finishes() {
+        let sl = Arc::new(SharedLink::new(
+            "https://dl-pc-sz.pds.quark.cn/file?auth=1".into(),
+        ));
+        let token = CancellationToken::new();
+        let flush_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flush_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush_started = Arc::new(tokio::sync::Notify::new());
+
+        let sl1 = sl.clone();
+        let tok1 = token.clone();
+        let count1 = flush_count.clone();
+        let done1 = flush_completed.clone();
+        let started1 = flush_started.clone();
+        let worker1 = tokio::spawn(async move {
+            sl1.maybe_flush_session_with(&tok1, || async move {
+                count1.fetch_add(1, Ordering::SeqCst);
+                started1.notify_one();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                done1.store(true, Ordering::SeqCst);
+            })
+            .await;
+        });
+
+        // Wait until Worker 1 is actively inside the async flush before launching Worker 2.
+        flush_started.notified().await;
+
+        let sl2 = sl.clone();
+        let tok2 = token.clone();
+        let count2 = flush_count.clone();
+        let done2 = flush_completed.clone();
+        let worker2 = tokio::spawn(async move {
+            sl2.maybe_flush_session_with(&tok2, || async move {
+                count2.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+            // Worker 2 must NOT return before Worker 1's cookie flush has actually completed.
+            assert!(
+                done2.load(Ordering::SeqCst),
+                "worker 2 bypassed in-flight session flush"
+            );
+        });
+
+        worker1.await.unwrap();
+        worker2.await.unwrap();
+        assert_eq!(flush_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn t4_zero_byte_download_publishes_locally_across_all_strategies_and_guards_unknown_or_share() {
+        assert!(should_publish_confirmed_zero_byte_locally(false, false, true, false, 0));
+        assert!(should_publish_confirmed_zero_byte_locally(false, false, false, true, 0));
+        assert!(!should_publish_confirmed_zero_byte_locally(false, false, false, false, 0));
+        assert!(!should_publish_confirmed_zero_byte_locally(true, false, true, false, 0));
+        assert!(!should_publish_confirmed_zero_byte_locally(false, true, true, false, 0));
+        assert!(!should_publish_confirmed_zero_byte_locally(false, false, true, false, 1));
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = quark_core::Core::open_no_proxy(dir.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
+            .unwrap();
+        let m = TransferManager::open(core.clone()).unwrap();
+        m.disable_scheduler_for_test();
+
+        for mode in ["auto", "sequential", "parallel"] {
+            core.set_settings(json!({ "downloadStrategy": mode })).unwrap();
+            assert_eq!(core.settings()["downloadStrategy"], mode);
+            let dl_dir = dir.path().join(mode);
+            std::fs::create_dir_all(&dl_dir).unwrap();
+            // Pre-populate a colliding file on parallel mode to ensure conflict resolution is preserved.
+            if mode == "parallel" {
+                std::fs::write(dl_dir.join("empty.txt"), b"existing").unwrap();
+            }
+            let ids = m
+                .call(
+                    "transfer.download",
+                    json!({
+                        "fids": [format!("zero-{mode}")],
+                        "names": ["empty.txt"],
+                        "sizes": [0],
+                        "sizeKnowns": [true],
+                        "localDir": dl_dir.to_string_lossy(),
+                    }),
+                )
+                .await
+                .unwrap();
+            let id = ids[0].as_str().unwrap().to_owned();
+            let tel = Arc::new(RunTelemetry::new(1, 2, false));
+            run(&m, &id, &CancellationToken::new(), &tel).await.unwrap();
+            let task = m.task(&id).unwrap();
+            let saved = PathBuf::from(task.local_path.expect("published local_path must be set"));
+            assert!(saved.exists(), "mode={mode} must publish empty file locally");
+            assert_eq!(std::fs::metadata(&saved).unwrap().len(), 0);
+            if mode == "parallel" {
+                assert_ne!(saved, dl_dir.join("empty.txt"));
+                assert_eq!(std::fs::read(dl_dir.join("empty.txt")).unwrap(), b"existing");
+            }
+            let sample = tel.to_sample("download", "done", None);
+            assert_eq!(sample["strategy"], "single_zero");
+            assert_eq!(sample["linkMs"], 0);
+        }
     }
 }

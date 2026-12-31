@@ -1,6 +1,6 @@
 {
   "name": "quark-mini",
-  "version": "1.6.0-beta.4",
+  "version": "1.6.0-beta.5",
   "license": "AGPL-3.0-only",
   "private": true,
   "description": "夸克网盘极简跨平台客户端（Tauri 2 + Rust，AGPL-3.0-only）— 轻量高速的文件浏览、搜索、云工具、AI 实验室与开源高速传输工作台",
