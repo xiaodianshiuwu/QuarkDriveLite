@@ -5717,6 +5717,20 @@
     el.agentCard = $('agent-card');
     el.viewChat = $('view-chat');
     el.featureWelcome = $('feature-welcome');
+    function syncTopBannerState() {
+      var hasBanner = !!(
+        (el.banners && el.banners.childElementCount > 0) ||
+        (el.featureWelcome && !el.featureWelcome.hidden)
+      );
+      if (hasBanner) document.documentElement.dataset.hasBanner = '1';
+      else delete document.documentElement.dataset.hasBanner;
+    }
+    syncTopBannerState();
+    if (typeof MutationObserver === 'function') {
+      var bannerObs = new MutationObserver(syncTopBannerState);
+      if (el.banners) bannerObs.observe(el.banners, { childList: true });
+      if (el.featureWelcome) bannerObs.observe(el.featureWelcome, { attributes: true, attributeFilter: ['hidden'] });
+    }
     el.featurePreset = $('feature-preset');
     el.navFeedback = $('nav-feedback');
     el.feedbackBadge = $('feedback-badge');
