@@ -253,6 +253,14 @@ function createMiniDom() {
   return { doc, makeNode, h };
 }
 
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) break;
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+
 test('AUD-17: multi-batch partial failure polls all taskIds and preserves failed/unprocessed items', async () => {
   const fileOpsSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/app-file-ops.js'), 'utf8');
   const recycleSrc = fs.readFileSync(path.join(__dirname, '../src/renderer/app-recycle.js'), 'utf8');
@@ -348,7 +356,7 @@ test('AUD-17: multi-batch partial failure polls all taskIds and preserves failed
 
   await fileOps.doRemove(state.items.slice());
   // Wait for async awaitTask polling to complete both t1 and t2
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => taskPolls.length >= 2);
 
   assert.deepEqual(plain(state.items.map(i => i.fid)), ['f2', 'f3'], 'partial delete must only remove succeededIds');
   assert.deepEqual(plain(taskPolls), [['t1', 't2'], ['t2']], 'awaitTask must poll all taskIds until every batch finishes');
@@ -438,25 +446,25 @@ test('AUD-20 & AUD-30: agentBtnEnable enables stopped agent and activeTurnId fil
 
   // 1) AUD-20: enabled === true && running === false -> clicking agentBtnEnable must call enable(), NOT disable()
   ai.ensureAgent();
-  await new Promise(r => setTimeout(r, 20));
+  await waitFor(() => doc.getElementById('agent-btn-enable').disabled === false && doc.getElementById('agent-btn-disable').disabled === false);
   assert.equal(doc.getElementById('agent-btn-enable').disabled, false);
   assert.equal(doc.getElementById('agent-btn-disable').disabled, false);
   doc.getElementById('agent-btn-enable').click();
-  await new Promise(r => setTimeout(r, 20));
+  await waitFor(() => calls.length >= 1);
   assert.deepEqual(calls, [['agent.enable']], 'clicking Enable when enabled && !running must invoke agent.enable without disabling');
 
   // Clicking Disable must prompt and call agent.disable()
   calls.length = 0;
   doc.getElementById('agent-btn-disable').click();
-  await new Promise(r => setTimeout(r, 20));
+  await waitFor(() => calls.length >= 2);
   assert.deepEqual(calls, [['confirm', 'agent_disable'], ['agent.disable']]);
 
   // 2) AUD-30: ag.activeTurnId must be populated on first active event and reject stray events from other turns
   ai.ensureChat();
-  await new Promise(r => setTimeout(r, 20));
+  await waitFor(() => typeof chatEventCb === 'function' && state.chat && state.chat.configLoaded && !doc.getElementById('chat-btn-send').disabled);
   doc.getElementById('chat-input').value = '帮我列出目录';
   doc.getElementById('chat-btn-send').click();
-  await new Promise(r => setTimeout(r, 10));
+  await waitFor(() => state.chat && state.chat.sending === true);
   assert.equal(state.chat.sending, true);
   assert.equal(state.chat.activeTurnId, '');
 
@@ -530,7 +538,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
   // 1) AUD-18: Privacy Space preview hides download button and never reads/writes progress
   previewReply = { ticket: 'tk-sec', mime: 'video/mp4', source: 'direct', quality: 'origin', qualities: [] };
   preview.open({ fid: 'sec-1', name: 'private.mp4', size: 1024, secret: true }, 'mediaPlayback');
-  await new Promise(r => setTimeout(r, 15));
+  await waitFor(() => !!lastOverlay?.panel?.querySelector('video'));
   const barButtons = lastOverlay.panel.querySelectorAll('button').map(b => b.getAttribute('aria-label'));
   assert.ok(!barButtons.includes('下载原文件'), 'Privacy Space preview must hide/omit 下载原文件 button');
   const secVideo = lastOverlay.panel.querySelector('video');
@@ -550,7 +558,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
     qualities: [{ code: '4k', height: 2160, enabled: false, reason: '格式暂不支持' }],
   };
   preview.open({ fid: 'vid-1', name: 'movie.mkv', size: 2048, secret: false }, 'mediaPlayback');
-  await new Promise(r => setTimeout(r, 15));
+  await waitFor(() => (lastOverlay?.panel?.querySelector('.viewer-quality')?.options?.length || 0) > 0);
   const sel = lastOverlay.panel.querySelector('.viewer-quality');
   assert.equal(sel.options[0].value, 'origin');
   assert.equal(sel.options[0].disabled, false);
@@ -560,7 +568,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
   // Clicking retry must pass quality: '' rather than locking onto nonexistent 'origin'
   const retryBtn = lastOverlay.panel.querySelectorAll('button').find(b => b.getAttribute('aria-label') === '重新加载');
   retryBtn.click();
-  await new Promise(r => setTimeout(r, 15));
+  await waitFor(() => openCalls.length >= 2 && !!lastOverlay?.panel?.querySelector('video'));
   assert.equal(openCalls.length, 2);
   assert.equal(openCalls[1].quality, '', 'retry after direct-origin fallback must pass empty quality');
 
@@ -570,7 +578,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
   video.currentTime = 120;
   video.error = { code: 2 };
   video.onerror();
-  await new Promise(r => setTimeout(r, 15));
+  await waitFor(() => openCalls.length >= 3 && !!lastOverlay?.panel?.querySelector('video'));
   assert.equal(openCalls.length, 3, 'direct media network error must attempt ticket-refresh reload');
 
   video = lastOverlay.panel.querySelector('video');
@@ -578,7 +586,7 @@ test('AUD-08 & AUD-18: Privacy Space preview hides download & skips progress; di
   video.currentTime = 2400;
   video.error = { code: 2 };
   video.onerror();
-  await new Promise(r => setTimeout(r, 15));
+  await waitFor(() => openCalls.length >= 4);
   assert.equal(openCalls.length, 4, 'successful playback must reset retryBudget for subsequent ticket refreshes');
   lastOverlay.close();
 });
