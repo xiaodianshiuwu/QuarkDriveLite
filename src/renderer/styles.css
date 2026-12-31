@@ -2318,11 +2318,20 @@ html[data-macos-overlay="1"] .view-heading > * {
   user-select: none;
   -webkit-user-select: none;
 }
-html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .sidebar {
-  padding-top: 38px;
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) {
+  --mac-overlay-sidebar-pt: 38px;
 }
-html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] .sidebar {
-  padding-top: 40px;
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout="p1"] {
+  --mac-overlay-sidebar-pt: 40px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-has-banner="1"] {
+  --mac-overlay-sidebar-pt: 14px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout="p1"][data-has-banner="1"] {
+  --mac-overlay-sidebar-pt: 16px;
+}
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .sidebar {
+  padding-top: var(--mac-overlay-sidebar-pt);
 }
 /* 顶部提示条可见时左侧避让红黄绿交通灯，并回收侧栏重复留白 */
 html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .banners .banner,
@@ -2330,19 +2339,20 @@ html[data-macos-overlay="1"]:not([data-fullscreen="1"]) #feature-welcome {
   padding-left: 86px;
 }
 html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .banners:not(:empty) ~ .app .sidebar,
-html[data-macos-overlay="1"]:not([data-fullscreen="1"]) #feature-welcome:not([hidden]) ~ .app .sidebar,
-html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-has-banner="1"] .sidebar {
+html[data-macos-overlay="1"]:not([data-fullscreen="1"]) #feature-welcome:not([hidden]) ~ .app .sidebar {
   padding-top: 14px;
 }
-html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] .banners:not(:empty) ~ .app .sidebar,
-html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] #feature-welcome:not([hidden]) ~ .app .sidebar,
-html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1][data-has-banner="1"] .sidebar {
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout="p1"] .banners:not(:empty) ~ .app .sidebar,
+html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout="p1"] #feature-welcome:not([hidden]) ~ .app .sidebar {
   padding-top: 16px;
 }
 /* 窄窗口（<=740px）折叠侧栏保留顶部安全留白（桌面窗口 minWidth=760px，始终完整容纳交通灯） */
 @media (max-width: 740px) {
+  html[data-macos-overlay="1"]:not([data-fullscreen="1"]) {
+    --mac-overlay-sidebar-pt: 38px;
+  }
   html[data-macos-overlay="1"]:not([data-fullscreen="1"]) .sidebar,
-  html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout=p1] .sidebar {
+  html[data-macos-overlay="1"]:not([data-fullscreen="1"])[data-layout="p1"] .sidebar {
     padding-top: 38px;
   }
 }

@@ -3065,6 +3065,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     // while waiting animation frames for Windows/macOS Chromium style recalc.
     const metrics = await evaluate(`(async () => {
       const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitStyle = async (read, predicate, timeoutMs = 1500) => {
+        const deadline = performance.now() + timeoutMs;
+        let val = read();
+        while (!predicate(val) && performance.now() < deadline) {
+          void document.documentElement.offsetHeight;
+          await nextFrame();
+          val = read();
+        }
+        return val;
+      };
       const root = document.documentElement;
       const prevOverlay = root.dataset.macosOverlay;
       const prevFull = root.dataset.fullscreen;
@@ -3087,10 +3097,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       if (window.QKUI?.state?.settings) QKUI.state.settings.featuresConfigured = true;
       if (banners) banners.innerHTML = '';
       welcome.hidden = true;
+      delete root.dataset.hasBanner;
       void sidebar.offsetHeight;
-      await nextFrame();
 
-      const normalSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
+      const normalSidebarPadTop = await waitStyle(
+        () => parseFloat(getComputedStyle(sidebar).paddingTop),
+        (v) => v >= 38
+      );
       const dragDisplay = getComputedStyle(dragStrip).display;
       const topbarHasDrag = topbar.hasAttribute('data-tauri-drag-region');
       const brandHasDrag = brand.hasAttribute('data-tauri-drag-region');
@@ -3098,10 +3111,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         layout: root.dataset.layout,
         overlay: root.dataset.macosOverlay,
         fullscreen: root.dataset.fullscreen,
+        hasBanner: root.dataset.hasBanner,
         innerWidth: window.innerWidth,
+        matchesMax1150: window.matchMedia('(max-width: 1150px)').matches,
+        sidebarPadding: getComputedStyle(sidebar).padding,
         bannersLen: banners ? banners.childNodes.length : -1,
         welcomeHidden: welcome.hidden,
         sheetCount: document.styleSheets.length,
+        macOverlayVar: getComputedStyle(root).getPropertyValue('--mac-overlay-sidebar-pt').trim(),
       };
 
       // 2. Banner visible: mount an actual .banner inside #banners (immune to async acceptSettings() toggling #feature-welcome)
@@ -3110,9 +3127,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       testBanner.textContent = 'overlay banner check';
       banners.appendChild(testBanner);
       void sidebar.offsetHeight;
-      await nextFrame();
+      const sidebarPadWithBanner = await waitStyle(
+        () => parseFloat(getComputedStyle(sidebar).paddingTop),
+        (v) => v < normalSidebarPadTop
+      );
       const bannerPadLeft = parseFloat(getComputedStyle(testBanner).paddingLeft);
-      const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
       testBanner.remove();
       void sidebar.offsetHeight;
       await nextFrame();
@@ -3120,8 +3139,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       // 3. Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
       void sidebar.offsetHeight;
-      await nextFrame();
-      const fullSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
+      const fullSidebarPadTop = await waitStyle(
+        () => parseFloat(getComputedStyle(sidebar).paddingTop),
+        (v) => v < normalSidebarPadTop
+      );
       const fullDragDisplay = getComputedStyle(dragStrip).display;
 
       welcome.hidden = wasHidden;

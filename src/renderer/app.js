@@ -592,6 +592,15 @@
    * 顶部提示条
    * ================================================================== */
 
+  function syncTopBannerState() {
+    var hasBanner = !!(
+      (el.banners && el.banners.childElementCount > 0) ||
+      (el.featureWelcome && !el.featureWelcome.hidden)
+    );
+    if (hasBanner) document.documentElement.dataset.hasBanner = '1';
+    else delete document.documentElement.dataset.hasBanner;
+  }
+
   function findBanner(key) {
     var target = String(key);
     var children = el.banners && el.banners.children ? el.banners.children : [];
@@ -620,14 +629,19 @@
     close.type = 'button';
     close.title = '关闭';
     close.appendChild(icon('close'));
-    close.addEventListener('click', function () { if (node.parentNode) node.parentNode.removeChild(node); });
+    close.addEventListener('click', function () {
+      if (node.parentNode) node.parentNode.removeChild(node);
+      syncTopBannerState();
+    });
     node.appendChild(close);
     el.banners.appendChild(node);
+    syncTopBannerState();
   }
 
   function clearBanner(key) {
     var old = findBanner(key);
     if (old && old.parentNode) old.parentNode.removeChild(old);
+    syncTopBannerState();
   }
 
   function showNoBridgeBanner(info) {
@@ -3704,6 +3718,7 @@
     if (el.btnShareImport) el.btnShareImport.hidden = !state.settings.shareLinksEnabled || state.view !== 'files';
     syncClipboard();
     if (el.featureWelcome) el.featureWelcome.hidden = !API.injected || state.settings.featuresConfigured;
+    syncTopBannerState();
     if (state.view === 'features') renderModulePanel();
     syncTools();
     var activePreview = optionalViews.get('preview');
@@ -5717,14 +5732,6 @@
     el.agentCard = $('agent-card');
     el.viewChat = $('view-chat');
     el.featureWelcome = $('feature-welcome');
-    function syncTopBannerState() {
-      var hasBanner = !!(
-        (el.banners && el.banners.childElementCount > 0) ||
-        (el.featureWelcome && !el.featureWelcome.hidden)
-      );
-      if (hasBanner) document.documentElement.dataset.hasBanner = '1';
-      else delete document.documentElement.dataset.hasBanner;
-    }
     syncTopBannerState();
     if (typeof MutationObserver === 'function') {
       var bannerObs = new MutationObserver(syncTopBannerState);

@@ -6591,12 +6591,12 @@ mod tests {
     #[tokio::test]
     async fn adaptive_download_keeps_extra_connections_only_if_they_raise_throughput() {
         for (parts, shared_limit, delay_ms) in [
-            (52, true, 150), (52, false, 550), (21, true, 150), (21, false, 550), (30, true, 45),
+            (52, true, 150), (52, false, 550), (21, true, 150), (21, false, 550), (30, true, 65),
         ] {
             let total = parts * PART;
             let shared_next_slot = Arc::new(Mutex::new(None::<Instant>));
             let chunk = vec![0x5a; PART as usize];
-            let step = Duration::from_millis(delay_ms) / 8;
+            let step = Duration::from_millis(delay_ms) / 4;
             let pacer = shared_next_slot.clone();
             let server = Server::serve(move |request, mut socket| {
                 let range_line = request.lines().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
@@ -6609,15 +6609,15 @@ mod tests {
                     ETag: \"fixture-v1\"\r\n\r\n");
                 socket.write_all(headers.as_bytes()).unwrap();
                 let mut local_next_slot: Option<Instant> = None;
-                for block in chunk.chunks(128 * 1024) {
-                    // Use a monotonic fixed-rate deadline pacer so transient VM scheduler
-                    // oversleeps self-correct on subsequent chunks instead of dragging the
-                    // baseline below the shared cap and causing false +15% trial gains.
+                for block in chunk.chunks(256 * 1024) {
+                    // Use a non-bursting fixed-rate deadline pacer with 256 KiB slices so
+                    // shared-cap tests stay saturated at 4 workers on slow VMs without
+                    // Connection: close bubbles or catch-up bursts during trial windows.
                     let deadline = if shared_limit {
                         let mut guard = pacer.lock().unwrap();
                         let now = Instant::now();
                         let next = match *guard {
-                            Some(prev) if prev + step * 2 >= now => prev + step,
+                            Some(prev) if prev >= now => prev + step,
                             _ => now + step,
                         };
                         *guard = Some(next);
@@ -6625,7 +6625,7 @@ mod tests {
                     } else {
                         let now = Instant::now();
                         let next = match local_next_slot {
-                            Some(prev) if prev + step * 2 >= now => prev + step,
+                            Some(prev) if prev >= now => prev + step,
                             _ => now + step,
                         };
                         local_next_slot = Some(next);
