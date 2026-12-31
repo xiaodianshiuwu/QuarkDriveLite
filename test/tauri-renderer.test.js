@@ -3057,11 +3057,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   await t.test('macOS Overlay borderless titlebar: traffic-light clearance, banner avoidance, fullscreen collapse, narrow sidebar', async () => {
     await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp('Page.navigate', { url: new URL('?macOverlay=1', rendererUrl).href });
-    await until('document.readyState === "complete" && location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'macos overlay fixture ready');
+    await until('document.readyState === "complete" && location.search.includes("macOverlay=1") && performance.getEntriesByName("qdl-ui-ready").length > 0 && window.QKUI && QKUI.state.loadedOnce && !QKUI.state.loading', 'macos overlay fixture ready');
 
-    // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1')
+    // Simulate macOS Tauri Overlay mode (dataset.macosOverlay = '1') synchronously
+    // after stylesheets have settled so async post-boot banner refreshes cannot race
+    // between toggling #feature-welcome and reading computed styles.
     const metrics = await evaluate(`(async () => {
-      const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const root = document.documentElement;
       const prevOverlay = root.dataset.macosOverlay;
       const prevFull = root.dataset.fullscreen;
@@ -3083,7 +3085,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       if (banners) banners.innerHTML = '';
       welcome.hidden = true;
       void sidebar.offsetHeight;
-      await nextFrame();
 
       const normalSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const dragDisplay = getComputedStyle(dragStrip).display;
@@ -3106,7 +3107,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       // Showing top banner must push banner text right of traffic lights (>= 80px) and collapse duplicate sidebar pad
       welcome.hidden = false;
       void sidebar.offsetHeight;
-      await nextFrame();
       const bannerPadLeft = parseFloat(getComputedStyle(welcome).paddingLeft);
       const sidebarPadWithBanner = parseFloat(getComputedStyle(sidebar).paddingTop);
       welcome.hidden = true;
@@ -3114,7 +3114,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       // Fullscreen mode hides traffic lights -> collapses top clearance and drag strip
       root.dataset.fullscreen = '1';
       void sidebar.offsetHeight;
-      await nextFrame();
       const fullSidebarPadTop = parseFloat(getComputedStyle(sidebar).paddingTop);
       const fullDragDisplay = getComputedStyle(dragStrip).display;
 
