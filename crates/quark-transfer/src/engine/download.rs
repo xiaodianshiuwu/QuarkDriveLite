@@ -6591,13 +6591,13 @@ mod tests {
     #[tokio::test]
     async fn adaptive_download_keeps_extra_connections_only_if_they_raise_throughput() {
         for (parts, shared_limit, delay_ms) in [
-            (52, true, 150), (52, false, 550), (21, true, 150), (21, false, 550), (30, true, 65),
+            (52, true, 150), (52, false, 550), (21, true, 150), (21, false, 550), (30, true, 60),
         ] {
             let total = parts * PART;
-            let shared_next_slot = Arc::new(Mutex::new(None::<Instant>));
+            let shared_pacing = Arc::new(Mutex::new(None::<Instant>));
             let chunk = vec![0x5a; PART as usize];
             let step = Duration::from_millis(delay_ms) / 4;
-            let pacer = shared_next_slot.clone();
+            let pacer = shared_pacing.clone();
             let server = Server::serve(move |request, mut socket| {
                 let range_line = request.lines().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
                 let (first, last) = range_line.split_once('-').unwrap();
@@ -6610,32 +6610,28 @@ mod tests {
                 socket.write_all(headers.as_bytes()).unwrap();
                 let mut local_next_slot: Option<Instant> = None;
                 for block in chunk.chunks(256 * 1024) {
-                    // Use a non-bursting fixed-rate deadline pacer with 256 KiB slices so
-                    // shared-cap tests stay saturated at 4 workers on slow VMs without
-                    // Connection: close bubbles or catch-up bursts during trial windows.
-                    let deadline = if shared_limit {
-                        let mut guard = pacer.lock().unwrap();
-                        let now = Instant::now();
-                        let next = match *guard {
-                            Some(prev) if prev >= now => prev + step,
-                            _ => now + step,
-                        };
-                        *guard = Some(next);
+                    // Hold the shared mutex across sleep + write_all so OS timer coalescing
+                    // can never release multiple connections as a simultaneous burst, while
+                    // bounding jitter compensation to step/2 so oversleeps average out cleanly.
+                    let mut shared_guard = shared_limit.then(|| pacer.lock().unwrap());
+                    let now = Instant::now();
+                    let earliest = now.checked_sub(step / 2).unwrap_or(now);
+                    let deadline = if let Some(ref mut prev_slot) = shared_guard {
+                        let base = prev_slot.unwrap_or(now).max(earliest);
+                        let next = base + step;
+                        **prev_slot = Some(next);
                         next
                     } else {
-                        let now = Instant::now();
-                        let next = match local_next_slot {
-                            Some(prev) if prev >= now => prev + step,
-                            _ => now + step,
-                        };
+                        let base = local_next_slot.unwrap_or(now).max(earliest);
+                        let next = base + step;
                         local_next_slot = Some(next);
                         next
                     };
-                    let now = Instant::now();
                     if deadline > now {
                         std::thread::sleep(deadline - now);
                     }
                     socket.write_all(block).unwrap();
+                    drop(shared_guard);
                 }
             });
             let dir = tempfile::tempdir().unwrap();
