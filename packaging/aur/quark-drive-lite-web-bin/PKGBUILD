@@ -1,8 +1,8 @@
 # Maintainer: xiaodianshiuwu <97322541+xiaodianshiuwu@users.noreply.github.com>
 pkgname=quark-drive-lite-web-bin
-_ver=1.6.0-beta.4
-_tag=v1.6.0-beta.4
-pkgver=1.6.0beta4
+_ver=1.6.0-beta.5
+_tag=v1.6.0-beta.5
+pkgver=1.6.0beta5
 pkgrel=1
 pkgdesc='Lightweight native Quark Cloud Drive headless Web server (static musl binary)'
 arch=('x86_64' 'aarch64')
@@ -18,8 +18,8 @@ source=('quark-web.service' 'quark-web.sysusers' 'quark-web.tmpfiles' 'quark-web
 sha256sums=('013db2aa43f026a8b6c270037157dcf7a37d9480837e8ce3d486df52bc976247' '5e5bda9ebc62e0db334edb43e2b07ca1d1fa25e05a063dc97faafe1d53905920' '840c850135cbdcf2d87069e6cffa366ea06cfa42192daa314b711580d46ee02d' '197fc54de0a3ee9d8de159d515c09b68dbd47838bb4fd23ac93562b998db3680')
 source_x86_64=("QuarkDriveLite-${_ver}-Linux-x64-Web.tar.gz::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/${_tag}/QuarkDriveLite-${_ver}-Linux-x64-Web.tar.gz")
 source_aarch64=("QuarkDriveLite-${_ver}-Linux-arm64-Web.tar.gz::https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/download/${_tag}/QuarkDriveLite-${_ver}-Linux-arm64-Web.tar.gz")
-sha256sums_x86_64=('84745e70e071056640b6fca70f6f4de3b26dec3b2a5cbe0d012b454a3baa7973')
-sha256sums_aarch64=('e793fe38a7db0c074cf6681b5a444f969fe2c25fb3f2c47a4fca921d66cf350b')
+sha256sums_x86_64=('5cd6247bfbe6e4422ec1d4251986043ee802565067fb50abac0eb965c124f9c8')
+sha256sums_aarch64=('c5fcf68b4781e61d9eebb29c5ca5421000ce4956007ec06aa3cc1f761f75c933')
 
 package() {
     install -Dm755 "$srcdir/quark-web" "$pkgdir/usr/bin/quark-web"

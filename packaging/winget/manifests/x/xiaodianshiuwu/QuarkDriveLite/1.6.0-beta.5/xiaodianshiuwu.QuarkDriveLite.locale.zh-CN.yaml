@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: xiaodianshiuwu.QuarkDriveLite
+PackageVersion: 1.6.0-beta.5
+PackageLocale: zh-CN
+Publisher: xiaodianshiuwu
+PublisherUrl: https://github.com/xiaodianshiuwu
+PublisherSupportUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/issues
+Author: xiaodianshiuwu
+PackageName: 夸克网盘极简版
+PackageUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite
+License: AGPL-3.0-only
+LicenseUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/blob/main/LICENSE
+ShortDescription: 基于 Tauri 2 + Rust 的轻量原生夸克网盘客户端
+Description: 夸克网盘极简版是一款基于 Tauri 2 + Rust 构建的轻量、无广告、低内存原生跨平台夸克网盘客户端，内置全开源高速并发下载/上传引擎、零污染快传、在线音视频/图片/文档/文本预览、分享外链免转存直下、隐私空间、离线下载与云解压。
+Moniker: quark-drive-lite
+Tags:
+- quark
+- cloud-drive
+- tauri
+- rust
+- 夸克网盘
+ReleaseNotesUrl: https://github.com/xiaodianshiuwu/QuarkDriveLite/releases/tag/v1.6.0-beta.5
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
